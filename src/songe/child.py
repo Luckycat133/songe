@@ -97,6 +97,11 @@ def main():
     # Group interrupts reach the actual worker too. Let it checkpoint while
     # this lightweight group leader stays alive until the parent escalates.
     signal.signal(getattr(signal, "SIGUSR1", signal.SIGINT), lambda *_: None)
+    if os.name != "nt":
+        # Keep the owned group leader waitable until its worker exits or the
+        # parent escalates to SIGKILL. A callable (not SIG_IGN) resets on exec,
+        # so the actual worker retains its normal SIGTERM behavior.
+        signal.signal(signal.SIGTERM, lambda *_: None)
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, lambda *_: None)
     finished = threading.Event()
