@@ -156,6 +156,10 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
         action = choices[0]["message"]
         if action.get("role") != "assistant":
             continue
+        tools = req.get("tools")
+        if tools is not None and not isinstance(tools, list):
+            raise ValueError("Logged request tools must be an array or null")
+        tools = [] if tools is None else tools
         root, ancestors, linked = None, [], []
         for length in range(len(messages), 0, -1):
             key = next((k for k in prefix_keys(messages[:length]) if k in prefixes), None)
@@ -198,7 +202,7 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
                 "root": root,
                 "messages": messages,
                 "action": action,
-                "tools": req.get("tools", []),
+                "tools": tools,
             }
         )
         if sid not in steps:
@@ -207,7 +211,7 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
                 root,
                 split_for(root),
                 messages,
-                req.get("tools", []),
+                tools,
                 action,
                 [],
                 row["id"],
@@ -345,12 +349,18 @@ def tool_outcome(message):
     return None
 
 
+def tool_calls(action):
+    """An omitted or null optional collection has no calls; keep other values."""
+    calls = action.get("tool_calls")
+    return [] if calls is None else calls
+
+
 def valid_action(action, tools):
     schemas = {
         t.get("function", {}).get("name"): t.get("function", {}).get("parameters", {})
         for t in tools
     }
-    for call in action.get("tool_calls", []):
+    for call in tool_calls(action):
         if not isinstance(call, dict):
             return False
         fn = call.get("function", {})
@@ -393,14 +403,14 @@ def valid_schema(value, schema):
 def signal_for(step):
     evidence, failures, hint = [], [], None
     action = step.action
-    seen = {digest(c.get("function", c)) for c in action.get("tool_calls", [])}
+    seen = {digest(c.get("function", c)) for c in tool_calls(action)}
     loop = False
     success_seen = False
     for message in step.hindsight:
         role = message.get("role")
         if role == "assistant":
             action = message
-            for call in action.get("tool_calls", []):
+            for call in tool_calls(action):
                 key = digest(call.get("function", call))
                 if key in seen:
                     loop = True

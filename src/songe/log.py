@@ -1568,7 +1568,7 @@ class Store:
     def scoreboard_from_steps(self):
         from datetime import datetime, timezone
 
-        from .steps import tool_outcome, valid_action
+        from .steps import tool_calls, tool_outcome, valid_action
 
         errors = {
             "tool_error",
@@ -1603,7 +1603,7 @@ class Store:
                 action = step["action"]
                 key = (
                     digest(
-                        [c.get("function", c) for c in action.get("tool_calls", [])]
+                        [c.get("function", c) for c in tool_calls(action)]
                         or action
                     )
                     if failed

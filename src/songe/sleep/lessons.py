@@ -5,7 +5,14 @@ import re
 import time
 from dataclasses import replace
 
-from ..steps import digest, revision_id, tool_outcome, user_signal, valid_action
+from ..steps import (
+    digest,
+    revision_id,
+    tool_calls,
+    tool_outcome,
+    user_signal,
+    valid_action,
+)
 from .prompts import UnusableStep, render
 
 FAILURES = {"tool_error", "exec_failure", "user_correction", "loop", "static_invalid"}
@@ -125,7 +132,7 @@ def groups(steps):
         names = sorted(
             {
                 c.get("function", {}).get("name", "")
-                for c in step["action"].get("tool_calls", [])
+                for c in tool_calls(step["action"])
             }
         )
         types = file_types(step["action"])
@@ -172,7 +179,7 @@ def groups(steps):
             and valid_action(s["action"], step.get("tools", []))
             and {
                 c.get("function", {}).get("name", "")
-                for c in s["action"].get("tool_calls", [])
+                for c in tool_calls(s["action"])
             }
             == set(names)
         ]

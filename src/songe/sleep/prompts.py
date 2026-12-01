@@ -1,6 +1,8 @@
 import copy
 import json
 
+from ..steps import tool_calls
+
 
 class UnusableStep(ValueError):
     pass
@@ -235,7 +237,7 @@ def paired_prompts(
             if any(p.get("type") != "text" for p in content):
                 raise UnusableStep("Multimodal experience is serve-only in v1")
             message["content"] = "".join(p["text"] for p in content)
-        for call in message.get("tool_calls", []):
+        for call in tool_calls(message):
             # Transformers templates expect decoded function arguments.
             args = call.get("function", {}).get("arguments")
             if isinstance(args, str):
