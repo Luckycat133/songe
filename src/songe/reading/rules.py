@@ -205,6 +205,27 @@ SENTENCES = re.compile(r"(?<=[.!?])\s+")
 CONDITIONAL = re.compile(r"^(please\s+)?(when|whenever|if)\b[^,.;]{3,80},\s*(please\s+)?(always|never|don't|do not)\b", re.I)
 
 
+
+# Claude Code adds these messages in the user role while compacting context.
+# They are context supplied by the harness, not standing user preferences.
+SYSTEM_REMINDER = re.compile(r"<system-reminder\b[^>]*>.*?(?:</system-reminder\s*>|\Z)", re.I | re.S)
+CLAUDE_SUMMARY = "This session is being continued from a previous conversation"
+CLAUDE_COMPACT_PREFIX = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
+CLAUDE_COMPACT_TASK = "Your task is to create a detailed summary of the conversation so far"
+
+
+def user_text(text):
+    """Remove harness reminders while retaining the user's surrounding text."""
+    return SYSTEM_REMINDER.sub("", str(text or "")).strip()
+
+
+def summary_context(text):
+    body = user_text(text)
+    return body.startswith(CLAUDE_SUMMARY) or (
+        body.startswith(CLAUDE_COMPACT_PREFIX) and CLAUDE_COMPACT_TASK in body[:1024]
+    )
+
+
 def unquoted(text):
     """A message without the quotes around the whole of it: `opencode run
     "..."` sends its message wrapped in them."""
@@ -220,7 +241,10 @@ def rule_sentence(text):
     """The first sentence of the user's that is a standing rule: it starts like
     one, says it is meant to last (LASTING_START or LASTING), has at least four
     words, and does not point back at the conversation. Or None."""
-    for sentence in SENTENCES.split(unquoted(" ".join(str(text or "").split()))):
+    body = user_text(text)
+    if summary_context(body):
+        return None
+    for sentence in SENTENCES.split(unquoted(" ".join(body.split()))):
         if DEICTIC.search(sentence) or not 12 <= len(sentence) <= 160:
             continue
         if CONDITIONAL.search(sentence) and len(sentence.split()) >= 5:
@@ -247,7 +271,7 @@ def stated_rules(items):
     out = []
     started = False
     for i, it in enumerate(items):
-        if it.get("kind") in ("action", "checkpoint"):
+        if it.get("kind") == "action" or (it.get("kind") == "checkpoint" and not it.get("harness_only")):
             started = True
         elif started and it.get("kind") == "user" and (sentence := rule_sentence(it.get("content"))):
             out.append((i, sentence))

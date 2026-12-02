@@ -21,6 +21,7 @@ What changed in each release of Songe, from the pull requests merged into
   was given (#354).
 
 ### Learning
+- Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
 - Check: with Frontier distillation on, the answer in use gets one cloud
   verdict a Dream, not one per strength (#357); a first Dream reuses the
   original model's answers for its health measure (#361); cold references are
