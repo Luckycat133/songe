@@ -29,6 +29,7 @@ What changed in each release of Songe, from the pull requests merged into
   refused (#387).
 
 ### Machines and model servers
+- Owned MLX model switches release the previous model before checking memory for the incoming model.
 - Deep Dream disk space for NF4/FP4 checkpoints is budgeted from the original
   matrix shapes, not the packed ones (#386).
 - Captured records whose optional tool lists are null are read as empty
