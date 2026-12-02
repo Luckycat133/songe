@@ -1107,7 +1107,7 @@ def test_an_explicit_off_survives_first_use(config, store):
     assert registry.observe(config, store, model)["learning_level"] == "off"
 
 
-def test_foreground_traffic_cancels_a_running_review(monkeypatch):
+def test_foreground_traffic_cancels_a_running_review(monkeypatch, store):
     import asyncio
     from types import SimpleNamespace
 
@@ -1128,7 +1128,7 @@ def test_foreground_traffic_cancels_a_running_review(monkeypatch):
         in_flight = {}
         last_traffic = 0.0
         traffic_revision = 0
-        installation_store = None
+        installation_store = store
         installation_config = SimpleNamespace(upstream_url="http://x", server_source_url="")
         upstream = None
         platform = SimpleNamespace(memory=lambda: SimpleNamespace(pressure="normal"))
