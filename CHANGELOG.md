@@ -35,6 +35,11 @@ What changed in each release of Songe, from the pull requests merged into
   (#374).
 - Dependencies: the python group updated (#375).
 
+### Fixes
+- Switching to another owned MLX model releases the current one before memory
+  admission, so a switch that fits once the old model is gone is no longer
+  refused (#360).
+
 ### Docs
 - README, DESIGN and ROADMAP agree on Ollama, Linux and Windows support,
   the optional cloud model and the tagline (#329).

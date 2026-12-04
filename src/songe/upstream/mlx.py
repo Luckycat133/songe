@@ -68,7 +68,7 @@ class MLX:
         self.url = self.config.upstream_url
         platform = current()
         baseline = await asyncio.to_thread(
-            admit, platform, weight_bytes(self.config.model)
+            admit, platform, weight_bytes(model or self.config.model)
         )
         self.stopping = False
         self.finished = threading.Event()
@@ -136,13 +136,18 @@ class MLX:
         if self.version == version and self.process and self.process.returncode is None:
             return
 
-        await asyncio.to_thread(admit, current(), weight_bytes(version["artifact"]))
         # mlx-lm caches model/adapter pairs. Release our previous cache before
         # warming another binding, rather than retaining whole model copies.
         if self.version and self.version != version:
             await self.close()
             self.process, self.watchdog = None, None
+        # Admission is decided on telemetry after the previous owned allocation
+        # has been released, so a switch that fits once the old model is gone is
+        # not refused as though both models had to coexist (#360). When nothing
+        # is running this is the pre-start check; start() re-checks with the
+        # model it is actually about to load.
         if self.process is None:
+            await asyncio.to_thread(admit, current(), weight_bytes(version["artifact"]))
             await self.start(version["artifact"])
         from .supervisor import owns_endpoint
 
