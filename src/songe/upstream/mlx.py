@@ -136,12 +136,15 @@ class MLX:
         if self.version == version and self.process and self.process.returncode is None:
             return
 
-        await asyncio.to_thread(admit, current(), weight_bytes(version["artifact"]))
-        # mlx-lm caches model/adapter pairs. Release our previous cache before
-        # warming another binding, rather than retaining whole model copies.
+        # Release the previously owned model before admission: a deliberate
+        # switch between owned models must be judged on the memory that will
+        # actually be available once the old allocation is gone, not on both
+        # resident models at once. An up-front admission is kept only for the
+        # very first load, when nothing is running yet.
         if self.version and self.version != version:
             await self.close()
             self.process, self.watchdog = None, None
+        await asyncio.to_thread(admit, current(), weight_bytes(version["artifact"]))
         if self.process is None:
             await self.start(version["artifact"])
         from .supervisor import owns_endpoint
