@@ -102,12 +102,53 @@ def _sinkhorn():
     return True
 
 
+def _inkling():
+    # Only the isolated learner imports this compatibility module. The VLM
+    # serving environment remains independent and keeps its native kernels.
+    module = sys.modules.get("mlx_lm.models.inkling2.layers")
+    if module is None or not hasattr(module, "_use_kernels"):
+        return False
+    if not getattr(module._use_kernels, "__songe__", False):
+        def reference_kernels():
+            return False
+
+        reference_kernels.__songe__ = True
+        module._use_kernels = reference_kernels
+
+    original = module._attention_reference
+    if not getattr(original, "__songe_query_blocks__", False):
+        def attention_reference(query, key, value, position_bias, sinks, *,
+                                scale, window, query_positions, key_positions):
+            # The upstream reference allocates float32 [B,H,L,S] matrices.
+            # Attention is independent across query positions. Recompute each
+            # bounded query block in backward, keeping every key/value and its
+            # gradient, absolute positions, sinks, GQA and window semantics.
+            def block(q, k, v, bias, sink, qpos, kpos):
+                return original(q, k, v, bias, sink, scale=scale, window=window,
+                                query_positions=mx.stop_gradient(qpos),
+                                key_positions=mx.stop_gradient(kpos))
+
+            checkpointed = mx.checkpoint(block)
+            return mx.concatenate([
+                checkpointed(query[:, :, start:start + 128], key, value,
+                             position_bias[:, start:start + 128],
+                             sinks[:, start:start + 128],
+                             query_positions[..., start:start + 128], key_positions)
+                for start in range(0, query.shape[2], 128)
+            ], axis=1)
+
+        attention_reference.__songe_query_blocks__ = True
+        module._attention_reference = attention_reference
+    return True
+
+
 def apply():
     """Patch whatever the loaded model uses. Safe to call more than once."""
     for name, patch in (
         ("gated_delta", _gated_delta),
         ("attention_sinks", _sinks),
         ("sinkhorn", _sinkhorn),
+        ("inkling_reference_kernels", _inkling),
     ):
         if patch():
             _applied.add(name)

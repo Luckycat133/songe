@@ -262,3 +262,5 @@ Where Songe is going: [ROADMAP.md](ROADMAP.md). Common questions:
 [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
 
 Licensed under [Apache-2.0](LICENSE).
+
+Local integration: [native learning recovery and compatibility](docs/LOCAL_RECOVERY.md).

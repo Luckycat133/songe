@@ -14,6 +14,8 @@ def collect_work(store, config, protected=()):
 
     configuration, base = training_fingerprint(config), base_fingerprint(config)
     for night in store.nights():
+        if night["model_id"] != store.model_id:
+            continue
         if night["status"] == "interrupted" and not resumable(
             night, store, config, configuration=configuration, base=base
         ):
@@ -24,18 +26,26 @@ def collect_work(store, config, protected=()):
     with store.connect() as db:
         for row in db.execute("SELECT artifact,adapter,training_adapter FROM versions"):
             retained.update(Path(p).resolve() for p in row if p)
-    accepted = {n["id"] for n in store.nights() if n["status"] == "accepted"}
+    own_nights = {n["id"]: n for n in store.nights()
+                  if n["model_id"] == store.model_id}
+    accepted = {n["id"] for n in own_nights.values() if n["status"] == "accepted"}
     terminal = {
         n["id"]
         for n in store.nights()
-        if n["status"] in {"failed", "rejected", "discarded", "waiting"}
+        if n["model_id"] == store.model_id
+        and n["status"] in {"failed", "rejected", "discarded", "waiting"}
     }
     identity = store.get("installation_id")
     from ..artifacts.storage import artifact_roots
+    from .checkpoint_retention import recover_pending, retain_terminal
+
+    roots = list(artifact_roots(store.root))
+    for directory in roots:
+        recover_pending(store, directory)
 
     for marker in (
         marker
-        for directory in artifact_roots(store.root)
+        for directory in roots
         for marker in (directory / "versions").glob("night-*/songe_work.json")
     ):
         try:
@@ -77,6 +87,11 @@ def collect_work(store, config, protected=()):
                 )
                 if config.model:
                     keep.add(Path(config.model).resolve())
+                # Published paths cannot move. Verify an independent terminal
+                # copy before pruning; reuse this exact native keep set on
+                # later runs so legal export pruning remains reentrant.
+                retain_terminal(store, config, work, own_nights[meta["night"]],
+                                move=False, retained=keep)
                 for child in marker.parent.iterdir():
                     if child.name == "songe_work.json" or any(
                         p == child.resolve() or p.is_relative_to(child.resolve())
@@ -112,6 +127,10 @@ def collect_work(store, config, protected=()):
                         except (OSError, ValueError):
                             continue
             continue
+        # Keep the original terminal tree, including gate references/evidence,
+        # under the private recovery root before removing derived exports.
+        # A failure preserves the source or an identifiable *.pending tree.
+        retain_terminal(store, config, work, own_nights[meta["night"]], move=True)
         # Fusions can live in the LM Studio library rather than the data root.
         artifacts = []
         if config.models_dir:
@@ -142,7 +161,7 @@ def collect_work(store, config, protected=()):
         collect_derived(store.root, work, artifacts, retained)
         for artifact in artifacts:
             remove_owned(artifact, identity)
-        shutil.rmtree(work)
+        # Work moved into its verified recovery package; never delete it here.
 
 
 def collect_derived(root, work, artifacts, retained):

@@ -139,7 +139,8 @@ def artifact_roots(root):
     from ..log import Store
 
     root = Path(root).resolve()
-    identity = Store(root).get("installation_id")
+    # Cleanup reads an initialized installation; never acquire a schema writer.
+    identity = Store.open_existing(root).get("installation_id")
     yield root
     registry = root / "artifact-roots.json"
     for entry in (
@@ -305,7 +306,7 @@ def held_bytes(store, target):
 def phase_requirements(config, store, platform, *, calibration=False):
     """Peak disk budget from local tensor geometry and measured file sizes."""
     from ..backends import resolve_kind
-    from ..models.convert import source_key
+    from ..models.convert import derived_mlx_key, source_key
     from ..models.gguf import read_gguf
     from ..upstream.protection import weight_bytes
 
@@ -345,13 +346,13 @@ def phase_requirements(config, store, platform, *, calibration=False):
         if (
             backend == "mlx"
             and not (
-                target / "models" / (key + "-mlx") / "songe_conversion.json"
+                target / "models" / (derived_mlx_key(key) + "-mlx") / "songe_conversion.json"
             ).is_file()
         ):
             conversions += dense
     elif backend == "mlx" and config.model_ref.get("format") == "safetensors":
         key = source_key(source)
-        if not (target / "models" / (key + "-mlx") / "songe_conversion.json").is_file():
+        if not (target / "models" / (derived_mlx_key(key) + "-mlx") / "songe_conversion.json").is_file():
             conversions += original
     from ..sleep.fuse import candidate_kind
 

@@ -112,13 +112,12 @@ def unsummarised(messages):
     return kept if len(kept) != len(messages) else None
 
 
-# A conversation whose earlier turns were never recorded (the agent trimmed
-# its history, or the chat was open before Songe started): read for notes and
-# practice, never a training context or a test moment (#263).
+# An unknown earlier history can be read for notes/practice, but is never
+# a real training context or a held-out test moment (upstream #263).
 UNLINKED = "history not recorded"
 
 
-def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked=False):
+def extract(exchanges, public_model=None, *, prefixes=None, steps=None, reviewed=None, unlinked=False):
     """Reconstruct roots chronologically; all branches inherit the original split.
 
     On prefix compaction/mutation there is no evidence of continuity; such turns
@@ -193,7 +192,7 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
         # A fresh user instruction ends it; explicit corrections/retries and
         # approvals are consequences of the current task, not a new task.
         for parent_id, length in ancestors:
-            after = subtask_tail(messages[length:])
+            after = subtask_tail(messages[length:], reviewed=reviewed)
             if len(after) > len(steps[parent_id].hindsight):
                 steps[parent_id].hindsight = after
                 steps[parent_id].observed_id = row["id"]
@@ -222,14 +221,14 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
         prefixes[digest(messages + [action])] = (sid, root)
     for step in steps.values():
         for index, message in enumerate(step.context):
-            if message.get("role") == "user" and user_signal(message) is None:
+            if message.get("role") == "user" and user_signal(message, reviewed=reviewed) is None:
                 step.task = digest(step.context[: index + 1])
         # One session is cut at each new instruction. That part, not the whole
         # session, is what is counted, cleaned and set aside for tests: people
         # work in one session all day, and it would never yield a third one.
         step.conversation = step.task or step.conversation
         step.env_fingerprint = digest(step.tools)
-        step.signal, step.strength, step.evidence, step.answer_hint = signal_for(step)
+        step.signal, step.strength, step.evidence, step.answer_hint = signal_for(step, reviewed=reviewed)
     return list(steps.values())
 
 
@@ -294,10 +293,11 @@ def reply_key(step):
     return digest([message_key(hindsight[-1]), message_key(prior)])
 
 
-def user_signal(message):
+def user_signal(message, *, reviewed=None):
     key = message_key(message)
-    if key in REVIEWED:
-        return REVIEWED[key]
+    meanings = REVIEWED if reviewed is None else reviewed
+    if key in meanings:
+        return meanings[key]
     text = str(message.get("content", "")).strip().lower()
     for kind, phrases in (
         ("user_correction", CORRECTIONS),
@@ -311,7 +311,7 @@ def user_signal(message):
     return None
 
 
-def subtask_tail(messages):
+def subtask_tail(messages, *, reviewed=None):
     """What followed an action: tool results and later steps, up to and
     including the user's next message, whatever it says. The teacher reads
     that reply itself; no phrase list decides whether it is evidence."""
@@ -320,7 +320,7 @@ def subtask_tail(messages):
         tail.append(message)
         # A correction or retry keeps the same task going (so a later fix
         # still counts); any other reply ends it, but is itself included.
-        if message.get("role") == "user" and user_signal(message) not in {
+        if message.get("role") == "user" and user_signal(message, reviewed=reviewed) not in {
             "user_correction",
             "retry",
         }:
@@ -400,7 +400,7 @@ def valid_schema(value, schema):
         return False
 
 
-def signal_for(step):
+def signal_for(step, *, reviewed=None):
     evidence, failures, hint = [], [], None
     action = step.action
     seen = {digest(c.get("function", c)) for c in tool_calls(action)}
@@ -425,10 +425,10 @@ def signal_for(step):
                     hint = action
                 else:
                     failures.append(outcome)
-        elif role == "user" and user_signal(message):
+        elif role == "user" and user_signal(message, reviewed=reviewed):
             evidence.append(message)
-            failures.append(user_signal(message))
-            if user_signal(message) == "approval":
+            failures.append(user_signal(message, reviewed=reviewed))
+            if user_signal(message, reviewed=reviewed) == "approval":
                 hint = action
     if hint is not None:
         kind = (

@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from ..config import Config, data_dir
+from .fusion_profile import profile as full_fusion_profile
 from ..log import Store
 from ..storage import write_json
 
@@ -496,6 +498,23 @@ def collect_calibration(root, store, *, leased=False):
             shutil.rmtree(old)
 
 
+def _observed_peak_corrections(saved, model):
+    """Retain only proven conservative factors from this exact model profile."""
+    if saved.get("model") != model:
+        return {}
+    retained = {}
+    for key in ("peak_correction", "device_peak_correction"):
+        factor = saved.get(key)
+        if type(factor) not in (int, float):
+            continue
+        try:
+            if factor > 0 and math.isfinite(factor):
+                retained[key] = max(1.0, factor)
+        except OverflowError:
+            pass  # Not a usable finite native correction.
+    return retained
+
+
 def _measure(config, root, lengths):
     import gc
 
@@ -503,7 +522,7 @@ def _measure(config, root, lengths):
     from ..memory import TrainingPlatform, admit
     from ..platform import Rooted, current
     from ..schedule import probe
-    from .calibration_state import measure_pool, policy_key
+    from .calibration_state import measure_pool, policy_key, fusion_measurement_missing
     from .fuse import candidate_kind, evaluation_model, export_candidate
     from .measurement import Meter
     from .prompts import paired_prompts
@@ -522,11 +541,17 @@ def _measure(config, root, lengths):
             "Hardware probes are unavailable; calibration requires live memory telemetry"
         )
     saved = store.get("calibration") or {}
+    previous_memory = saved.get("memory_baseline") or {}
     previous_policy = (saved.get("progress") or {}).get("policy")
     if saved.get("model", policy.model) != policy.model or (
         previous_policy and previous_policy != policy_key(policy)
-    ):
-        saved = {}
+    ) or fusion_measurement_missing(policy, saved):
+        # Also discard stale capacity limits/dimensions: otherwise probe_sizes
+        # treats an adapter-only geometry as done and never measures new phases.
+        # New measurements never inherit old rows/progress. Keep observed
+        # correction lower bounds only when the old hardware can be checked
+        # against this run's baseline below, before any model allocation.
+        saved = _observed_peak_corrections(saved, policy.model) if previous_memory else {}
     rows = [
         r
         for r in saved.get("rows", [])
@@ -542,7 +567,6 @@ def _measure(config, root, lengths):
         for h in saved.get("held", [])
         if h["needed_bytes"] + margin > baseline.available
     ]
-    previous_memory = saved.get("memory_baseline") or {}
     if previous_memory and (
         previous_memory.get("total") != baseline.total
         or [
@@ -582,7 +606,9 @@ def _measure(config, root, lengths):
     # Summaries are frozen-base forwards too. Their memory is measured, cached,
     # and included in the admission envelope alongside teacher/train/export.
     with Meter(platform, baseline, backend, policy.guard_min_interval) as summarizing:
-        samples, target, pool = measure_pool(policy, store, backend.tokenizer)
+        samples, target, pool = measure_pool(
+            policy, store, backend.tokenizer, saved.get("samples", ())
+        )
     teacher_target = max((s["teacher_sequence"] for s in samples), default=0)
     backend.sample = full_length_sampler(backend)
     # Explicit calibration without experience still measures the requested
@@ -711,6 +737,10 @@ def _measure(config, root, lengths):
             # Long real teachers are measured on their own ladder below, so
             # one long conversation cannot make every probe large.
             full_student, measured_teacher = student, teacher
+            # Release only unused buffers left after the previous train()
+            # returned. Do this before Meter samples its entry, then reset the
+            # phase counter; the native whole-run guard is never reset here.
+            getattr(backend, "release", lambda: None)()
             backend.reset_peak_memory()
             phase("teacher")
             with Meter(
@@ -722,6 +752,9 @@ def _measure(config, root, lengths):
                 backend.compare(full_student, measured_teacher, y)
                 forward = time.perf_counter() - start
                 teaching.sample()
+            # Keep the next phase entry free of unused rollout/teacher
+            # buffers. Live tensors and the prior phase peak remain recorded.
+            getattr(backend, "release", lambda: None)()
             backend.reset_peak_memory()
             phase("train")
             with Meter(
@@ -749,6 +782,8 @@ def _measure(config, root, lengths):
             if kind != "mlx-adapter" and "export" not in phases:
                 backend.save(work / "adapter")
                 phase("export")
+                if getattr(backend, "kind", None) == "mlx":
+                    backend.mx.clear_cache()
                 with Meter(
                     platform, baseline, backend, policy.guard_min_interval
                 ) as exporting:
@@ -774,6 +809,10 @@ def _measure(config, root, lengths):
                         replace(backend.config, model=str(model)),
                         lambda: None,
                         train=False,
+                        **({"share_from": backend} if (
+                            kind == "mlx-fused" and getattr(backend, "kind", None) == "mlx"
+                            and full_fusion_profile(policy) is not None
+                        ) else {}),
                     )
                     fused.sample = full_length_sampler(fused)
                     fused.kl_from(backend, student, teacher, y)
@@ -875,7 +914,8 @@ def next_teacher(saved, teacher_target):
         default=None,
     )
     if bound is None:
-        return min(teacher_target, max(2 * measured, measured + 1))
+        candidate = min(teacher_target, max(2 * measured, measured + 1))
+        return teacher_target if close_enough(candidate, teacher_target) else candidate
     if close_enough(measured, bound):
         return None
     return min(teacher_target, (measured + bound) // 2)
@@ -888,6 +928,8 @@ def measure_teachers(
     own: samples whose teacher does not fit today's free memory wait."""
     from .measurement import Meter
 
+    if hold_teacher_budget(policy, store, saved, baseline, target, pool, teacher_target):
+        return
     tokens = backend.tokenizer.encode(
         "Read this short local calibration passage. ", add_special_tokens=False
     )
@@ -900,6 +942,10 @@ def measure_teachers(
         }
         save_progress(policy, store, saved, target, pool)
         prompt = (tokens * (length // len(tokens) + 1))[: max(1, length - len(y))]
+        # A teacher-only probe uses the same clean phase boundary as the
+        # joint probes; do not count a previous unit's unused allocator cache
+        # as a live full-context requirement. The guard retains its history.
+        getattr(backend, "release", lambda: None)()
         backend.reset_peak_memory()
         start = time.perf_counter()
         with Meter(platform, baseline, backend, policy.guard_min_interval) as meter:
@@ -922,6 +968,57 @@ def measure_teachers(
         saved.pop("in_progress", None)
         save_progress(policy, store, saved, target, pool)
         print(json.dumps(row), flush=True)
+        if hold_teacher_budget(policy, store, saved, baseline, target, pool, teacher_target):
+            return
+
+
+def hold_teacher_budget(policy, store, saved, baseline, target, pool, teacher_target):
+    """Yield only after a real success exceeds normal slice admission today."""
+    from .calibration_state import normal_admission_needed, normal_budget_inputs_hash, policy_key, teacher_row_hash
+    from .sizing import choose_size, corrected
+
+    if baseline.vram:
+        return False
+    rows = saved.get("teacher_rows", [])
+    if not rows:
+        return False
+    row = max(rows, key=lambda item: item["teacher_sequence"])
+    if row["teacher_sequence"] >= teacher_target:
+        return False
+    selected = choose_size(policy, saved, baseline, store.get("memory_pressure_history", {}))
+    if (not selected or "max_teacher_sequence" not in selected
+            or selected["max_teacher_sequence"] >= row["teacher_sequence"]
+            or selected["response_tokens"] < policy.response_tokens):
+        return False
+    peak = max(corrected(saved)["teacher_rows"], key=lambda item: item["teacher_sequence"])["host_peak_bytes"]
+    host = max(peak, selected["host_bytes"])
+    needed = host + max(host // 20, selected["prediction_error_bytes"])
+    if needed + selected["margin_bytes"] <= baseline.available:
+        return False
+    hold = {"kind": "teacher", "teacher_sequence": row["teacher_sequence"],
+            "needed_bytes": needed, "normal_admission_budget": True,
+            "normal_admission": {"schema": 1, "policy": policy_key(policy),
+                "teacher_sequence": row["teacher_sequence"], "raw_row_sha256": teacher_row_hash(row),
+                "budget_inputs_sha256": normal_budget_inputs_hash(saved),
+                "factor": max(1.0, saved.get("peak_correction") or 1.0),
+                "row_corrected_host_bytes": peak, "selected_host_bytes": selected["host_bytes"],
+                "selected_prediction_error_bytes": selected["prediction_error_bytes"],
+                "selected_max_teacher_sequence": selected["max_teacher_sequence"],
+                "margin_bytes": selected["margin_bytes"], "available_before_load": baseline.available,
+                "total_bytes": baseline.total}}
+    if normal_admission_needed(saved, hold) is None:
+        return False
+    if saved.get("in_progress"):
+        hold["paused_probe"] = saved["in_progress"]
+    previous = saved.setdefault("held", [])
+    if not any(item.get("normal_admission_budget") is True
+               and item.get("normal_admission") == hold["normal_admission"]
+               and item.get("kind") == "teacher" and item.get("teacher_sequence") == hold["teacher_sequence"]
+               and item.get("needed_bytes") == needed for item in previous):
+        previous.append(hold)
+    saved.pop("in_progress", None)  # No teacher is executing after this synchronous yield.
+    save_progress(policy, store, saved, target, pool)
+    return True
 
 
 def admit_phase(config, store, platform, phase):
@@ -929,7 +1026,16 @@ def admit_phase(config, store, platform, phase):
     from ..memory import admit
     from .sizing import cost_model, predict
 
-    rows = (store.get("calibration") or {}).get("rows", [])
+    saved = store.get("calibration") or {}
+    rows = saved.get("rows", [])
+    from .calibration_state import fusion_policy, fusion_row_valid, FUSION_PHASES
+    fusion = fusion_policy(config)
+    if fusion is not None and phase in FUSION_PHASES:
+        if (saved.get("progress") or {}).get("fusion_policy") != fusion:
+            raise ValueError("Full-VLM fusion calibration is stale; recalibrate export/fused_evaluation")
+        rows = [r for r in rows if fusion_row_valid(r)]
+        if not rows:
+            raise ValueError("Full-VLM fusion phase measurements are missing; calibration is required")
     phases = [
         r | r["phase_peaks"][phase] for r in rows if phase in r.get("phase_peaks", {})
     ]

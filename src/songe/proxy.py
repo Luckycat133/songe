@@ -39,6 +39,18 @@ HOP = {
 CAPTURE_LIMIT = 16 * 1024 * 1024
 
 
+class ClosingStreamingResponse(StreamingResponse):
+    def __init__(self, *args, close, **kwargs):
+        self.close = close
+        super().__init__(*args, **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.close()
+
+
 def headers(raw, changed=False):
     nominated = set()
     for k, v in raw:
@@ -301,6 +313,61 @@ async def open_upstream(client, upstream_request, request):
         await asyncio.gather(watching, sending, return_exceptions=True)
 
 
+async def prepare_chat(dual, model, version, learner, config, request):
+    """Watch disconnect only after relay consumed the full request body.
+
+    Mark a completed reservation inside its task, before a simultaneous
+    disconnect can win the race. The admission finally then owns its release.
+    """
+    async def preparing():
+        route = await dual.chat(model, version, learner, config)
+        request.scope["songe_dual_reserved"] = True
+        return route
+
+    async def disconnected():
+        while True:
+            if (await request.receive())["type"] == "http.disconnect":
+                return
+
+    working = asyncio.create_task(preparing())
+    watching = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait(
+            {working, watching}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if watching in done:
+            await watching  # Do not mislabel a receive fault as a disconnect.
+            raise ClientDisconnect()
+        return await working
+    finally:
+        watching.cancel()
+        if not working.done():
+            working.cancel()
+        await asyncio.gather(watching, working, return_exceptions=True)
+
+
+def model_catalog(config, store):
+    """Expose raw learner identity and its own context ceiling as metadata only."""
+    from .models import registry
+    from .models.names import catalog
+
+    rows = []
+    seen = set()
+    primary = config.model_ref.get("serving_id") or config.base_identifier
+    for raw, public in catalog(config, store).items():
+        if public in seen:
+            continue
+        seen.add(public)
+        row = {"id": public, "object": "model", "owned_by": "songe", "root": raw}
+        registered = registry.find(store, raw)
+        context = (registered["config"].get("context_window") if registered
+                   else config.context_window if raw == primary else None)
+        if isinstance(context, int) and not isinstance(context, bool) and context > 0:
+            row["context_length"] = context
+        rows.append(row)
+    return rows
+
+
 async def until_disconnect(request, work):
     """work's result; ClientDisconnect, with work cancelled, if the client
     leaves first."""
@@ -324,6 +391,7 @@ async def until_disconnect(request, work):
         await asyncio.gather(doing, watching, return_exceptions=True)
 
 
+
 def create_app(config=None, store=None, client=None, scheduler=None):
     config = config or Config.load()
     store = store or Store(interface_data_dir())
@@ -341,10 +409,21 @@ def create_app(config=None, store=None, client=None, scheduler=None):
     cached_version = store.version()
     owns_client = client is None
     client = client or httpx.AsyncClient(
-        timeout=httpx.Timeout(600, connect=5),
+        # The owned Splash route may legitimately prefill/think without bytes.
+        # Keep a bounded connect; do not abort its inference on a read timer.
+        timeout=httpx.Timeout(None if config.splash_bindings_file else 600, connect=5),
         trust_env=False,
         limits=httpx.Limits(max_connections=128, max_keepalive_connections=32),
     )
+    dual = None
+    if config.splash_bindings_file:
+        if scheduler is None:
+            raise ValueError("Private Splash chat requires the existing ModelScheduler")
+        from .dual_engine import DualEngine
+
+        dual = DualEngine(config, store.root, scheduler.upstream, client)
+        dual.scheduler = scheduler
+        scheduler.dual_engine = dual
     tasks = set()
     # Recordings get their own thread: a write waiting on the database lock
     # (Store.record retries for up to a minute) must not take the shared
@@ -431,6 +510,8 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                 await asyncio.gather(refresh_task, return_exceptions=True)
             if scheduler:
                 await scheduler.close()
+            if dual:
+                await dual.close()
             if owns_client:
                 await client.aclose()
 
@@ -441,10 +522,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             return JSONResponse(
                 {
                     "object": "list",
-                    "data": [
-                        {"id": model, "object": "model", "owned_by": "songe"}
-                        for model in dict.fromkeys(catalog(config, store).values())
-                    ],
+                    "data": model_catalog(config, store),
                 }
             )
         if scheduler:
@@ -453,7 +531,10 @@ def create_app(config=None, store=None, client=None, scheduler=None):
         try:
             if scheduler:
                 try:
-                    await scheduler.wake()
+                    if dual:
+                        await dual.wake_chat()
+                    else:
+                        await scheduler.wake()
                 except Exception as exc:
                     # The agent gets an error it can show, not a bare 500.
                     logging.getLogger("songe").warning("wake_failed", exc_info=True)
@@ -470,6 +551,10 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                     )
             return await relay(request)
         finally:
+            # Failed/cancelled preparation never leaves a reservation behind.
+            if dual and request.scope.get("songe_dual_reserved") and not request.scope.get("songe_stream_claimed"):
+                dual.finish_chat()
+                request.scope["songe_dual_reserved"] = False
             if scheduler:
                 scheduler.release("admission")
 
@@ -494,7 +579,22 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             logger.error("version_read_failed_using_cached_binding")
         version = cached_version
         serving = None
+        chat_route = None
         binding = version["id"] if version else "base"
+
+        early_recorded = False
+
+        def record_incomplete(status, response=None):
+            # Preserve valid early-failed requests without inventing usage or
+            # treating a failed/abandoned exchange as a training sample.
+            nonlocal early_recorded
+            if (not early_recorded and isinstance(original, dict)
+                    and request.url.path == "/v1/chat/completions"
+                    and not learn_off(request.headers, original)):
+                early_recorded = True
+                queue_record(request.url.path, original, response, status, False,
+                             binding, started, capture_bytes=len(body))
+
         try:
             original = json.loads(body) if body else None
             selected_config = config
@@ -530,6 +630,9 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                         # served by the primary model's version.
                         version, binding = None, f"{requested}:base"
                 if model:
+                    if dual and model not in aliases and registry.find(store, model) is None:
+                        return JSONResponse({"error": {"message": f"Model {requested!r} is not exposed by Songe",
+                            "type": "invalid_request_error", "code": "model_not_found"}}, 404)
                     row = await asyncio.to_thread(
                         registry.observe, config, store, model, refs
                     )
@@ -551,8 +654,29 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                         )
                         if serving:
                             binding = serving["id"]
-                    if serving and scheduler and hasattr(scheduler, "ensure_model"):
-                        await scheduler.ensure_model(model, serving)
+                    if dual:
+                        chat_route = await prepare_chat(
+                            dual, model, version, selected, selected_config, request
+                        )
+                        binding = chat_route["revision"]
+                    request.scope.setdefault("songe_metrics", {}).update({
+                        "adapter_revision": (
+                            chat_route["revision"] if chat_route else serving["id"] if serving else version["id"] if version else "base"
+                        ),
+                    })
+                    if chat_route:
+                        request.scope["songe_metrics"].update(serving_engine=chat_route["kind"],
+                            splash_revision=chat_route.get("splash_revision"), learned_applied=chat_route["learned"])
+                    if not chat_route and serving and scheduler and hasattr(scheduler, "ensure_model"):
+                        from time import perf_counter
+
+                        ensure_started = perf_counter()
+                        try:
+                            await scheduler.ensure_model(model, serving)
+                        finally:
+                            request.scope["songe_metrics"]["model_ensure_seconds"] = (
+                                perf_counter() - ensure_started
+                            )
             if isinstance(original, dict) and (
                 is_alias or (version or serving) and requested
             ):
@@ -576,6 +700,12 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                     mapped["model"] = scheduler.upstream.request_model(serving)
                 if config.upstream == "mlx":
                     mapped["adapters"] = version.get("adapter") if version else None
+                if chat_route:
+                    mapped["model"] = chat_route["model"]
+                    if chat_route["kind"] == "splash":
+                        mapped.pop("adapters", None)
+                    else:
+                        mapped["adapters"] = chat_route.get("adapter")
                 if request.url.path == "/v1/chat/completions" and learner is not None:
                     # Quick Dream: the session's lessons in the system message.
                     # The recorded request stays the agent's own (original).
@@ -593,8 +723,17 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                 changed = True
                 if isinstance(requested, str) and mapped["model"] != requested:
                     rename = (mapped["model"], requested)
-        except (ValueError, TypeError):
-            pass
+        except ClientDisconnect:
+            record_incomplete(499)
+            return Response(status_code=499)
+        except asyncio.CancelledError:
+            record_incomplete(499)
+            raise
+        except (ValueError, TypeError) as exc:
+            if dual and original is not None:
+                error = {"error": {"message": str(exc)[:300], "type": "model_binding_unavailable"}}
+                record_incomplete(502, error)
+                return JSONResponse(error, 502)
         except Exception as exc:
             # Any binding failure (server SDK errors included) reaches the
             # agent as an OpenAI-shaped error that keeps the server's reason.
@@ -602,20 +741,21 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                 logger.warning("model_load_refused %s", exc)  # Said once per try.
             else:
                 logger.exception("model_binding_unavailable")
-            return JSONResponse(
-                {
-                    "error": {
-                        "message": "Local model unavailable · "
-                        + (" ".join(str(exc).split())[:300] or type(exc).__name__),
-                        "type": "upstream_unavailable",
-                    }
-                },
-                502,
-            )
+            error = {
+                "error": {
+                    "message": "Local model unavailable · "
+                    + (" ".join(str(exc).split())[:300] or type(exc).__name__),
+                    "type": "upstream_unavailable",
+                }
+            }
+            record_incomplete(502, error)
+            return JSONResponse(error, 502)
         # A Songe-owned server runs only while Songe needs it; what no version
         # claims goes to the user's own server, which is always up.
         upstream_url = config.server_source_url or config.upstream_url
-        if serving and hasattr(getattr(scheduler, "upstream", None), "request_url"):
+        if chat_route:
+            upstream_url = chat_route["url"]
+        elif serving and hasattr(getattr(scheduler, "upstream", None), "request_url"):
             upstream_url = scheduler.upstream.request_url(serving)
         url = upstream_url.rstrip("/") + request.url.path[3:]
         if request.url.query:
@@ -633,21 +773,26 @@ def create_app(config=None, store=None, client=None, scheduler=None):
         except ClientDisconnect:
             if scheduler:
                 scheduler.release(binding)
+            record_incomplete(499)
             return Response(status_code=499)
+        except asyncio.CancelledError:
+            if scheduler:
+                scheduler.release(binding)
+            record_incomplete(499)
+            raise
         except httpx.HTTPError as exc:
             if scheduler:
                 scheduler.release(binding)
             why = upstream_failure(exc, url)
             logger.warning("upstream_unavailable %s", why)
-            return JSONResponse(
-                {
-                    "error": {
-                        "message": "Local upstream unavailable · " + why,
-                        "type": "upstream_unavailable",
-                    }
-                },
-                502,
-            )
+            error = {
+                "error": {
+                    "message": "Local upstream unavailable · " + why,
+                    "type": "upstream_unavailable",
+                }
+            }
+            record_incomplete(502, error)
+            return JSONResponse(error, 502)
 
         finished = False
 
@@ -660,6 +805,9 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             finished = True
             if scheduler:
                 scheduler.release(binding)
+            if dual and request.scope.get("songe_dual_reserved"):
+                dual.finish_chat()
+                request.scope["songe_dual_reserved"] = False
             await upstream.aclose()
 
         # Compressed bodies pass untouched: renaming would need to decode them.
@@ -718,8 +866,9 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                             capture_bytes=len(body) + len(captured),
                         )
 
-        result = StreamingResponse(
-            stream(),
+        request.scope["songe_stream_claimed"] = True
+        result = ClosingStreamingResponse(
+            stream(), close=finish,
             status_code=upstream.status_code,
             background=BackgroundTask(finish),
         )
@@ -859,6 +1008,22 @@ def create_app(config=None, store=None, client=None, scheduler=None):
         query = request.url.query
         return RedirectResponse("/" + (f"?{query}" if query else ""), status_code=308)
 
+    async def dual_control(request):
+        if rejected := guard(request, mutation=True):
+            return rejected
+        try:
+            data = await request.json()
+            if not isinstance(data, dict) or set(data) != {"action"}:
+                raise ValueError("Expected only action=park or resume")
+            return JSONResponse(await dual.maintenance(data["action"]))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, 400)
+        except Exception as exc:
+            from .dual_engine import DualEngineBusy
+            if isinstance(exc, DualEngineBusy):
+                return JSONResponse({"error": str(exc)}, 409)
+            raise
+
     app = Starlette(
         routes=[
             Route("/", index),
@@ -866,6 +1031,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             # Browsers ask for it on every page load; no icon, no 404.
             Route("/favicon.ico", lambda request: Response(status_code=204)),
             *api_routes(config, store, scheduler, release=release),
+            *([Route("/api/dual-engine/control", dual_control, methods=["POST"])] if dual else []),
             *[
                 Route(path, forward, methods=methods)
                 for path, methods in (
@@ -880,6 +1046,15 @@ def create_app(config=None, store=None, client=None, scheduler=None):
         lifespan=lifespan,
     )
     app.mount("/assets", RevalidatedFiles(directory=assets), name="assets")
+    from .request_metrics import RequestMetricsMiddleware
+
+    app.add_middleware(
+        RequestMetricsMiddleware,
+        output_dir=store.root / "request-metrics",
+        source="songe",
+        configuration={"runtime_version": __version__},
+        ensure_stream_usage=bool(config.splash_bindings_file),
+    )
     return app
 
 

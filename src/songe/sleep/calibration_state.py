@@ -37,7 +37,7 @@ def sample_pool(store, config=None):
     )
 
 
-def policy_key(config):
+def _legacy_policy_key(config):
     return digest(
         {
             k: getattr(config, k)
@@ -57,8 +57,137 @@ def policy_key(config):
         }
         # Bump when measurement itself changes (cache release, footprint
         # telemetry, teachers on their own ladder): older rows must be redone.
-        | {"context_policy": 1, "measurement": 3}
+        | {"lora_targets": getattr(config, "lora_targets", []), "context_policy": 1, "measurement": 3}
     )
+
+
+def fusion_policy(config):
+    """Only explicit enabled fusion changes the calibration policy."""
+    if not getattr(config, "splash_bindings_file", ""):
+        return None
+    from .fusion_profile import profile
+    row = profile(config)
+    if row is None:
+        return None
+    import hashlib
+    from pathlib import Path
+    worker = Path(row["worker"])
+    dependencies = {}
+    for name in ("fused_artifact.py", "adapter_provenance.py"):
+        dependency = worker.parent / name
+        if dependency.is_file():
+            dependencies[name] = hashlib.sha256(dependency.read_bytes()).hexdigest()
+    from ..backends import mlx_memory_budget, shared_weights
+    allocator_source = Path(mlx_memory_budget.__file__)
+    allocator_policy = {
+        "name": mlx_memory_budget.ALLOCATOR_POLICY,
+        "sha256": hashlib.sha256(allocator_source.read_bytes()).hexdigest(),
+    }
+    sharing = {"name": shared_weights.SHARING_POLICY,
+               "sha256": hashlib.sha256(Path(shared_weights.__file__).read_bytes()).hexdigest()}
+    return {"effective_kind":"mlx-fused", "allocator_policy":allocator_policy,
+            "shared_evaluation":sharing, "dtype":row["dtype"],
+            "memory_limit_bytes":row["memory_limit_bytes"],
+            "worker_sha256":hashlib.sha256(worker.read_bytes()).hexdigest(),
+            "dependencies_sha256":dependencies}
+
+
+def checkpoint_policy(config):
+    """Identify the changed Inkling MLX allocation policy without model imports."""
+    import platform
+    import sys
+    from pathlib import Path
+
+    backend = config.backend
+    if backend == "auto":
+        backend = ("mlx" if sys.platform == "darwin" and platform.machine() == "arm64"
+                   and config.torch_options.get("device", "auto") == "auto" else "torch")
+    if backend != "mlx" or not config.model:
+        return None
+    try:
+        model = json.loads((Path(config.model) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(model, dict) and model.get("model_type") == "inkling2_loop":
+        return "mlx-inkling-all-decoder-classes-frozen-prefix-query128-v3"
+    return None
+
+
+def weight_io_policy(config):
+    """Bind eligible Darwin MLX safetensors measurements to loader IO code.
+
+    The helper imports only stdlib; inspecting its source never loads MLX or
+    opens weight data. Other platforms, backends and formats retain old keys.
+    """
+    import hashlib
+    import platform
+    import sys
+    from pathlib import Path
+
+    if sys.platform != "darwin":
+        return None
+    backend = config.backend
+    if backend == "auto":
+        backend = ("mlx" if platform.machine() == "arm64"
+                   and config.torch_options.get("device", "auto") == "auto" else "torch")
+    if backend != "mlx" or not config.model:
+        return None
+    model = Path(config.model).expanduser()
+    try:
+        # Match mlx_lm's actual base-weight discovery, not adapter or index files.
+        if not model.is_dir() or not any(p.is_file() for p in model.glob("model*.safetensors")):
+            return None
+        from ..backends import mlx_weight_io
+        source = Path(mlx_weight_io.__file__)
+        return {"name": "darwin-owned-fd-nocache-v1",
+                "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                # A caller rollback can stop using the helper while leaving
+                # its file installed. Bind both sides of the IO contract.
+                "caller_sha256": hashlib.sha256((source.parent / "mlx.py").read_bytes()).hexdigest()}
+    except (ImportError, OSError):
+        return None
+
+
+def policy_key(config):
+    legacy = _legacy_policy_key(config)
+    fusion = fusion_policy(config)
+    existing = digest({"legacy":legacy, "fusion":fusion}) if fusion is not None else legacy
+    checkpoint = checkpoint_policy(config)
+    existing = digest({"existing":existing, "checkpoint":checkpoint}) if checkpoint is not None else existing
+    weight_io = weight_io_policy(config)
+    return digest({"existing":existing, "weight_io":weight_io}) if weight_io is not None else existing
+
+
+FUSION_PHASES = ("export", "fused_evaluation")
+
+
+def fusion_row_valid(row):
+    phases = row.get("phase_peaks", {})
+    if not isinstance(phases, dict):
+        return False
+    for phase in FUSION_PHASES:
+        measured = phases.get(phase)
+        if not isinstance(measured, dict):
+            return False
+        for resource in ("extra_host_bytes", "extra_device_bytes"):
+            value = measured.get(resource)
+            if (not isinstance(value, (int,float)) or isinstance(value,bool)
+                    or not math.isfinite(value) or value < 0):
+                return False
+    return True
+
+
+def rows_for_policy(config, rows):
+    return [r for r in rows if fusion_row_valid(r)] if fusion_policy(config) is not None else rows
+
+
+def fusion_measurement_missing(config, saved):
+    fusion = fusion_policy(config)
+    if fusion is None:
+        return False
+    rows = saved.get("rows", [])
+    return ((saved.get("progress") or {}).get("fusion_policy") != fusion
+            or not rows or any(not fusion_row_valid(r) for r in rows))
 
 
 def pool_key(steps):
@@ -129,7 +258,7 @@ def coverage(config, rows, target):
         max(
             (
                 r["sequence"]
-                for r in rows
+                for r in rows_for_policy(config, rows)
                 if dimensions(r)[1] >= config.response_tokens
                 and dimensions(r)[2] >= min(config.token_chunk, config.response_tokens)
             ),
@@ -164,7 +293,7 @@ def needs_growth(config, store):
     mark = change_mark(path) if path is not None else None
     if mark is None:
         return _needs_growth(config, store)
-    key = (str(path), getattr(store, "model_id", ""), mark, policy_key(config))
+    key = (str(path), getattr(store, "model_id", ""), mark, policy_key(config), dreams(store, config))
     if key not in _GROWTH:
         if len(_GROWTH) > 64:  # one entry per model and store version
             _GROWTH.clear()
@@ -178,30 +307,104 @@ def held_key(probe):
     )
 
 
+def teacher_row_hash(row):
+    import hashlib
+
+    return hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":"),
+                                    allow_nan=False).encode()).hexdigest()
+
+
+def normal_budget_inputs_hash(saved):
+    return teacher_row_hash({key: saved.get(key, [])
+                             for key in ("rows", "capacity_limits", "teacher_rows", "teacher_limits")})
+
+
+def normal_admission_needed(saved, hold):
+    """Validate a fully measured normal-budget hold, then reprice correction.
+
+    Invalid typed holds never get the pressure-hold multiplier exception.
+    The stored need already includes normal prediction error; correction can
+    only raise the retry budget, never lower its original measured envelope.
+    """
+    try:
+        proof = hold["normal_admission"]
+        if (hold.get("normal_admission_budget") is not True or hold.get("kind") != "teacher"
+                or type(proof.get("schema")) is not int or proof["schema"] != 1 or not proof.get("policy")
+                or proof["policy"] != saved["progress"]["policy"]
+                or proof["budget_inputs_sha256"] != normal_budget_inputs_hash(saved)):
+            return None
+        fields = ("teacher_sequence", "row_corrected_host_bytes", "selected_host_bytes",
+                  "selected_prediction_error_bytes", "selected_max_teacher_sequence",
+                  "margin_bytes", "available_before_load", "total_bytes")
+        if any(type(proof.get(key)) is not int or proof[key] < 0 for key in fields):
+            return None
+        if (type(hold.get("needed_bytes")) is not int or hold["needed_bytes"] <= 0
+                or type(hold.get("teacher_sequence")) is not int
+                or hold.get("teacher_sequence") != proof["teacher_sequence"]
+                or proof["selected_max_teacher_sequence"] >= proof["teacher_sequence"]
+                or not 0 < proof["available_before_load"] <= proof["total_bytes"]
+                or proof["total_bytes"] != saved["memory_baseline"]["total"]
+                or saved["memory_baseline"].get("vram")):
+            return None
+        factor = proof["factor"]
+        current = saved.get("peak_correction") or 1.0
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value < 1
+               for value in (factor, current)):
+            return None
+        rows = [row for row in saved.get("teacher_rows", [])
+                if row.get("teacher_sequence") == proof["teacher_sequence"]
+                and teacher_row_hash(row) == proof["raw_row_sha256"]]
+        if len(rows) != 1:
+            return None
+        raw = rows[0]["host_peak_bytes"]
+        if type(raw) not in (int, float) or not math.isfinite(raw) or raw < 0:
+            return None
+        if proof["row_corrected_host_bytes"] != int(raw * factor):
+            return None
+        host = max(proof["row_corrected_host_bytes"], proof["selected_host_bytes"])
+        error = max(host // 20, proof["selected_prediction_error_bytes"])
+        if (hold["needed_bytes"] != host + error
+                or hold["needed_bytes"] + proof["margin_bytes"] <= proof["available_before_load"]):
+            return None
+        ratio = max(1.0, current / factor)
+        host = max(math.ceil(host * ratio), int(raw * max(current, factor)))
+        error = max(host // 20, math.ceil(proof["selected_prediction_error_bytes"] * ratio))
+        return max(hold["needed_bytes"], host + error)
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+        return None
+
+
 def memory_freed(store):
     """A size held for lack of free memory is retried once that much is free."""
     saved = store.get("calibration") or {}
     if (saved.get("progress") or {}).get("completion_reason") != "held":
         return False
     tries = saved.get("held_retries", {})
-    # A held size records where its probe was stopped, on the way up: the
-    # real need is higher. Retry each at most twice, and only with room to
-    # spare; otherwise measuring would loop and training would never start.
-    needed = min(
-        (
-            int(h["needed_bytes"] * 1.25)
-            for h in saved.get("held", [])
-            if tries.get(held_key(h), 0) < 3
-        ),
-        default=None,
-    )
-    if needed is None:
+    # Pressure holds record a stop on the way up and keep the original25%
+    # uncertainty. Typed normal-budget holds already include measured normal
+    # prediction error, and only their validated provenance permits reuse.
+    needs = []
+    for hold in saved.get("held", []):
+        if tries.get(held_key(hold), 0) >= 3:
+            continue
+        if "normal_admission_budget" in hold or "normal_admission" in hold:
+            needed = normal_admission_needed(saved, hold)
+            if needed is not None:
+                needs.append((needed, True))
+        else:
+            needs.append((int(hold["needed_bytes"] * 1.25), False))
+    if not needs:
         return False
     try:
         from ..platform import current
         from .sizing import PressureHistory
 
         sample = current().memory()
+        eligible = [needed for needed, normal in needs
+                    if not normal or sample.total == saved.get("memory_baseline", {}).get("total")]
+        if not eligible:
+            return False
+        needed = min(eligible)
         history = PressureHistory(store.get("memory_pressure_history", {}))
         if (history.data.get("critical_boundary") or {}).get("warning_available"):
             # Re-check a learned boundary while waiting on it: nothing else
@@ -217,6 +420,8 @@ def memory_freed(store):
 
 def _needs_growth(config, store):
     saved = store.get("calibration") or {}
+    if fusion_measurement_missing(config, saved):
+        return True
     rows = saved.get("rows", [])
     if not rows:
         return False  # Initial/legacy admission is handled by the scheduler.
@@ -245,12 +450,30 @@ def _needs_growth(config, store):
     )
 
 
-def measure_pool(config, store, tokenizer):
+def measure_pool(config, store, tokenizer, previous_samples=()):
     from .prompts import UnusableStep, paired_prompts
 
+    from .length_identity import measurement_identity, reusable, sample_identity
+
     steps = sample_pool(store, config)
+    measurement = measurement_identity(config, tokenizer)
+    previous = {}
+    if isinstance(previous_samples, (list, tuple)):
+        for row in previous_samples:
+            if type(row) is dict and type(row.get("length_identity")) is str:
+                previous.setdefault(row["length_identity"], []).append(row)
     samples = []
     for step in steps:
+        identity = sample_identity(step, measurement)
+        matches = previous.get(identity, [])
+        if len(matches) == 1 and reusable(matches[0], identity, config.response_tokens, step):
+            samples.append({
+                "id": step["id"], "revision": revision_id(step),
+                "required_sequence": matches[0]["required_sequence"],
+                "teacher_sequence": matches[0]["teacher_sequence"],
+                "length_identity": identity,
+            })
+            continue
         try:
             student, teacher = paired_prompts(
                 tokenizer, step, config, check_length=False
@@ -263,6 +486,7 @@ def measure_pool(config, store, tokenizer):
                 "revision": revision_id(step),
                 "required_sequence": len(student) + config.response_tokens,
                 "teacher_sequence": len(teacher) + config.response_tokens,
+                **({"length_identity": identity} if identity is not None else {}),
             }
         )
     target = target_length(config, samples, pending_keys(store, config))
@@ -408,7 +632,10 @@ def chunk_limited(config, limits, target, maximum):
 
 
 def progress(config, saved, target, pool):
-    rows = saved.get("rows", [])
+    rows = rows_for_policy(config, saved.get("rows", []))
+    current_fusion = fusion_policy(config)
+    if current_fusion is not None and (saved.get("progress") or {}).get("fusion_policy") != current_fusion:
+        rows = []
     failures = saved.get("capacity_limits", [])
     held = [h for h in saved.get("held", []) if h.get("kind") == "sequence"]
     # A failing probe brackets capacity. Only an adjacent successful probe at
@@ -441,6 +668,8 @@ def progress(config, saved, target, pool):
     complete = (sequence_done and teacher_done) or (
         (memory_bounded or chunk_bounded) and not teacher_wanted(saved)
     )
+    if fusion_policy(config) is not None and not rows:
+        complete = False
     if memory_bounded or chunk_bounded:
         reason = "memory"
     elif complete and saved.get("held"):
@@ -449,7 +678,7 @@ def progress(config, saved, target, pool):
         reason = "coverage"
     else:
         reason = "partial"
-    return {
+    result = {
         "phase": "calibrate",
         "policy": policy_key(config),
         "pool": pool,
@@ -461,6 +690,9 @@ def progress(config, saved, target, pool):
         "completion_reason": reason,
         "memory_ceiling": maximum if memory_bounded else None,
     }
+    if current_fusion is not None:
+        result["fusion_policy"] = current_fusion
+    return result
 
 
 def smallest_pending(config, saved, store=None):

@@ -291,6 +291,8 @@ def resumable(night, store, config, *, configuration=None, base=None):
     base weights and tool environment as when it began. The worker, the
     scheduler and cleanup all ask this one question, so a night is never
     kept by one and refused by another."""
+    from .source_scope import resume_allowed
+
     record = night["record"]
     return (
         night["status"] == "interrupted"
@@ -300,6 +302,7 @@ def resumable(night, store, config, *, configuration=None, base=None):
         and record.get("generation") == store.get("candidate_generation")
         and record.get("base_fingerprint") == (base or base_fingerprint(config))
         and record.get("environment") == store.get("environment_fingerprint")
+        and resume_allowed(night, store, config)
     )
 
 
@@ -718,10 +721,16 @@ class Scheduler:
         An owned serving process may reserve far more VRAM than its RSS:
         when the estimate fails, park it and measure before deciding."""
         from .sleep.calibration_state import smallest_pending
-        from .sleep.sizing import choose_size, free_needed, waiting_reason
+        from .sleep.sizing import choose_size as original_choose_size, free_needed, waiting_reason
+        from .sleep.prepared_memory import size as prepared_size
+
+        def choose_size(config, calibration, sample, history):
+            return prepared_size(config, store, sample, history, original_choose_size(config, calibration, sample, history))
 
         calibration = store.get("calibration") or {}
-        shortest = smallest_pending(config, calibration, store)
+        from .sleep.prepared_memory import check_resume
+
+        shortest = None if check_resume(config, store) else smallest_pending(config, calibration, store)
         history = self.pressure_history.data
 
         def fits(size):
@@ -1055,6 +1064,7 @@ class Scheduler:
         logger.info("gguf_origin_downloaded %s", path)
 
     async def tick(self):
+        self.memory_admission_blocked = False
         if self.returning:
             return  # A version is being rebuilt; no other work beside it.
         p = await asyncio.to_thread(probe, self.platform)
@@ -1125,15 +1135,18 @@ class Scheduler:
 
         pending = await asyncio.to_thread(pending_export, self.config, self.store)
         exporting = pending is not None
+        from .sleep.prepared_memory import check_resume, measuring_check
+
+        checking = await asyncio.to_thread(check_resume, self.config, self.store)
         # Also when a pressed Deep Dream's training run found it needed
         # growth (see ModelScheduler.finish): measure, then train.
         # Off the event loop: the proxy and the status API answer meanwhile.
-        growing = not exporting and (
+        growing = not exporting and not checking and (
             await asyncio.to_thread(needs_growth, self.config, self.store)
             or bool(self.store.get("growth_requested"))
         )
         measured = any("host_peak_bytes" in r for r in calibration.get("rows", []))
-        upgrade_calibration = not exporting and (
+        upgrade_calibration = not exporting and not checking and (
             (self.config.calibration_available and not measured)
             or (bool(self.config.model_key) and not self.config.calibration_available)
             or growing
@@ -1212,8 +1225,15 @@ class Scheduler:
             if any(self.in_flight.values()) or revision != self.traffic_revision:
                 return
             try:
+                if getattr(self, "dual_engine", None):
+                    await self.dual_engine.before_native()
                 from .memory import TrainingPlatform
-                from .sleep.sizing import choose_size
+                from .sleep.sizing import choose_size as original_choose_size
+                from .sleep.prepared_memory import size as prepared_size, required as startup_required
+
+                def choose_size(config, calibration, sample, history):
+                    return prepared_size(config, self.store, sample, history,
+                                         original_choose_size(config, calibration, sample, history))
 
                 # Keep the served model loaded when training fits at full size
                 # beside it; unloading costs the next request a reload.
@@ -1243,6 +1263,7 @@ class Scheduler:
                         retrying=time.monotonic() < self.unload_retry_at,
                     )
                     if wait:
+                        self.memory_admission_blocked = True
                         self.reason = wait
                         # The wait a pressed Deep Dream is in before training
                         # (live: the page showed nothing for it).
@@ -1276,7 +1297,6 @@ class Scheduler:
                 training_platform = TrainingPlatform(self.platform, self.config)
                 sample = await asyncio.to_thread(snapshot, training_platform)
                 from .sleep.sizing import (
-                    choose_size,
                     free_needed,
                     gigabytes,
                     waiting_reason,
@@ -1328,7 +1348,7 @@ class Scheduler:
                 if sizing:
                     from .sleep.calibration_state import smallest_pending
 
-                    shortest = smallest_pending(self.config, calibration, self.store)
+                    shortest = None if checking else smallest_pending(self.config, calibration, self.store)
                     if (
                         shortest is not None
                         and sizing.get("max_teacher_sequence", float("inf")) < shortest
@@ -1387,12 +1407,17 @@ class Scheduler:
                     self.config.guard_max_interval,
                     self.config.guard_grace_seconds,
                 )
+                prediction_source = None
+                if sizing and not upgrade_calibration:
+                    from .sleep.stage_memory import Source as StagePredictionSource
+
+                    prediction_source = StagePredictionSource(self.config, self.store, sizing)
                 self.memory_nights_before = self.store.nights()
                 sample = await asyncio.to_thread(
                     capture_baseline,
                     training_platform,
                     policy=policy,
-                    required_bytes=host,
+                    required_bytes=startup_required(sizing) if sizing else host,
                     required_device_bytes=device,
                     margin_bytes=margin,
                     on_sample=self.observe_memory,
@@ -1491,6 +1516,7 @@ class Scheduler:
                         if sizing
                         else 0,
                         stop=self.guard_stop,
+                        prediction_source=prediction_source,
                         on_sample=self.observe_memory,
                         # Measuring what fits: real limits stop it, not a
                         # projection of the weights loading.
@@ -1651,6 +1677,17 @@ class Scheduler:
                 )
             self.current_version = self.store.version()
             self.store.night(night["id"], status="accepted", phase="swap", progress=1)
+            dual = getattr(self, "dual_engine", None)
+            raw = self.config.model_key or self.config.model_ref.get("serving_id") or self.config.base_identifier
+            if dual and dual.bindings.get(raw, {}).get("fusion", {}).get("enabled"):
+                try:
+                    from .sleep.fusion_profile import publish_accepted
+
+                    await asyncio.to_thread(publish_accepted, self.config, self.store, self.store.version())
+                except Exception:
+                    # Learning acceptance is already committed; publishing retries
+                    # separately and never relabels base weights as learned.
+                    logger.warning("splash_fused_publish_pending", exc_info=True)
             self.store.set("last_completed", time.time())
             self.store.set("experience_watermark", record["watermark"])
             self.store.set("practice_revisions", record.get("practice_revisions", {}))
@@ -1677,6 +1714,10 @@ class Scheduler:
                 self.store.set("deep_rebuild_requested", False)
             self.state = "awake"
             await collect(self.store, self.upstream, self.in_flight)
+            if dual:
+                # Keep install's real healthcheck and committed acceptance;
+                # release its idle native warmup after publication/retention.
+                await self.restore()
 
     async def return_to(self, night, model=None):
         from .sleep.retention import restore_artifact
@@ -1824,6 +1865,12 @@ class ModelScheduler(Scheduler):
     def select(self, model):
         from .models.registry import model_config
 
+        retry_by_model = self.__dict__.setdefault("_unload_retry_by_model", {})
+        previous = getattr(self, "_unload_retry_model", None)
+        if previous is not None:
+            retry_by_model[previous] = self.unload_retry_at
+        self.unload_retry_at = retry_by_model.get(model, 0.0)
+        self._unload_retry_model = model
         self.active_model = model
         self.store = self.installation_store.scoped(model)
         self.config = model_config(
@@ -1982,7 +2029,7 @@ class ModelScheduler(Scheduler):
                     self.installation_store.get("requested_model") == model
                     and self.installation_store.get("requested_sleep")
                 )
-                or any(n["status"] in {"running", "interrupted", "ready"} for n in learner.nights())
+                or any(n["status"] in {"running", "ready"} for n in learner.nights())
             )
             if running:
                 # One Deep Dream at a time (live: a press mid-Dream answered
@@ -1996,6 +2043,20 @@ class ModelScheduler(Scheduler):
                     return {"started": False, "message": f"A Deep Dream is {checking}"}
                 return {"started": False, "message": "A Deep Dream is already running · "
                         + deep_step(learner).removeprefix("Deep Dream · ")}
+            interrupted = [n for n in learner.nights() if n["status"] == "interrupted"]
+            if interrupted:
+                # An interrupted Night is durable work, not a live worker.
+                # Re-arm its existing request only after the normal preflight;
+                # do not re-read everything, rebuild it, or alter checkpoints.
+                config = self.config_for(model)
+                if not any(resumable(n, learner, config) for n in interrupted):
+                    return {"started": False, "message": "Deep Dream cannot resume · the saved Night no longer matches this model or its settings"}
+                wait = await self.training_wait(model)
+                if wait is not None:
+                    return {"started": False, "message": f"Deep Dream not resumed · training: {wait}"}
+                self.installation_store.set("requested_model", model)
+                self.installation_store.set("requested_sleep", True)
+                return {"started": True, "message": "Deep Dream retry requested · continuing the saved Night"}
         if kind == "quick":
             unread = await self.quick_now(model)
             if unread == "no_model":
@@ -2081,12 +2142,19 @@ class ModelScheduler(Scheduler):
         now instead of after the quiet time."""
         from .models import registry
         from .reading import store as reading
+        from .practice import store as practice_store
 
         waiting = 0
         for row in registry.entries(self.installation_store):
             if row["enabled"] and (model is None or row["id"] == model):
                 learner = self.installation_store.scoped(row["id"])
                 waiting += len(await asyncio.to_thread(reading.pending, learner))
+                # A compiler repair can have practice work with no unread reply.
+                # Report it as started/preparing too, not as "nothing to read".
+                queued = await asyncio.to_thread(
+                    practice_store.wanted, learner, self.config_for(row["id"]).practice_per_signal
+                )
+                waiting += sum(len(variants) for _, variants in queued)
         running = getattr(self, "dream_task", None)
         if getattr(self, "reading_task", None) or (running and not running.done()):
             return waiting, ""  # Already reading.
@@ -2598,10 +2666,11 @@ class ModelScheduler(Scheduler):
         logger.warning("deep_dream_stopped %s: %s", asked, why)
         return True
 
-    async def next_model(self):
+    async def next_model(self, excluded=None):
         from .sleep.calibration_state import needs_growth
 
-        excluded = set()
+        excluded = set(excluded or ())
+        first_held = None
         # Choosing reads every model's experience: off the event loop, so the
         # proxy and `songe status` answer meanwhile (#71).
         while model := await asyncio.to_thread(self.choose_model, excluded):
@@ -2611,8 +2680,18 @@ class ModelScheduler(Scheduler):
                 or await asyncio.to_thread(needs_growth, self.config, self.store)
                 or await self.enough()
             ):
-                return model
+                requested = self.installation_store.get("requested_model") == model
+                held = not requested and await asyncio.to_thread(
+                    self.memory_held, self.store.get("memory_hold")
+                )
+                if not held:
+                    return model
+                if first_held is None:
+                    first_held = model
             excluded.add(model)
+        if first_held is not None:
+            self.select(first_held)
+            return first_held
         self.active_model = None
         return None
 
@@ -2622,6 +2701,15 @@ class ModelScheduler(Scheduler):
         return model_config(self.installation_config, self.installation_store, model)
 
     async def restore(self):
+        dual = getattr(self, "dual_engine", None)
+        if dual:
+            # Splash serves normal requests. Restoring a native serving model
+            # after every learning slice only loads it to unload it again on
+            # the next chat. The single owner releases idle learning resources;
+            # a foreground/Reader request chooses its own engine on demand.
+            if await dual.finish_learning():
+                self.installation_store.set("parked_models", [])
+            return
         parked = self.installation_store.get("parked_models", [])
         if parked:
             await self.upstream.restore(parked, self.managed())
@@ -3045,6 +3133,9 @@ class ModelScheduler(Scheduler):
         On mlx-lm only a route says a server of the user's serves the base:
         without one, Songe's own server does. A learned version without a
         route yet is on the owned server."""
+        dual = getattr(self, "dual_engine", None)
+        if dual and (route := dual.reader_endpoint(version, identifier)):
+            return route
         upstream = self.upstream
         if (
             version
@@ -3053,6 +3144,8 @@ class ModelScheduler(Scheduler):
         ):
             return upstream.request_url(version), upstream.request_model(version)
         config = self.installation_config
+        if version and config.upstream == "mlx" and hasattr(upstream, "request_model"):
+            return upstream.request_url(version), upstream.request_model(version)
         if version and not (version["id"] == "base" or version["id"].startswith("base-")):
             return config.upstream_url, identifier
         if version and config.upstream == "mlx" and hasattr(upstream, "request_url"):
@@ -3103,6 +3196,8 @@ class ModelScheduler(Scheduler):
     async def review_replies(self, *, force=False):
         """Idle gaps first read new user replies with the loaded model.
         Returns how many it read."""
+        if self.installation_store.get("paused", False):
+            return 0
         if getattr(self.installation_config, "learning", "") == "dreams":
             return 0  # Dreams read whole sessions instead (read_sessions).
         if getattr(self, "review_task", None):
@@ -3138,6 +3233,7 @@ class ModelScheduler(Scheduler):
                         self.last_traffic == traffic
                         and not self.process
                         and not any(self.in_flight.values())
+                        and not self.installation_store.get("paused", False)
                     ),
                 )
             )
@@ -3224,7 +3320,24 @@ class ModelScheduler(Scheduler):
                 return True
         return False
 
-    async def read_sessions(
+    async def read_sessions(self, *, force=False, only=None, practice=False, seconds=None, quick=False):
+        if getattr(self, "reading_task", None):
+            return 0
+        task = asyncio.create_task(self._read_sessions(
+            force=force, only=only, practice=practice, seconds=seconds, quick=quick))
+        self.reading_task = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            return 0  # Foreground traffic stopped only the Reader child.
+        finally:
+            if self.reading_task is task:
+                self.reading_task = None
+
+    async def _read_sessions(
         self, *, force=False, only=None, practice=False, seconds=None, quick=False
     ):
         """Idle gaps read new sessions into signals (learning = "dreams"), the
@@ -3235,9 +3348,11 @@ class ModelScheduler(Scheduler):
         reading (a Deep Dream's reading does too, before it writes practice).
         Never loads a model; a learner whose model is not loaded
         waits. Returns how many sessions were read and scenes written."""
+        if self.installation_store.get("paused", False):
+            return 0  # Even an explicitly forced reader must honor pause.
         if self.installation_config.learning != "dreams":
             return 0
-        if getattr(self, "reading_task", None):
+        if getattr(self, "reading_task", None) not in (None, asyncio.current_task()):
             return 0  # One reader at a time.
         failures = getattr(self, "practice_failures", 0) if practice else 0
         gap = PRACTICE_BACKOFF_SECONDS[min(failures, len(PRACTICE_BACKOFF_SECONDS)) - 1] if failures else 300
@@ -3265,6 +3380,8 @@ class ModelScheduler(Scheduler):
             done = 0
             learner = None
             for row in registry.entries(self.installation_store):
+                if self.installation_store.get("paused", False):
+                    return done
                 if not row["enabled"] or (only and row["id"] != only):
                     continue
                 if not only and not registry.auto_dream(self.installation_store, row):
@@ -3316,6 +3433,10 @@ class ModelScheduler(Scheduler):
                     if quick:
                         await self.quick_dream(row["id"])
                     continue
+                dual = getattr(self, "dual_engine", None)
+                if dual:
+                    if not await dual.prepare_reader(row["id"], version, quick=quick and not practice):
+                        continue
                 traffic = self.last_traffic
                 url, served = await self.own_calls_endpoint(version, identifier)
                 reader = Reader(
@@ -3327,8 +3448,11 @@ class ModelScheduler(Scheduler):
                         self.last_traffic == traffic
                         and not self.process
                         and not any(self.in_flight.values())
+                        and not self.installation_store.get("paused", False)
                     ),
                 )
+                if dual:
+                    dual.configure_reader(reader, version, identifier)
                 # What the cycle record shows while there is no night yet.
                 activity = {
                     "stage": "read",
@@ -3450,16 +3574,20 @@ class ModelScheduler(Scheduler):
                             })
                     return read + written
 
-                self.reading_task = asyncio.create_task(read_then_write())
+                child = asyncio.create_task(read_then_write())
+                self.reading_task = child
                 try:
-                    read = await self.reading_task
+                    read = await child
                 except asyncio.CancelledError:
                     current = asyncio.current_task()
                     if current is not None and current.cancelling():
                         raise  # The service is stopping.
                     return done  # The user came back; the rest is read later.
                 finally:
-                    self.reading_task = None
+                    # Keep the whole-read owner visible during asynchronous close.
+                    # Traffic can cancel/join it; another reader cannot reenter.
+                    if self.reading_task is child:
+                        self.reading_task = asyncio.current_task()
                     self.reading_activity = {}
                     await reader.close()
                 if read:
@@ -3496,7 +3624,7 @@ class ModelScheduler(Scheduler):
                 learner.set("dream_stopped", stop)
             return 0
 
-    async def reader_for(self, model):
+    async def reader_for(self, model, *, quick=False):
         """A Reader on the learner's own loaded serving model, or None when it
         is not loaded (work that needs it waits, as reading does)."""
         from .reading.client import Reader
@@ -3504,12 +3632,15 @@ class ModelScheduler(Scheduler):
         learner = self.installation_store.scoped(model)
         version = await asyncio.to_thread(learner.version)
         identifier = (version or {}).get("identifier") or model
+        if getattr(self, "dual_engine", None):
+            if not await self.dual_engine.prepare_reader(model, version, quick=quick):
+                return None
         loaded = await self.loaded_identifiers()
         if loaded is not None and identifier not in loaded:
             return None
         traffic = self.last_traffic
         url, served = await self.own_calls_endpoint(version, identifier)
-        return Reader(
+        reader = Reader(
             learner,
             url,
             served,
@@ -3518,8 +3649,13 @@ class ModelScheduler(Scheduler):
                 self.last_traffic == traffic
                 and not self.process
                 and not any(self.in_flight.values())
+                and not self.installation_store.get("paused", False)
             ),
         )
+        dual = getattr(self, "dual_engine", None)
+        if dual:
+            dual.configure_reader(reader, version, identifier)
+        return reader
 
     async def quick_dream(self, model, *, idle=False, reader=None):
         """Publish one learner's prompt lessons (quick.py): the served model
@@ -3531,6 +3667,9 @@ class ModelScheduler(Scheduler):
         from .reading.client import Stopped
 
         learner = self.installation_store.scoped(model)
+        dual = getattr(self, "dual_engine", None)
+        if dual and not await dual.prepare_reader(model, await asyncio.to_thread(learner.version), quick=True):
+            return None
         seen = await asyncio.to_thread(self.signals_seen, learner)
         if learner.get("quick_seen") == seen:
             # No new signals since the last Quick Dream: the published list
@@ -3542,7 +3681,7 @@ class ModelScheduler(Scheduler):
         # is Songe's own selection and runs whether or not the model is loaded.
         own = reader is None and config.quick_consolidate
         if config.quick_consolidate:
-            reader = reader or await self.reader_for(model)
+            reader = reader or await self.reader_for(model, quick=True)
             if reader is None:
                 return None
         try:
@@ -3601,6 +3740,9 @@ class ModelScheduler(Scheduler):
 
         learner = self.installation_store.scoped(model)
         version = await asyncio.to_thread(learner.version)
+        dual = getattr(self, "dual_engine", None)
+        if dual and not await dual.prepare_reader(model, version, quick=True):
+            return []
         identifier = (version or {}).get("identifier") or model
         loaded = await self.loaded_identifiers()
         if loaded is not None and identifier not in loaded:
@@ -3677,6 +3819,18 @@ class ModelScheduler(Scheduler):
             agents.refresh_limits, self.installation_config, root=self.root
         )
         logger.info("served_contexts %s · agents updated %s", merged, len(changed))
+
+    def prepared_resume(self, model):
+        """An interrupted Night with owned, existing journal preparation.
+
+        This is a cheap availability check; worker Journal still validates and
+        loads the saved experience, and all worker preflight gates still run.
+        """
+        from .sleep.worker import prepared_resume
+
+        learner = self.installation_store.scoped(model)
+        config = self.config_for(model)
+        return prepared_resume(config, learner)
 
     # An idle service looks at the recordings' space this often: the check is
     # a few PRAGMA reads, and space freed since waits at most this long.
@@ -3772,14 +3926,22 @@ class ModelScheduler(Scheduler):
         # quiet time (or when Deep Dream was pressed), Deep Dream reads what is
         # left and writes practice; training may then start.
         deep = requested or self.deep_quiet() >= self.installation_config.deep_quiet_seconds
-        if deep:
+        from .sleep.prepared_memory import check_resume
+
+        # Only the next eligible model can defer reading for its frozen check.
+        # A disabled or unsupported retained Night must not pause other learners.
+        check_model = await asyncio.to_thread(self.choose_model)
+        checking_models = bool(check_model and await asyncio.to_thread(
+            check_resume, self.config_for(check_model), self.installation_store.scoped(check_model)
+        ))
+        if deep and not checking_models:
             # A requested Deep Dream reads its own model even with auto-dream
             # off ("a Dream already started finishes"): after a restart its
             # background reading is gone and this is the only reader (live,
             # Inkling on Modal: 7 of 12 conversations skipped, no practice,
             # straight to measuring).
             await self.read_sessions(practice=True, only=asked if requested else None)
-        elif quiet >= self.installation_config.quick_quiet_seconds and not underway:
+        elif quiet >= self.installation_config.quick_quiet_seconds and not underway and not checking_models:
             # Not while a Deep Dream is under way (it publishes the prompt
             # lessons itself before practice): live, a Quick Dream published
             # two lessons in the middle of a pressed Deep Dream. Conversations

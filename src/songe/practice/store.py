@@ -12,6 +12,7 @@ session was read again) takes its scenes with it.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -35,6 +36,12 @@ RETRY_WAITS = (10, 30)
 FAILED_IN_A_ROW = 3
 TOOLS_SHOWN = 24  # tools a scene writer is shown, at most
 AT_ONCE = 8  # scenes of one plain-chat lesson answered at the same time
+
+# A compiler repair may rebuild only legacy frame failures, once per variant.
+# A new attempt has its own ID and revision; even another built failure fills
+# that slot. Quality rejects and kept scenes are never resampled by this repair.
+COMPILER_REVISION = 2
+REBUILD_FROM_REVISIONS = {0, 1}
 
 
 class PracticeFailed(RuntimeError):
@@ -82,11 +89,15 @@ def lesson_pool(store):
     practised all the same."""
     from ..quick import admitted, evidenced
     from ..reading.store import signals
+    from ..source_scope import Ownership
 
     allowed = {i for cluster in admitted(store, fits=evidenced) for i in cluster["signals"]}
+    with store.connect() as db:
+        ownership = Ownership(store, db, resolve=True)
     return [
         s for s in signals(store, types=LESSON_TYPES)
-        if s.get("lesson") and s.get("exchanges") and s["id"] in allowed
+        if (s.get("lesson") and s.get("exchanges") and s["id"] in allowed
+            and ownership.signal_allowed(s))
     ]
 
 
@@ -118,18 +129,31 @@ def wanted(store, per_signal):
     """[(signal, variants still to write)] for this learner, oldest first:
     one set of scenes per cluster of signals that teach the same thing (live:
     six identical corrections wrote up to 18 scenes on one rule)."""
+    have, occupied = {}, {}
     with store.connect() as db:
-        have = {}
-        for signal_id, n in db.execute(
-            "SELECT signal_id, COUNT(*) FROM practice WHERE model_id=? GROUP BY signal_id",
+        for signal_id, payload, kept, drop in db.execute(
+            'SELECT signal_id, payload, kept, "drop" FROM practice WHERE model_id=?',
             (store.model_id,),
         ):
-            have[signal_id] = n
+            have[signal_id] = have.get(signal_id, 0) + 1
+            slots = occupied.setdefault(signal_id, set())
+            try:
+                row = json.loads(payload)
+                variant = row.get("variant")
+                revision = row.get("compiler_revision", 0)
+            except (TypeError, ValueError, AttributeError):
+                variant, revision = None, None
+            if not isinstance(variant, int) or isinstance(variant, bool) or variant < 1:
+                # Unknown legacy layouts cannot grant extra generation quota.
+                slots.update(range(1, per_signal + 1))
+            elif not (not kept and drop == "built"
+                      and type(revision) is int and revision in REBUILD_FROM_REVISIONS):
+                slots.add(variant)
     out = []
     for group in clusters(lesson_signals(store), have):
         s = group[0]
-        written = max(have.get(m["id"], 0) for m in group)
-        missing = [v for v in range(1, per_signal + 1) if v > written]
+        written = set().union(*(occupied.get(m["id"], set()) for m in group))
+        missing = [v for v in range(1, per_signal + 1) if v not in written]
         if missing:
             out.append((s, missing))
     # The user's own rules first: a capped Dream must not leave them out.
@@ -137,21 +161,95 @@ def wanted(store, per_signal):
     return out
 
 
+def review_content_hash(row):
+    """SHA256 of the complete practice payload except its review envelope.
+
+    UTF-8 canonical JSON: sorted keys, compact separators, no NaN/Infinity.
+    This binds scene/messages/tools/note/provenance and every other field.
+    """
+    if not isinstance(row, dict):
+        raise TypeError("practice payload must be an object")
+    content = {k: v for k, v in row.items() if k != "codex_review"}
+    encoded = json.dumps(content, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def codex_approved(row):
+    """A boolean approval is valid only for the exact current payload."""
+    try:
+        review = row.get("codex_review")
+        return (isinstance(review, dict) and review.get("accepted") is True
+                and isinstance(review.get("content_sha256"), str)
+                and review["content_sha256"] == review_content_hash(row))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def codex_review_policy(store):
+    """Snapshot the legacy review boundary; an absent/bad cutoff stays strict.
+
+    Only deployment writes the original maximum rowid. Rows after that point
+    follow native kept/admission/source rules; no SFD result is relabelled as
+    a payload approval and no old pending scene is silently approved.
+    """
+    required = store.get("practice_requires_codex_review", False) is True
+    cutoff = store.get("native_practice_review_after_rowid") if required else None
+    if type(cutoff) is not int or cutoff < 0:
+        cutoff = None
+    return required, cutoff
+
+
+def codex_review_required(rowid, policy):
+    required, cutoff = policy
+    return required and (cutoff is None or type(rowid) is not int or rowid <= cutoff)
+
+
 def practice(store, *, kept=None):
+    policy = codex_review_policy(store)
     with store.connect() as db:
         rows = db.execute(
-            "SELECT payload FROM practice WHERE model_id=?"
+            "SELECT rowid,payload FROM practice WHERE model_id=?"
+            + " AND COALESCE(json_extract(payload, '$.deleted'), 0) != 1"
             + ("" if kept is None else " AND kept=?")
             + " ORDER BY created",
             (store.model_id,) if kept is None else (store.model_id, int(kept)),
         ).fetchall()
-    return [json.loads(r[0]) for r in rows]
+    decoded = []
+    for rowid, payload in rows:
+        row = json.loads(payload)
+        if (kept is not None and int(kept) and codex_review_required(rowid, policy)
+                and not codex_approved(row)):
+            continue
+        decoded.append(row)
+    return decoded
 
 
 def counts(store):
+    policy = codex_review_policy(store)
+    if policy[0]:
+        with store.connect() as db:
+            rows = db.execute(
+                "SELECT rowid, kept, \"drop\", payload FROM practice WHERE model_id=?"
+                " AND COALESCE(json_extract(payload, '$.deleted'), 0) != 1",
+                (store.model_id,),
+            ).fetchall()
+        kept, pending, dropped_by = 0, 0, {}
+        for rowid, raw_kept, reason, payload in rows:
+            if raw_kept:
+                if not codex_review_required(rowid, policy) or codex_approved(json.loads(payload)):
+                    kept += 1
+                else:
+                    pending += 1
+            elif reason:
+                dropped_by[reason] = dropped_by.get(reason, 0) + 1
+        if pending:
+            dropped_by["codex_review_pending"] = dropped_by.get("codex_review_pending", 0) + pending
+        return {"written": len(rows), "kept": kept, "dropped": len(rows) - kept,
+                "dropped_by": dropped_by, "pending_review": pending}
     with store.connect() as db:
         rows = db.execute(
-            "SELECT kept, \"drop\", COUNT(*) FROM practice WHERE model_id=? GROUP BY kept, \"drop\"",
+            "SELECT kept, \"drop\", COUNT(*) FROM practice WHERE model_id=? AND COALESCE(json_extract(payload, '$.deleted'), 0) != 1 GROUP BY kept, \"drop\"",
             (store.model_id,),
         ).fetchall()
         # Kept scenes with a cloud model's reference in the teacher's note
@@ -222,9 +320,13 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
         tools=P.tools_section(request.get("tools"), tools),
         examples=json.dumps(P.TEMPLATE),
     )
+    # Namespace repaired-frame attempts without replacing the native scene,
+    # tool-schema or teacher-walk protocol.
+    prompt = f"Practice frame compiler revision: {COMPILER_REVISION}.\n" + prompt
     scene = await reader.ask(prompt, P.scene_schema(request.get("tools"), tools), "dream", temperature=0.8, max_tokens=4000)
     row = {
-        "id": f"{signal['id']}#v{variant}",
+        "id": f"{signal['id']}#v{variant}@compiler-{COMPILER_REVISION}",
+        "compiler_revision": COMPILER_REVISION,
         "signal_id": signal["id"],
         "signal": {k: signal.get(k) for k in ("type", "source", "lesson", "generality", "session", "from")},
         "variant": variant,

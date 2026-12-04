@@ -267,6 +267,22 @@ def choose_size(config, calibration, sample, pressure_data):
         for resource in ("host", "device")
     }
     margin = PressureHistory(pressure_data).margin_for(sample)
+
+    def fits_budget(host, device, size):
+        # Reserve the same uncertainty published to the guard. Choosing a
+        # window right up to mean+reserve otherwise leaves no room for ordinary
+        # measured variation during startup, before the first sample can train.
+        measured = [r for r in rows if dimensions(r)[:3] == tuple(size)[:3]]
+        host_error = max(host // 20, spread(measured, "host_peak_bytes")
+                         if measured or not models else models["host"]["error_bytes"])
+        device_error = max(device // 20, spread(measured, "device_peak_bytes")
+                           if measured or not models else models["device"]["error_bytes"])
+        return (
+            host + host_error + margin <= sample.available
+            and (not device or bool(sample.vram))
+            and all(device + device_error <= a.memory_free for a in sample.vram)
+        )
+
     if not rows:
         # Legacy measurements cannot identify separate RAM/device costs. Keep
         # their original budget until the next calibration; never invent savings.
@@ -344,11 +360,7 @@ def choose_size(config, calibration, sample, pressure_data):
                 max(forward_floor[r], predict(models[r], size))
                 for r in ("host", "device")
             )
-            return (
-                host + margin <= sample.available
-                and (not device or bool(sample.vram))
-                and all(device <= a.memory_free for a in sample.vram)
-            )
+            return fits_budget(host, device, size)
 
         # Monotone costs allow binary search per dimension. Prefer retaining
         # context, then chunk throughput. The response and optimizer's
@@ -375,11 +387,7 @@ def choose_size(config, calibration, sample, pressure_data):
                 device = max(
                     forward_floor["device"], max(r["device_peak_bytes"] for r in same)
                 )
-                if (
-                    host + margin <= sample.available
-                    and (not device or sample.vram)
-                    and all(device <= a.memory_free for a in sample.vram)
-                ):
+                if fits_budget(host, device, candidate):
                     options.append((candidate, host, device))
             if not options:
                 return None
@@ -400,15 +408,39 @@ def choose_size(config, calibration, sample, pressure_data):
                         high = mid - 1
                 size[i] = low
             host, device = (predict(models[r], size) for r in ("host", "device"))
+            # Exact measurements can sit below the fitted interpolation at a
+            # neighbouring chunk size. Binary search cannot discover such a
+            # downward jump: explicitly consider every bounded measured point.
+            # Context, then chunk remains the preference; response and serial
+            # accumulation remain fixed training policy.
+            for row in rows:
+                if dimensions(row)[3] != config.accumulation:
+                    # Promotion requires the actual four-dimensional point.
+                    continue
+                candidate = (*dimensions(row)[:3], config.accumulation)
+                if candidate[2] > candidate[1] or candidate <= tuple(size) or any(
+                    a < lo or a > hi
+                    for a, lo, hi in zip(candidate, minimum, maximum, strict=True)
+                ):
+                    continue
+                same = [
+                    r
+                    for r in rows + (calibration or {}).get("capacity_limits", [])
+                    if dimensions(r)[:3] == candidate[:3]
+                ]
+                exact_host = max(
+                    forward_floor["host"], max(r["host_peak_bytes"] for r in same)
+                )
+                exact_device = max(
+                    forward_floor["device"], max(r["device_peak_bytes"] for r in same)
+                )
+                if fits_budget(exact_host, exact_device, candidate):
+                    size, host, device = candidate, exact_host, exact_device
     host, device = (
         max(host, forward_floor["host"]),
         max(device, forward_floor["device"]),
     )
-    if (
-        host + margin > sample.available
-        or (device and not sample.vram)
-        or any(device > a.memory_free for a in sample.vram)
-    ):
+    if not fits_budget(host, device, size):
         return None
     measured = [r for r in rows if dimensions(r)[:3] == tuple(size)[:3]]
     # The admitted long teachers run inside this slice: the guard's prediction
@@ -416,11 +448,8 @@ def choose_size(config, calibration, sample, pressure_data):
     teachers = [
         t
         for t in (calibration or {}).get("teacher_rows", [])
-        if t["host_peak_bytes"] + margin <= sample.available
-        and (
-            not t.get("device_peak_bytes")
-            or all(t["device_peak_bytes"] <= a.memory_free for a in sample.vram)
-        )
+        if fits_budget(max(host, t["host_peak_bytes"]),
+                       max(device, t.get("device_peak_bytes") or 0), size)
     ]
     host = max([host] + [t["host_peak_bytes"] for t in teachers])
     device = max([device] + [t.get("device_peak_bytes") or 0 for t in teachers])
@@ -441,15 +470,7 @@ def choose_size(config, calibration, sample, pressure_data):
                     [r.get("teacher_sequence", 0) for r in rows]
                     + [
                         t["teacher_sequence"]
-                        for t in (calibration or {}).get("teacher_rows", [])
-                        if t["host_peak_bytes"] + margin <= sample.available
-                        and (
-                            not t.get("device_peak_bytes")
-                            or all(
-                                t["device_peak_bytes"] <= a.memory_free
-                                for a in sample.vram
-                            )
-                        )
+                        for t in teachers
                     ]
                 )
             }

@@ -16,6 +16,7 @@ import json
 
 from .. import parts
 from ..steps import CONTINUED
+from .rules import summary_context, user_text
 
 # opencode before 1.19, and 1.19.
 TITLE = ("You name conversations", "You are a title generator")
@@ -143,12 +144,18 @@ def build(rows):
                         "content": body,
                     }
                 )
+            elif m.get("role") == "user" and summary_context(body):
+                items.append({"kind": "checkpoint", "content": user_text(body)})
             elif body.startswith(CHECKPOINT):
                 items.append({"kind": "checkpoint", "content": body})
             elif body.startswith(HARNESS):
                 items.append({"kind": "harness", "content": body})
             elif m.get("role") == "user":
-                items.append({"kind": "user", "content": body})
+                direct = user_text(body)
+                if direct:
+                    items.append({"kind": "user", "content": direct})
+                else:
+                    items.append({"kind": "checkpoint", "content": "[Harness context; no direct user text]", "harness_only": True})
         for body, count in copies.items():
             held[body] = max(held.get(body, 0), count)
         if kind == "compaction":

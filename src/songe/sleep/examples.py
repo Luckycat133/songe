@@ -124,7 +124,13 @@ def practice_moments(store, steps, split):
 def answer(text, tokenizer, tools):
     """The text, parsed tool calls, and whether it is well-formed: any tool
     call parses and names a known tool (the gate's own health check)."""
+    from ..inkling_protocol import active, normalize, tool_marked, visible_text
+
+    inkling = active(tokenizer)
+    if inkling:
+        text = normalize(text)
     marked = bool(re.search(r"<tool_call>|<\|tool_call|<function=", text or ""))
+    marked = tool_marked(text) if inkling else marked
     checked = health(text or "", tokenizer, tools, marked)
     calls = [
         {"name": c.get("name"), "arguments": c.get("arguments")}
@@ -132,7 +138,7 @@ def answer(text, tokenizer, tools):
         if isinstance(c, dict)
     ]
     valid = bool(checked["tool_valid"]) if marked else not checked["empty"]
-    return {"text": text or "", "tool_calls": calls, "valid": valid}
+    return {"text": visible_text(text) if inkling else text or "", "tool_calls": calls, "valid": valid}
 
 
 def teacher_logprob(backend, teacher_prompt, y):

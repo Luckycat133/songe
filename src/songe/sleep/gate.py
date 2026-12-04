@@ -30,7 +30,10 @@ LOOPING_SHARE = 0.1  # more looping answers than this share (and than 1) fails
 def decide(
     before, after, *, min_heldout, drift_limit, bootstraps=2000, confidence=0.95
 ):
-    if len(before) != len(after) or len(after) < min_heldout:
+    # Judged moments have their own minimum: any moment can be judged.
+    # Without a judgment, retain the configured KL/conversation requirement.
+    minimum = 1 if any(a.get("outcome") for a in after) else min_heldout
+    if len(before) != len(after) or len(after) < minimum:
         return Decision(False, "Waiting for held-out experience")
     if [(r["id"], r["conversation"]) for r in before] != [
         (r["id"], r["conversation"]) for r in after

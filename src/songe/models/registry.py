@@ -24,6 +24,7 @@ MODEL_FIELDS = {
     "context_window",
     "backend",
     "torch_options",
+    "lora_targets",
     "max_sequence",
     "response_tokens",
     "token_chunk",
@@ -501,8 +502,16 @@ def observe(config, store, model, refs=()):
 
     Library models start off; a model the user later switches off stays off.
     """
-    migrate(config, store)
+    # Startup already migrates the registry. Daily requests read fresh state,
+    # but need not rescan every model's on-disk config or re-register a model
+    # that has already been explicitly followed. Keep repair/ref paths intact.
+    row = find(store, model)
+    followed = store.get("followed_models", [])
     ref = next((r for r in refs if r.serving_id == model), None)
+    if (row and row["id"] in followed and row["support"] != "unsupported"
+            and ref is None):
+        return row
+    migrate(config, store)
     row = register(config, store, model, ref)
     followed = store.get("followed_models", [])
     if row and row["id"] not in followed:

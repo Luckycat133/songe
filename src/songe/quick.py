@@ -1040,6 +1040,10 @@ def visible(text):
     markup written as text (the call itself is shown parsed)."""
     import re as _re
 
+    from .inkling_protocol import looks_framed, visible_text
+
+    if looks_framed(text):
+        text = visible_text(text)
     text = _re.sub(r"<think>.*?</think>", "", text or "", flags=_re.S)
     if "</think>" in text:
         text = text.rsplit("</think>", 1)[1]

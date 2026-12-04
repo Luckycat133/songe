@@ -246,6 +246,10 @@ async def test_pending_adapter_export_waits_for_disk_and_skips_training_sizing(
 
     config.upstream = "llamacpp"
     config.calibrated_peak_gb = 90
+    # This unit isolates export disk admission, assuming an eligible source.
+    # Real ownership and frozen-source revocation are covered independently.
+    from songe import source_scope
+    monkeypatch.setattr(source_scope, "resume_allowed", lambda *args: True)
     config.calibration_available = True
     store.set("growth_requested", True)
     night = store.night(None)

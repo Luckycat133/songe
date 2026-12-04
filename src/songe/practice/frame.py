@@ -20,27 +20,59 @@ request or a tool result.
 import copy
 import fnmatch
 import json
+import ntpath
+import posixpath
 import re
 import shlex
 import uuid
-from pathlib import PurePosixPath
+from pathlib import PurePosixPath, PureWindowsPath
 
 ROOT = "/tmp/work"  # used only when the logged prompt names no working directory
 
 
+def path_module(path):
+    return ntpath if PureWindowsPath(str(path)).is_absolute() else posixpath
+
+
+def absolute_path(path):
+    return PurePosixPath(str(path)).is_absolute() or PureWindowsPath(str(path)).is_absolute()
+
+
 def frame_from_request(request, project):
-    """System prompt and tools of a logged request, moved to a new folder.
-    A request without a system message (a plain chat client) gives none."""
-    first = (request.get("messages") or [{}])[0]
-    system = (first.get("content") or "") if first.get("role") == "system" else ""
-    if not isinstance(system, str):
-        system = "\n".join(p.get("text", "") for p in system if isinstance(p, dict))
+    """System prompt and tools of a logged request, moved to a new folder."""
+    systems = []
+    for message in request.get("messages") or []:
+        if message.get("role") != "system":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            systems.append(content)
+        elif isinstance(content, list):
+            systems.append("\n".join(
+                part["text"] for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            ))
+    system = "\n".join(systems)
     # A sibling of the real project folder, so paths look like the user's own.
-    found = re.search(r"(?:Working directory|Workspace root folder): (\S+)", system)
-    parent = str(PurePosixPath(found.group(1)).parent) if found else ROOT
-    workdir = f"{parent.rstrip('/')}/{project}"
-    system = re.sub(r"(Working directory: )\S+", lambda m: m.group(1) + workdir, system)
-    system = re.sub(r"(Workspace root folder: )\S+", lambda m: m.group(1) + workdir, system)
+    cwd_pattern = re.compile(
+        r"(?im)(\b(?:(?:Primary |Current )?working directory|Workspace root folder):[ \t]*)([^\r\n<]+)"
+        r"|(<cwd>)([^<\r\n]+)(</cwd>)"
+    )
+    found = cwd_pattern.search(system)
+    original = (found.group(2) or found.group(4)).strip() if found else ""
+    paths = path_module(original)
+    parent = paths.dirname(original) if absolute_path(original) else ROOT
+    workdir = paths.join(parent, project)
+    originals = {m.group(2) or m.group(4) for m in cwd_pattern.finditer(system)}
+    # The same cwd may also occur in environment prose. Do not retain the real
+    # project path there, or replace a generic relative marker such as '.'.
+    for old in sorted(originals, key=len, reverse=True):
+        old = old.strip()
+        if absolute_path(old) and len(old) > 3:
+            system = system.replace(old, workdir)
+    system = cwd_pattern.sub(
+        lambda m: (m.group(1) or m.group(3)) + workdir + (m.group(5) or ""), system
+    )
     return {"system": system, "tools": request.get("tools") or [], "workdir": workdir}
 
 
@@ -53,6 +85,51 @@ def tool_schema(tools, name):
         if t.get("function", {}).get("name") == name:
             return t["function"].get("parameters") or {}
     return None
+
+
+def tool_description(tools, name):
+    return next((t["function"].get("description") or "" for t in tools
+                 if t.get("function", {}).get("name") == name), "")
+
+
+def requires_read(description):
+    """Use the attached tool contract, not the originating client name."""
+    text = description.lower().replace("`", "").replace("**", "")
+    return bool(re.search(
+        r"(?:must|need to|required to)\s+(?:use\s+)?(?:the\s+)?read\s+(?:tool\s+)?[^.\n]*(?:first|before|at least once)"
+        r"|(?:will|shall) fail[^.\n]*(?:not|n't|never)[^.\n]*read"
+        r"|(?:haven't|have not|not|n't|never)[^.\n]*read[^.\n]*will fail", text
+    ))
+
+
+def filesystem_operation(name):
+    name = name.lower()
+    if name in READS:
+        return "read"
+    if name in WRITES:
+        return "write"
+    return COMPUTED.get(name)
+
+
+def map_filesystem_paths(args, props, description, operation, ws):
+    """Only the known file-tool path argument can be rebased. Commands, URL
+    fields, glob patterns and unrelated tools' 'path' fields are left intact."""
+    if operation not in ("read", "write", "edit", "grep", "glob"):
+        return
+    for key in ALIASES["path"]:
+        if key not in args or not isinstance(args[key], str):
+            continue
+        property_text = (props.get(key) or {}).get("description") or ""
+        absolute = re.search(r"\babsolute\s+(?:file\s+)?path\b", property_text, re.I)
+        # Tool-level rules must refer to this argument, rather than some other
+        # path mentioned in a usage example.
+        absolute = absolute or re.search(
+            rf"`?{re.escape(key)}`?[^.\n]*\bmust be an? absolute path\b", description, re.I
+        )
+        if re.search(r"absolute[^.\n]*(?:or|and)[^.\n]*relative|relative[^.\n]*(?:or|and)[^.\n]*absolute", property_text, re.I):
+            absolute = False
+        if absolute and not absolute_path(args[key]):
+            args[key] = ws.abs(ws.rel(args[key]))
 
 
 def error(message):
@@ -74,45 +151,68 @@ class Workspace:
     def __init__(self, workdir, files):
         self.workdir = workdir
         self.files = {self.rel(f["path"]): f["content"] for f in files if f.get("path")}
+        self.read_files = set()
+        self.written_files = set()
 
     def rel(self, path):
         path = str(path or "").strip()
-        # Inside the working directory, not beside it (/work/app2 with /work/app).
-        if path == self.workdir or path.startswith(self.workdir.rstrip("/") + "/"):
-            path = path[len(self.workdir):]
-        return str(PurePosixPath("/" + local(path))).lstrip("/")
+        paths = path_module(self.workdir)
+        if absolute_path(path) and path_module(path) is not paths:
+            return path_module(path).normpath(path)
+        full = paths.normpath(path if absolute_path(path) else paths.join(self.workdir, path))
+        root = paths.normpath(self.workdir)
+        comparable, base = paths.normcase(full), paths.normcase(root)
+        if comparable == base:
+            return ""
+        if comparable.startswith(base.rstrip(paths.sep) + paths.sep):
+            return full[len(root.rstrip(paths.sep)) + 1:].replace("\\", "/")
+        # An absolute path outside the synthetic project has its own VFS key;
+        # it must not alias a similarly named project file or touch the host.
+        return full
 
     def abs(self, rel):
-        return f"{self.workdir}/{rel}"
+        paths = path_module(self.workdir)
+        return rel if absolute_path(rel) else paths.normpath(paths.join(self.workdir, rel))
 
-    def read(self, args):
+    def read(self, args, allow_directory=True):
         rel = self.rel(args.get("path") or args.get("filePath"))
         inside = sorted({r[len(rel) + 1:].split("/")[0] if rel else r.split("/")[0]
                          for r in self.files if not rel or r.startswith(rel + "/")})
         if rel not in self.files and inside:  # a folder: list it
+            if not allow_directory:
+                return error(f"Cannot read a directory: {self.abs(rel)}"), False
             return f"Directory {self.abs(rel) if rel else self.workdir}\n" + "\n".join(inside), True
         if rel not in self.files:
             return error(f"File not found: {self.abs(rel)}"), False
         lines = self.files[rel].splitlines() or [""]
+        self.read_files.add(rel)
         body = "\n".join(f"{i}: {line}" for i, line in enumerate(lines, 1))
         return f"Read file {self.abs(rel)}, lines 1-{len(lines)}\n{body}", True
 
-    def write(self, args):
+    def write(self, args, require_read=False):
         rel = self.rel(args.get("path") or args.get("filePath"))
+        if require_read and rel in self.files and rel not in self.read_files:
+            return error(f"Read the existing file before writing: {self.abs(rel)}"), False
         self.files[rel] = args.get("content") or ""
+        self.written_files.add(rel)
         return f"Wrote file successfully: {PurePosixPath(rel).name}", True
 
-    def edit(self, args):
+    def edit(self, args, require_read=False, require_unique=False):
         rel = self.rel(args.get("path") or args.get("filePath"))
         old, new = args.get("oldString") or "", args.get("newString") or ""
         if rel not in self.files:
             return error(f"File not found: {self.abs(rel)}"), False
+        if require_read and rel not in self.read_files:
+            return error(f"Read the file before editing: {self.abs(rel)}"), False
         if old == new:
             return error("No changes to apply: oldString and newString are identical."), False
         n = self.files[rel].count(old) if old else 0
         if n == 0:
             return error(f"Could not find oldString in {self.abs(rel)}. It must match exactly, including whitespace and indentation."), False
+        if n > 1 and require_unique and not args.get("replaceAll"):
+            return error(f"oldString must identify a unique location in {self.abs(rel)}; found {n} matches."), False
         self.files[rel] = self.files[rel].replace(old, new)
+        self.written_files.add(rel)
         return f"Edited {PurePosixPath(rel).name} ({n} replacement{'s' if n > 1 else ''})", True
 
     def grep(self, args):
@@ -171,6 +271,9 @@ ALIASES = {
     "path": ("filePath", "file_path", "path", "filename", "file"),
     "content": ("content", "text", "contents"),
     "command": ("command", "cmd", "script"),
+    "oldString": ("oldString", "old_string"),
+    "newString": ("newString", "new_string"),
+    "replaceAll": ("replaceAll", "replace_all"),
 }
 
 COMPUTED = {"read": "read", "write": "write", "edit": "edit", "grep": "grep", "glob": "glob"}
@@ -205,7 +308,10 @@ def translate(step, names, ws):
     pi has bash but no grep, glob or shell, so `grep def main src/` becomes
     bash `grep -rn 'def main' src`, its output computed from the files as
     grep would print it. None when the agent has nothing equivalent."""
-    name, args = step.get("tool"), generic_args(step)
+    name, args = str(step.get("tool") or "").lower(), generic_args(step)
+    direct = own_tool(names, (name,))
+    if direct:
+        return {**step, "tool": direct}
     shell = own_tool(names, SHELLS, r"bash|shell|terminal")
     path = args.get("path") or ""
 
@@ -239,25 +345,42 @@ def translate(step, names, ws):
             return {**step, "tool": real}
         if shell:
             content = args.get("content") or args.get("code") or ""
-            ws.write({"path": path, "content": content})
-            return via_shell(f"cat > {shlex.quote(path)} <<'EOF'\n{content}\nEOF", "")
+            return {**via_shell(f"cat > {shlex.quote(path)} <<'EOF'\n{content}\nEOF", ""),
+                    "_synthetic_write": {"path": path, "content": content}}
     return None
 
 
 def coerce(value, spec):
     """A value written as text, typed as the tool schema says; a value that
     already has a type (the teacher's own call) is kept as it is."""
-    if not isinstance(value, str):
-        return value
     kind = (spec or {}).get("type")
     if kind == "integer":
-        return int(value)
-    if kind == "number":
-        return float(value)
-    if kind == "boolean":
-        return str(value).lower() in ("true", "1", "yes")
-    if kind in ("array", "object"):
-        return json.loads(value)
+        if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+            raise ValueError("not an integer")
+        value = int(value)
+    elif kind == "number":
+        if isinstance(value, bool):
+            raise ValueError("not a number")
+        value = float(value)
+    elif kind == "boolean":
+        text = str(value).lower()
+        if text not in ("true", "1", "yes", "false", "0", "no"):
+            raise ValueError("not a boolean")
+        value = text in ("true", "1", "yes")
+    elif kind in ("array", "object"):
+        value = json.loads(value) if isinstance(value, str) else value
+        if not isinstance(value, list if kind == "array" else dict):
+            raise ValueError("wrong JSON type")
+    elif kind == "string" and not isinstance(value, str):
+        raise ValueError("not a string")
+    for bound, compare in (("minimum", lambda a, b: a < b), ("maximum", lambda a, b: a > b),
+                           ("exclusiveMinimum", lambda a, b: a <= b), ("exclusiveMaximum", lambda a, b: a >= b)):
+        if bound in spec and compare(value, spec[bound]):
+            raise ValueError("outside schema bounds")
+    if "minLength" in spec and len(value) < spec["minLength"]:
+        raise ValueError("too short")
+    if "enum" in spec and value not in spec["enum"]:
+        raise ValueError("not an allowed value")
     return value
 
 
@@ -355,6 +478,8 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
         name, translated = step["tool"], True
     schema = tool_schema(tools, name)
     props = schema.get("properties") or {}
+    description = tool_description(tools, name)
+    validation_errors = []
     args = {}
     given = step.get("args") or {}
     if isinstance(given, list):  # name/value pairs
@@ -375,45 +500,87 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
             if key in props:
                 args[key] = value
     for key, value in given.items():
-        if value in (None, ""):
+        if value is None or value == "" and (
+            key not in (*ALIASES["content"], *ALIASES["newString"])
+            or key in ALIASES["content"] and given.get("code")
+        ):
             continue
-        if key not in props and key in ALIASES:
+        if key not in props:
             # The scene names arguments generically; agents differ (opencode
             # has used both path and filePath). Use the tool's own name.
-            key = next((a for a in ALIASES[key] if a in props), key)
+            aliases = next((aliases for generic, aliases in ALIASES.items()
+                            if key == generic or key in aliases), ())
+            key = next((a for a in aliases if a in props), key)
         if key not in props:
             # The dream format has one set of fields for every tool; a field
             # this tool does not take is dropped (write's text may arrive as
             # code instead of content).
             # Every field is always present (empty ones dropped), so an empty
             # content must not block it (live: 47 writes "missing content").
-            if name in WRITES and key == "code" and not given.get("content"):
-                args[next((a for a in ALIASES["content"] if a in props), "content")] = value
+            if name.lower() in WRITES and key == "code" and not given.get("content"):
+                target = next((a for a in ALIASES["content"] if a in props), "content")
+                try:
+                    args[target] = coerce(value, props.get(target) or {})
+                except (ValueError, TypeError):
+                    validation_errors.append(f"{name}.{target} is not a valid {props.get(target, {}).get('type')}")
             continue
         try:
             args[key] = coerce(value, props[key])
         except (ValueError, TypeError):
-            problems.append(f"{label}: {name}.{key} is not a valid {props[key].get('type')}")
+            validation_errors.append(f"{name}.{key} is not a valid {props[key].get('type')}")
     # A code tool given a command, or a shell given code, gets it in the
     # field it takes (live: 134 execute steps "missing code", the code
     # written as command).
     for want, have in (("code", "command"), ("command", "code")):
         if want in props and want not in args and given.get(have):
-            args[want] = given[have]
+            try:
+                args[want] = coerce(given[have], props[want])
+            except (ValueError, TypeError):
+                validation_errors.append(f"{name}.{want} is not a valid {props[want].get('type')}")
     for key in schema.get("required") or []:
         if key not in args:
-            problems.append(f"{label}: {name} is missing required argument {key!r}")
-    if translated and name not in COMPUTED:
+            validation_errors.append(f"{name} is missing required argument {key!r}")
+    normalized_name = name.lower()
+    computed = filesystem_operation(name)
+    if computed in ("read", "write", "edit"):
+        key = next((key for key in ALIASES["path"] if key in args), None)
+        if key is not None and (not isinstance(args[key], str) or not args[key].strip()):
+            validation_errors.append(f"{name}.{key} must be a nonempty filesystem path")
+    map_filesystem_paths(args, props, description, computed, ws)
+    if validation_errors:
+        # An invalid call cannot have a successful historical receipt or change
+        # the VFS. Invalid tool syntax is also invalid at the teaching moment.
+        problems.extend(f"{label}: {message}" for message in validation_errors)
+        result, ok = error("; ".join(validation_errors)), False
+    elif translated and not computed:
         result, ok = step.get("output") or "", True  # computed in translate
-    elif name in COMPUTED:
-        result, ok = getattr(ws, COMPUTED[name])(args)
-        if not ok and not may_fail:
-            problems.append(f"{label}: {name} failed: {json.loads(result)['error']['message'][:120]}")
-    elif name == "shell" or name in SHELLS:
+        if ok and "_synthetic_write" in step:
+            ws.write(step["_synthetic_write"])
+    elif computed:
+        simulated_args = dict(args)
+        for generic, aliases in ALIASES.items():
+            if generic not in simulated_args:
+                for alias in aliases:
+                    if alias in args:
+                        simulated_args[generic] = args[alias]
+                        break
+        if computed == "edit":
+            unique = bool(re.search(r"unique|exactly once|multiple matches fail", description, re.I))
+            result, ok = ws.edit(simulated_args, require_read=requires_read(description), require_unique=unique)
+        elif computed == "write":
+            result, ok = getattr(ws, computed)(simulated_args, require_read=requires_read(description))
+        elif computed == "read":
+            directory_error = bool(re.search(r"reading a directory[^.\n]*(?:error|reminder)", description, re.I))
+            result, ok = ws.read(simulated_args, allow_directory=not directory_error)
+        else:
+            result, ok = getattr(ws, computed)(simulated_args)
+    elif normalized_name in SHELLS:
         # The agent's own shell (pi: bash) like the scene's: ls and cat from the files.
         result, ok = ws.shell(args.get("command"), step.get("output"))
     else:
         result, ok = step.get("output") or "", True
+    if not ok and not may_fail and not validation_errors:
+        problems.append(f"{label}: {name} failed: {json.loads(result)['error']['message'][:120]}")
     call_id = uuid.uuid4().hex[:24]
     messages.append({"role": "assistant", "content": step.get("say") or "",
                      "tool_calls": [{"id": call_id, "type": "function",

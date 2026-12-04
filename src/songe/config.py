@@ -1,4 +1,5 @@
 import json
+import re
 import tomllib
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
@@ -33,6 +34,7 @@ class Config:
     server_command: list[str] = field(default_factory=list)
     server_owned: bool = False
     server_source_url: str = ""
+    splash_bindings_file: str = ""  # optional private owned chat engine manifest
     replace_loaded_model: bool = False
     port: int = 7613
     lms: str = "lms"
@@ -44,6 +46,9 @@ class Config:
     served_contexts: dict = field(default_factory=dict)
     rank: int = 64  # OPSD: LoRA rank 64, alpha 128, lr 5e-6
     lora_scale: float = 2.0  # alpha / rank (OPSD: 128 / 64)
+    # Empty keeps mlx-lm's default: every eligible linear module.
+    # Explicit keys are relative to each transformer layer, e.g. self_attn.q_proj.
+    lora_targets: list[str] = field(default_factory=list)
     # What a cycle trains on (docs/CONTRACTS.md, Learning cycle). "dreams":
     # read sessions into signals, write practice scenes, train on those; real
     # conversations never enter training. "hindsight": train on real steps.
@@ -252,11 +257,13 @@ class Config:
         from .log import Store
         from .models.registry import model_config
 
-        return model_config(cls.load(root), Store(root), model)
+        return model_config(cls.load(root), Store.open_existing(root), model)
 
     def validate(self):
         import re
 
+        if self.splash_bindings_file and not Path(self.splash_bindings_file).is_absolute():
+            raise ValueError("splash_bindings_file must be an absolute private metadata file")
         if not isinstance(self.replace_loaded_model, bool):
             raise ValueError("replace_loaded_model must be true or false")
         if self.learning not in ("dreams", "hindsight"):
@@ -281,6 +288,13 @@ class Config:
             )
         if self.backend not in {"auto", "mlx", "torch"}:
             raise ValueError("Supported backends: auto, mlx, torch")
+        if (not isinstance(self.lora_targets, list)
+                or len(self.lora_targets) > 128
+                or any(not isinstance(key, str) or len(key) > 512
+                       or not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*", key)
+                       for key in self.lora_targets)
+                or len(set(self.lora_targets)) != len(self.lora_targets)):
+            raise ValueError("lora_targets must be unique exact dotted mlx-lm layer keys")
         from .backends.torch import TorchOptions
 
         try:
@@ -356,7 +370,7 @@ class Config:
             from .log import Store
             from .models.registry import save_config
 
-            save_config(self, Store(data_dir(root)))
+            save_config(self, Store.open_existing(data_dir(root)))
             return
         root = private_dir(data_dir(root))
 
@@ -397,7 +411,7 @@ TRAINING_KEYS = (
     "config_schema", "upstream", "publisher",
     "model", "model_ref", "base_identifier", "public_model", "artifact_kind",
     "backend", "torch_options", "force_cpu_training", "learning",
-    "rank", "lora_scale", "learning_rate", "accumulation", "loss", "vocab_clip",
+    "rank", "lora_scale", "lora_targets", "learning_rate", "accumulation", "loss", "vocab_clip",
     "beta", "teacher_top_k", "max_sequence", "response_tokens",
     "hindsight_tokens", "teacher_chunk", "token_chunk",
     "anchor_fraction", "replay_fraction",

@@ -40,7 +40,9 @@ _TOOLS_DIGESTS = {}
 def tools_digest(raw, tools):
     """digest(tools), once per distinct tool list: scenes share their frame's
     few tool lists, and hashing one costs thousands of steps."""
-    key = raw or ""
+    # raw is the exact SQLite JSON when supplied. Synthetic/native callers
+    # without it must be keyed by the actual schema, never one shared None.
+    key = ("raw", raw) if raw is not None else ("tools", json.dumps(tools or [], sort_keys=True, separators=(",", ":")))
     if key not in _TOOLS_DIGESTS:
         if len(_TOOLS_DIGESTS) > 256:
             _TOOLS_DIGESTS.clear()
@@ -49,38 +51,63 @@ def tools_digest(raw, tools):
 
 
 def final_id(scene_id, later):
-    """A scene's sample id: its step the lesson is about. A walked scene's is
-    the step after its `later` earlier ones ("<scene>#s3"), so a sample written
-    before the walk (the first step) is never taken for it."""
+    """The final decision step of this scene, matching the native teacher walk."""
     return "practice:" + scene_id + (f"#s{later + 1}" if later else "")
 
 
-def practice_steps(store, split="train"):
-    """Kept scenes as steps: the training ones, or the held-out ones. One
-    sample per scene, at the step its lesson is about: the end of the
-    teacher's walk (practice/walk; frame.at_step), or the scene's moment when
-    it took no step on the way. The steps before it are context, never
-    trained: trained on every step of the walk, the student learned the
-    teacher's looking around (frontier-arms, Qwen3.8-27B: loops 1 -> 8 and
-    tool calls per task 20 -> 29 on the eval, the rule not learned); trained
-    on the last step only, the rule transferred (commit 0 -> 9 of 12, no
-    loops)."""
+def _answer_hint_bound(row, model):
+    """Full-payload review is checked by the caller; bind the extra teacher data."""
+    from .store import review_content_hash
+
+    hint, reference = row.get("answer_hint"), row.get("answer_hint_reference")
+    if (not model or type(hint) is not dict or hint.get("role") != "assistant"
+            or not isinstance(hint.get("content"), str) or type(reference) is not dict
+            or reference.get("schema") != 1 or reference.get("split") != "train"
+            or reference.get("model") != model or reference.get("practice_id") != row.get("id")):
+        return False
+    return reference.get("binding_sha256") == review_content_hash({
+        "model": model, "practice_id": row["id"], "messages": row["messages"],
+        "tools": row.get("tools") or [], "answer_hint": hint,
+    })
+
+
+def _kept_rows(store):
+    """One eligibility predicate for practice training, test splits and revisions."""
+    from .store import codex_approved, codex_review_policy, codex_review_required
+    review_policy = codex_review_policy(store)
+    from ..source_scope import Ownership
+
     with store.connect() as db:
+        ownership = Ownership(store, db, signals=True)
+        extra = set(store.get(EXTRA_HELD_OUT) or [])
+        out_scenes = set(store.get(EXTRA_HELD_OUT_SCENES) or [])
         rows = db.execute(
             "SELECT rowid, payload, json_extract(payload,'$.tools') FROM practice"
-            " WHERE model_id=? AND kept=1 ORDER BY rowid",
+            " WHERE model_id=? AND kept=1"
+            " AND COALESCE(json_extract(payload, '$.deleted'), 0) != 1 ORDER BY rowid",
             (store.model_id,),
         ).fetchall()
-    extra = set(store.get(EXTRA_HELD_OUT) or [])
-    out_scenes = set(store.get(EXTRA_HELD_OUT_SCENES) or [])
-    waiting = not_admitted(store) if rows else set()
-    steps = []
     for rowid, payload, tools in rows:
-        # Redacted again as it is trained: a scene saved before scenes were
-        # redacted (practice.store.save) still never trains a secret.
-        row = redact_secrets_value(json.loads(payload))
-        if not row.get("messages"):
-            continue
+        row = json.loads(payload)
+        requires_review = codex_review_required(rowid, review_policy)
+        training = not (held_out(row.get("signal_id") or "", extra)
+                        or row.get("id") in out_scenes)
+        has_hint = row.get("answer_hint") is not None
+        reviewed = codex_approved(row) if requires_review or training and has_hint else False
+        if (row.get("messages") and (not requires_review or reviewed)
+                and (not training or ownership.practice_allowed(row)
+                     and (not has_hint or reviewed and _answer_hint_bound(row, ownership.learner)))):
+            yield rowid, row, tools
+
+
+def practice_steps(store, split="train"):
+    """Kept scenes as steps: the training ones, or the held-out ones."""
+    extra = set(store.get(EXTRA_HELD_OUT) or [])
+    steps = []
+    out_scenes = set(store.get(EXTRA_HELD_OUT_SCENES) or [])
+    waiting = not_admitted(store)
+    for rowid, row, tools in _kept_rows(store):
+        row = redact_secrets_value(row)
         if (held_out(row["signal_id"], extra) or row["id"] in out_scenes) != (split == "held_out"):
             continue
         if row["signal_id"] in waiting:
@@ -105,9 +132,17 @@ def practice_steps(store, split="train"):
                 "source_id": rowid,
                 "observed_id": 0,
                 "env_fingerprint": tools_digest(tools, row.get("tools")),
+                **({"answer_hint": row["answer_hint"],
+                    "answer_hint_reference": row["answer_hint_reference"]}
+                   if split == "train" and row.get("answer_hint") is not None else {}),
             }
         )
     return steps
+
+
+def drift_revisions(store):
+    """Use the exact native parts-aware, sampled and bounded drift collection."""
+    return {step["id"]: step["source_id"] for step in drift_steps(store)}
 
 
 def not_admitted(store):
@@ -123,28 +158,14 @@ def not_admitted(store):
 
 
 def practice_revisions(store):
-    """{step id: revision} of every kept scene practice_steps returns (both
-    splits), read by SQLite: no scene is decoded. Like there, the scenes of
-    a lesson that may not be learned now are left out: measuring records the
-    scenes it measured, and counting more here asked for a new measurement
-    after every one (live: 87 minutes of measuring, no training)."""
-    with store.connect() as db:
-        rows = db.execute(
-            "SELECT id, rowid, json_extract(payload,'$.signal_id'),"
-            " COALESCE(json_extract(payload,'$.later'), json_array_length(payload,'$.path'), 0) FROM practice"
-            " WHERE model_id=? AND kept=1"
-            " AND COALESCE(json_array_length(payload,'$.messages'), 0) > 0",
-            (store.model_id,),
-        ).fetchall()
-    waiting = not_admitted(store) if rows else set()
-    # The same ids practice_steps yields (its final step per scene): when they
-    # differed, the measured pool never matched and measuring started again
-    # and again, never training (live: quick eval, a two-step scene).
-    return {final_id(scene, later): rowid for scene, rowid, signal, later in rows if signal not in waiting}
+    """Exactly the kept eligible final scene steps returned by practice_steps."""
+    waiting = not_admitted(store)
+    return {final_id(row["id"], later_steps(row)): rowid
+            for rowid, row, _ in _kept_rows(store) if row["signal_id"] not in waiting}
 
 
-MOMENTS_PER_CONVERSATION = 3  # judged.PER_UNIT: a conversation's test moments
-DRIFT_MAX = 48  # confirmed successes measured for drift, at most
+MOMENTS_PER_CONVERSATION = 3
+DRIFT_MAX = 48
 
 
 def test_minimum(config):
@@ -223,15 +244,9 @@ def heldout_units(store):
 def held_out_lessons(store):
     """Signal ids of kept practice lessons that are held out, without
     decoding the scenes."""
-    with store.connect() as db:
-        rows = db.execute(
-            "SELECT json_extract(payload,'$.signal_id') FROM practice"
-            " WHERE model_id=? AND kept=1"
-            " AND COALESCE(json_array_length(payload,'$.messages'), 0) > 0",
-            (store.model_id,),
-        ).fetchall()
     extra = set(store.get(EXTRA_HELD_OUT) or [])
-    return {sig for (sig,) in rows if held_out(sig, extra)}
+    return {row["signal_id"] for _, row, _ in _kept_rows(store)
+            if held_out(row["signal_id"], extra)}
 
 
 def ensure_heldout(store, need):
@@ -318,14 +333,11 @@ def heldout_fill(store, missing):
     order so every Dream checks on the same ones. Each is its own unit."""
     if missing <= 0:
         return []
-    from ..reading.store import signals
-
-    lesson = {s["id"]: s.get("lesson") for s in signals(store)}
     first = {}
     for step in practice_steps(store, split="held_out"):
         first.setdefault(step["signal_id"], step)
     chosen = sorted(first.values(), key=lambda s: s["signal_id"])[:missing]
-    return [s | {"split": "heldout", "lesson": lesson.get(s["signal_id"])} for s in chosen]
+    return [s | {"split": "heldout"} for s in chosen]
 
 
 def drift_steps(store):

@@ -23,6 +23,18 @@ def source_key(path):
     return hashlib.sha256(json.dumps(stats).encode()).hexdigest()
 
 
+# Prepared MLX caches depend on conversion semantics as well as source stats.
+# Native MLX inputs return before this key is used; old artifacts stay intact.
+MLX_CONVERSION_POLICY = "global-scale-f32-v1"
+
+
+def derived_mlx_key(key):
+    return hashlib.sha256(json.dumps(
+        {"source_key": key, "mlx_conversion_policy": MLX_CONVERSION_POLICY},
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+
+
 def require_disk(directory, required_bytes):
     from ..artifacts.storage import preflight
 
@@ -77,6 +89,8 @@ def trainable_base(
                 return original
             ref = replace(ref, format="safetensors")
             source = original
+    mlx_key = derived_mlx_key(key)
+
     # Check the entire conversion chain before starting the first converter.
     required = 0
     dense_source = source
@@ -89,7 +103,7 @@ def trainable_base(
             required = info.parameters * 2 + source.stat().st_size
     if (
         backend_kind == "mlx"
-        and not (cache / (key + "-mlx") / "songe_conversion.json").is_file()
+        and not (cache / (mlx_key + "-mlx") / "songe_conversion.json").is_file()
     ):
         required += (
             required
@@ -121,7 +135,7 @@ def trainable_base(
             )
         source = destination
     if backend_kind == "mlx":
-        destination = cache / (key + "-mlx")
+        destination = cache / (mlx_key + "-mlx")
         if not (destination / "songe_conversion.json").is_file():
             required = sum(p.stat().st_size for p in source.rglob("*") if p.is_file())
             require_disk(cache, required)

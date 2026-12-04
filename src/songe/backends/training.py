@@ -55,6 +55,119 @@ def sample_weights(pool):
 CHECKPOINT_MIN_SECONDS = 30.0
 
 
+ROLLOUT_FIELDS = {
+    "tokens": int, "max_tokens": int, "finish_reason": str, "cap_reached": bool,
+    "valid": bool, "tool_call_count": int, "visible_chars": int,
+    "still_thinking": bool, "thinking_end_seen": bool, "parse_status": str,
+}
+
+
+def rollout_metadata(tokenizer, prompt, tokens, text, last, tools, max_tokens):
+    """Counts and structure only. Never retain generated text or token IDs."""
+    result = {key: None for key in ROLLOUT_FIELDS}
+    result.update(tokens=len(tokens), max_tokens=max_tokens,
+                  cap_reached=len(tokens) >= max_tokens, parse_status="unknown")
+    try:
+        finish = getattr(last, "finish_reason", None)
+        result["finish_reason"] = finish if isinstance(finish, str) else None
+    except Exception:
+        pass
+    try:
+        starts, ends = tokenizer.think_start_tokens, tokenizer.think_end_tokens
+        if not starts or not ends:
+            raise ValueError("Thinking protocol markers are unavailable")
+
+        def last_marker(values, marker):
+            return next((i for i in range(len(values) - len(marker), -1, -1)
+                         if list(values[i:i + len(marker)]) == list(marker)), -1) if marker else -1
+
+        start, end = last_marker(prompt, starts), last_marker(prompt, ends)
+        initially_thinking = start > end
+        start, end = last_marker(tokens, starts), last_marker(tokens, ends)
+        result["thinking_end_seen"] = end >= 0
+        result["still_thinking"] = start > end if max(start, end) >= 0 else initially_thinking
+        from ..quick import visible
+        from ..inkling_protocol import active, looks_framed, tool_call_start, THINK
+
+        shown = text
+        if active(tokenizer):
+            # The template can already supply the thinking opener. Reattach
+            # only its known channel for visibility accounting when the raw
+            # response begins with its body; later end/text/tool frames retain
+            # their actual boundaries. Never alter the parser's original text.
+            if initially_thinking and not looks_framed(text):
+                shown = tool_call_start + THINK + text
+        elif tokenizer.think_start and tokenizer.think_end:
+            # A template may already have opened thinking in the prompt. Do
+            # not count an unfinished reasoning-only rollout as visible prose.
+            pieces, remaining, thinking = [], text, initially_thinking
+            while remaining:
+                marker = tokenizer.think_end if thinking else tokenizer.think_start
+                before, found, remaining = remaining.partition(marker)
+                if not thinking:
+                    pieces.append(before)
+                if not found:
+                    break
+                thinking = not thinking
+            shown = "".join(pieces)
+        result["visible_chars"] = len(visible(shown))
+    except Exception:
+        # Missing protocol information is unknown, rather than a guess that
+        # the model is or is not still thinking.
+        pass
+    try:
+        from ..sleep.examples import answer
+
+        parsed = answer(text, tokenizer, tools)
+        result.update(valid=parsed["valid"], tool_call_count=len(parsed["tool_calls"]), parse_status="ok")
+    except Exception:
+        pass
+    return result
+
+
+def rollout_record(backend, step, is_anchor, cursor, iteration, count):
+    """Sanitize the backend side channel before it reaches a durable record."""
+    try:
+        metadata = backend.last_training_rollout
+    except Exception:
+        metadata = None
+    metadata = metadata if isinstance(metadata, dict) else {}
+    clean = {key: metadata.get(key) if type(metadata.get(key)) is kind else None
+             for key, kind in ROLLOUT_FIELDS.items()}
+    if clean["parse_status"] not in {"ok", "unknown"}:
+        clean["parse_status"] = "unknown"
+    # The successful train_step's returned count is actual loss-token evidence
+    # even if optional parsing failed. Never copy arbitrary side-channel text.
+    clean["tokens"] = count
+    return {"cursor": cursor, "optimizer_iteration": iteration, "step_id": step["id"],
+            "revision": revision_id(step), "rehearsal": bool(is_anchor), **clean}
+
+
+def restored_rollouts(meta, cursor, iteration, plan, pool, anchors, accumulation):
+    audit = (meta or {}).get("training_rollouts")
+    try:
+        unknown, samples = audit["unknown_before_cursor"], audit["samples"]
+        if (audit.get("schema") != 1 or type(unknown) is not int or not 0 <= unknown <= cursor
+                or not isinstance(samples, list)
+                or [sample["cursor"] for sample in samples] != list(range(unknown, cursor))
+                or any(type(sample["optimizer_iteration"]) is not int
+                       or not 0 < sample["optimizer_iteration"] <= iteration for sample in samples)):
+            raise ValueError("unbound rollout metadata")
+        for sample in samples:
+            is_anchor, index = plan[sample["cursor"]]
+            step = anchors[index] if is_anchor else pool[index]
+            if (type(sample["rehearsal"]) is not bool or sample["rehearsal"] != bool(is_anchor)
+                    or sample["step_id"] != step["id"] or sample["revision"] != revision_id(step)
+                    or sample["optimizer_iteration"] != sample["cursor"] // accumulation + 1):
+                raise ValueError("rollout does not match the frozen sample plan")
+        return {"schema": 1, "unknown_before_cursor": unknown, "samples": [
+            {key: sample.get(key) for key in ("cursor", "optimizer_iteration", "step_id", "revision", "rehearsal")}
+            | {key: sample.get(key) if type(sample.get(key)) is kind else None for key, kind in ROLLOUT_FIELDS.items()}
+            for sample in samples]}
+    except Exception:
+        return {"schema": 1, "unknown_before_cursor": cursor, "samples": []}
+
+
 def _inplace(value, method, other):
     """value <op>= other without a copy for tensors (a large adapter's
     gradients are gigabytes); plain numbers (test doubles) get the result."""
@@ -92,6 +205,11 @@ def train(backend, pool, anchors, work, progress):
     )
     iteration = meta["iteration"] if meta else 0
     cursor = meta["sample_cursor"] if meta else 0
+    rollout_audit = restored_rollouts(meta, cursor, iteration, plan, pool, anchors, accumulation)
+    audit_enabled = backend.kind == "mlx" or bool(meta and "training_rollouts" in meta)
+
+    def audit_fields():
+        return {"training_rollouts": rollout_audit | {"samples": list(rollout_audit["samples"])}} if audit_enabled else {}
     budget = math.ceil(len(plan) / accumulation)
     backend.prepare()
     warmup = min(10, max(1, budget // 10))  # Same short warmup as mlx-lm.
@@ -185,6 +303,7 @@ def train(backend, pool, anchors, work, progress):
                 "sample_cursor": cursor,
                 "losses": losses,
                 "learned": sorted(learned),
+                **audit_fields(),
             },
         )
         for old in work.glob("checkpoint-*"):
@@ -205,6 +324,7 @@ def train(backend, pool, anchors, work, progress):
             getattr(backend, "boundary", backend.check)()
             step_started = time.monotonic()
             gradients, loss, pending, used = None, 0.0, set(), 0
+            batch_rollouts = []
             batch = plan[cursor : cursor + accumulation]
             samples = [anchors[i] if anchor else pool[i] for anchor, i in batch]
             seeds = [7613 + cursor + micro for micro in range(len(batch))]
@@ -241,6 +361,13 @@ def train(backend, pool, anchors, work, progress):
                     raise ValueError("Non-finite training loss")
                 if count < 1:
                     raise ValueError("Training sample has no loss tokens")
+                try:
+                    has_rollout = hasattr(backend, "last_training_rollout")
+                except Exception:
+                    has_rollout = False
+                if audit_enabled or has_rollout:
+                    audit_enabled = True
+                    batch_rollouts.append(rollout_record(backend, step, is_anchor, cursor + micro, iteration + 1, count))
                 # Each sample's loss is already the mean over its own answer:
                 # samples are averaged as they are, not by answer length, so a
                 # 120-token answer does not count twelve times a 10-token tool
@@ -288,6 +415,10 @@ def train(backend, pool, anchors, work, progress):
             backend.apply(gradients, optimizer)
             iteration += 1
             cursor += len(batch)
+            # A half batch is rolled back on resume. Only metadata belonging
+            # to an actually applied optimizer unit advances with its cursor.
+            if audit_enabled:
+                rollout_audit["samples"].extend(batch_rollouts)
             learned.update(pending)
             losses.append(loss / size)
             step_times.append(time.monotonic() - step_started)
@@ -302,6 +433,7 @@ def train(backend, pool, anchors, work, progress):
                     "iteration": iteration,
                     "losses": list(losses),
                     "seconds_per_step": sum(step_times) / len(step_times),
+                    **audit_fields(),
                 },
             )
     except Interrupted:
@@ -326,4 +458,5 @@ def train(backend, pool, anchors, work, progress):
         "seconds": time.monotonic() - started,
         "peak_memory_gb": backend.peak_memory() / 1e9,
         "layer_deltas": backend.layer_deltas(),
+        **audit_fields(),
     }

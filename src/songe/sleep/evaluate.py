@@ -46,6 +46,12 @@ def xml_call(segment, tools):
 
 
 def health(text, tokenizer, tools, tool_step, repetition_ngram=4):
+    from ..inkling_protocol import active, normalize, visible_text
+
+    inkling = active(tokenizer)
+    if inkling:
+        text = normalize(text)
+        tools = tools or []
     calls = []
     valid = not tool_step
     supported, malformed = True, False
@@ -126,20 +132,43 @@ def health(text, tokenizer, tools, tool_step, repetition_ngram=4):
                 tools,
             )
         )
-    words = text.split()
+    public_text = visible_text(text) if inkling else text
+    words = public_text.split()
     phrases = [
         tuple(words[i : i + repetition_ngram])
         for i in range(len(words) - repetition_ngram + 1)
     ]
     repeated = 1 - len(set(phrases)) / len(phrases) if phrases else 0.0
-    visible = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    visible = public_text.strip() if inkling else re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
     return {
         "calls": calls,  # parsed tool calls, for before/after examples
         "tool_valid": int(valid),
         "tool_supported": int(supported),
-        "empty": int(not visible),
+        "empty": int(not visible and not calls) if inkling else int(not visible),
         "repetition": repeated,
     }
+
+
+def sample_with_release(backend, *args, **kwargs):
+    """Sample once, returning unused backend cache at generation boundaries.
+
+    Release is optional. Cleanup errors propagate when no sample error is
+    active; after a sample error or cancellation, cleanup cannot replace it.
+    """
+    release = getattr(backend, "release", None)
+    if not callable(release):
+        return backend.sample(*args, **kwargs)
+    release()
+    try:
+        result = backend.sample(*args, **kwargs)
+    except BaseException:
+        try:
+            release()
+        except BaseException:
+            pass  # Preserve the primary sample failure or cancellation.
+        raise
+    release()
+    return result
 
 
 def references(base, steps, *, cache=None):
@@ -178,7 +207,7 @@ def references(base, steps, *, cache=None):
         getattr(base, "boundary", base.check)()
         if y is None:
             with base.base():
-                y, _, _ = base.sample(prompt, seed=7613)
+                y, _, _ = sample_with_release(base, prompt, seed=7613)
         if cache and fresh:
             cache.put(prompt, base.config.response_tokens, y)
         refs.append(
@@ -332,7 +361,21 @@ def kl_between(base, candidate, prompt, teacher_prompt, y, *, hindsight=False, v
     extra = {} if views is None else {"views": views}
     if state is not None:
         extra["state"] = state
-    return candidate.kl_from(base, prompt, teacher_prompt, y, hindsight=hindsight, **extra)
+    release = getattr(candidate, "release", None)
+    if callable(release):
+        release()
+    try:
+        result = candidate.kl_from(base, prompt, teacher_prompt, y, hindsight=hindsight, **extra)
+    except BaseException:
+        if callable(release):
+            try:
+                release()
+            except BaseException:
+                pass
+        raise
+    if callable(release):
+        release()
+    return result
 
 
 def interval(values_by_cluster, confidence, bootstraps=2000):

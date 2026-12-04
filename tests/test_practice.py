@@ -562,7 +562,7 @@ def test_a_scene_s_dotfiles_keep_their_names():
         {"path": "/work/app2/other.py", "content": "beside the project\n"},
     ])
     assert sorted(space.files) == [
-        ".env", ".github/workflows/ci.yml", "env", "src/main.py", "work/app2/other.py"]
+        ".env", ".github/workflows/ci.yml", "/work/app2/other.py", "env", "src/main.py"]
     # The dotfile and the plain file are two files, each read by its own name.
     assert space.files[space.rel(".env")] == "KEY=1\n"
     assert space.files[space.rel("./.env")] == "KEY=1\n"

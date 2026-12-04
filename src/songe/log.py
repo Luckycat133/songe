@@ -199,7 +199,6 @@ SHARED_STATE = {
     "requested_sleep",
     "requested_model",
     "parked_models",
-    "environment_fingerprint",
     "experience_revision",
     "forgotten_at",
     "interface_settings",
@@ -271,6 +270,21 @@ class Store:
                 % ",".join("?" * len(keep)),
                 (self.model_id, *keep),
             )
+
+    @classmethod
+    def open_existing(cls, root):
+        """Attach to an initialized database without running schema writes.
+
+        Process startup still initializes/migrates through Store(root). Config
+        reads and per-model updates must not acquire another schema writer,
+        especially inside an existing transaction or a read-only API snapshot.
+        """
+        view = object.__new__(cls)
+        view.root = Path(root).expanduser().resolve()
+        view.path = view.root / "experience.sqlite3"
+        if not view.path.is_file():
+            raise FileNotFoundError("Initialize Store before accessing model configuration")
+        return view
 
     def __init__(self, root: Path):
         self.root = private_dir(root)
@@ -349,6 +363,10 @@ class Store:
                     item = json.loads(row[0])
                     item.setdefault("env_fingerprint", digest(item.get("tools", [])))
                     self._put_step(db, item)
+                db.execute(
+                    "INSERT OR REPLACE INTO state VALUES ('experience_revision',?)",
+                    (json.dumps(str(uuid.uuid4())),),
+                )
             # Stream the additive summary migration; the serving API never
             # materializes conversation payloads to display pipeline counts.
             from .sleep.lessons import signal_counts
@@ -796,6 +814,11 @@ class Store:
                     for s in current
                 ],
             )
+            if current:
+                db.execute(
+                    "INSERT OR REPLACE INTO state VALUES ('experience_revision',?)",
+                    (json.dumps(str(uuid.uuid4())),),
+                )
 
     def forget(self):
         with self.connect() as db:
@@ -914,7 +937,7 @@ class Store:
             self._invalidate_pending(db)
 
     @staticmethod
-    def _put_step(db, item):
+    def _put_step(db, item, *, reviewed=None):
         from .sleep.lessons import signal_counts
 
         settled = db.execute(
@@ -936,7 +959,7 @@ class Store:
         db.execute("INSERT OR IGNORE INTO metric_dirty VALUES (?)", (item["id"],))
         db.execute(
             "INSERT OR REPLACE INTO step_signals VALUES (?,?)",
-            (item["id"], json.dumps(signal_counts([item]))),
+            (item["id"], json.dumps(signal_counts([item], reviewed=reviewed))),
         )
         old = db.execute("SELECT refs FROM steps WHERE id=?", (item["id"],)).fetchone()
         payload, refs = parts.pack(db, item, parts.STEP_LISTS)
@@ -1000,9 +1023,11 @@ class Store:
                             self.model_id,
                         ),
                     )
+            eligible, params = self._learning_filter(db)
             cache = {}
             for row in db.execute(
-                "SELECT * FROM steps WHERE retired_at IS NULL"
+                "SELECT s.* FROM steps s WHERE s.retired_at IS NULL AND "
+                + eligible, params
             ).fetchall():
                 item = parts.payload(db, row, cache)
                 if (
@@ -1020,8 +1045,8 @@ class Store:
                     )
                     retired += 1
             db.execute(
-                "INSERT OR REPLACE INTO state VALUES ('environment_fingerprint',?)",
-                (json.dumps(digest(latest)),),
+                "INSERT OR REPLACE INTO state VALUES (?,?)",
+                (self.state_key("environment_fingerprint"), json.dumps(digest(latest))),
             )
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES ('experience_revision',?)",
@@ -1047,16 +1072,21 @@ class Store:
     def _learning_filter(self, db):
         level, cutoff = self.learning_policy(db)
         if level == "all":
-            return "1", ()
-        if level == "off" or cutoff is None:
+            eligible, params = "1", ()
+        elif level == "off" or cutoff is None:
             return "0", ()
-        # Use the original recording time, never a later hindsight revision.
-        # A model's first request starts before registration but is recorded
-        # afterward, so request-start time would incorrectly exclude it.
-        return (
-            "EXISTS (SELECT 1 FROM exchanges e WHERE e.id=json_extract(s.payload,'$.source_id') AND COALESCE(e.recorded_at,e.created)>?)",
-            (cutoff,),
-        )
+        else:
+            # Use original recording time, never a later hindsight revision.
+            eligible, params = (
+                "EXISTS (SELECT 1 FROM exchanges e WHERE e.id=json_extract(s.payload,'$.source_id') AND COALESCE(e.recorded_at,e.created)>?)",
+                (cutoff,),
+            )
+        if self.model_key:
+            from .source_scope import Ownership
+
+            owned, source_params = Ownership(self, db).sql("json_extract(s.payload,'$.source_id')")
+            eligible, params = "(" + eligible + ") AND " + owned, (*params, *source_params)
+        return eligible, params
 
     def test_moment_conversations(self):
         """The conversation of each active, eligible step with feedback
@@ -1377,6 +1407,18 @@ class Store:
                 )
             }
 
+    @staticmethod
+    def _reviewed_snapshot(db):
+        """A per-operation DB snapshot; no process-global review cache leaks in."""
+        reviewed = {}
+        for key, kind, payload in db.execute("SELECT key,kind,payload FROM reviews"):
+            try:
+                note = json.loads(payload or "{}")
+            except ValueError:
+                note = {}
+            reviewed[note.get("text_key") or key] = kind
+        return reviewed
+
     def add_review(self, key, kind, payload, step_ids, *, since=None):
         """Record a reviewed reply and recompute the signals of steps it ends.
         A review begun before `forget` is dropped, not written afterwards."""
@@ -1384,30 +1426,21 @@ class Store:
         from .steps import Step, signal_for
 
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if since is not None:
-                row = db.execute(
-                    "SELECT value FROM state WHERE key='forgotten_at'"
-                ).fetchone()
+                row = db.execute("SELECT value FROM state WHERE key='forgotten_at'").fetchone()
                 if row and json.loads(row[0]) >= since:
                     return
-            steps.REVIEWED[payload.get("text_key") or key] = kind
-            steps.REVIEW_NOTES[key] = payload
             db.execute(
                 "INSERT OR REPLACE INTO reviews VALUES (?,?,?,?)",
                 (key, kind, json.dumps(payload, ensure_ascii=False), time.time()),
             )
-            note = " · ".join(
-                filter(
-                    None,
-                    [
-                        str(payload.get("reply") or kind or "reviewed").replace(
-                            "_", " "
-                        ),
-                        payload.get("issue"),
-                        payload.get("lesson") and "lesson: " + payload["lesson"],
-                    ],
-                )
-            )
+            reviewed = self._reviewed_snapshot(db)
+            note = " · ".join(filter(None, [
+                str(payload.get("reply") or kind or "reviewed").replace("_", " "),
+                payload.get("issue"),
+                payload.get("lesson") and "lesson: " + payload["lesson"],
+            ]))
             db.execute(
                 "INSERT INTO events(created,model_id,stage,text) VALUES (?,?,?,?)",
                 (time.time(), "", "review", "your reply · " + note),
@@ -1420,9 +1453,15 @@ class Store:
                     continue
                 step = Step.load(parts.payload(db, row))
                 step.signal, step.strength, step.evidence, step.answer_hint = (
-                    signal_for(step)
+                    signal_for(step, reviewed=reviewed)
                 )
-                self._put_step(db, step.dict())
+                self._put_step(db, step.dict(), reviewed=reviewed)
+            db.execute(
+                "INSERT OR REPLACE INTO state VALUES ('experience_revision',?)",
+                (json.dumps(str(uuid.uuid4())),),
+            )
+        steps.REVIEWED[payload.get("text_key") or key] = kind
+        steps.REVIEW_NOTES[key] = payload
 
     def mark_unfit(self, key, entry, step):
         """Commit the verdict and consume this revision in one transaction."""

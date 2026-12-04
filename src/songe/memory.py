@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import math
 import os
 import signal
 import subprocess
@@ -668,6 +669,46 @@ def running(process):
     )
 
 
+def current_prediction(defaults, source, pid):
+    """Provider errors never retain a previous stage's smaller envelope."""
+    full = dict(defaults)
+    if source is None:
+        return full
+    try:
+        value = source(pid)
+        if not isinstance(value, dict):
+            return full
+        if value.get("stage") == "trained_check_measurement":
+            # Source verifies the owned, already-trained checkpoint and all
+            # frozen input identities. This measures check work, like native
+            # calibration; cold loading was admitted with a positive budget.
+            if (value.get("peak_bytes") is None
+                    and value.get("device_peak_bytes") is None
+                    and value.get("error_bytes") == 0
+                    and value.get("device_error_bytes") == 0
+                    and value.get("projection") is False):
+                return full | value
+            return full
+        if value.get("stage") not in {"full", "rewind", "distill", "prepared_startup"}:
+            return full
+        for key in ("peak_bytes", "device_peak_bytes"):
+            v, maximum = value.get(key), defaults.get(key)
+            if maximum is None:
+                if v is not None:
+                    return full
+            elif type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= maximum:
+                return full
+        if any(value.get(k) != defaults.get(k) for k in ("error_bytes", "device_error_bytes")):
+            return full
+        if value.get("device_peak_bytes") != defaults.get("device_peak_bytes"):
+            return full
+        if "margin_bytes" in value and value["margin_bytes"] != defaults.get("margin_bytes"):
+            return full
+        return full | {key: item for key, item in value.items() if key != "projection"}
+    except Exception:
+        return full
+
+
 def shares_system_memory(memory):
     """An accelerator without memory of its own (GB10 / DGX Spark, Jetson).
 
@@ -698,6 +739,7 @@ def guard(
     prediction_error_bytes=0,
     device_prediction_error_bytes=0,
     projection=True,
+    prediction_source=None,
 ):
     """Block until exit, polling RAM/VRAM; callbacks receive measured Memory.
 
@@ -743,13 +785,15 @@ def guard(
         return now - since >= policy.grace_seconds
 
     last = None
-    prediction = {
+    prediction_defaults = {
+        "stage": "full",
         "peak_bytes": predicted_peak_bytes,
         "error_bytes": prediction_error_bytes,
         "device_peak_bytes": predicted_device_bytes,
         "device_error_bytes": device_prediction_error_bytes,
         "margin_bytes": None if callable(margin_bytes) else margin_bytes,
     }
+    prediction = dict(prediction_defaults)
 
     def notify(callback, sample, critical=False):
         try:
@@ -882,6 +926,14 @@ def guard(
                 else policy.max_interval
             )
             exhausted = remaining <= 0
+            # Sample ownership first, then current phase. A worker publishes
+            # its full-budget phase before the synchronous allocation barrier.
+            prediction = current_prediction(prediction_defaults, prediction_source, getattr(process, "pid", None))
+            predicted_peak_bytes = prediction["peak_bytes"]
+            predicted_device_bytes = prediction["device_peak_bytes"]
+            prediction_error_bytes = prediction["error_bytes"]
+            device_prediction_error_bytes = prediction["device_error_bytes"]
+            projection_allowed = prediction.get("projection", projection)
             drop = max(0, baseline.available - memory.available)
             consumed = (
                 drop
@@ -974,7 +1026,7 @@ def guard(
                 for d in device_predictions
             ):
                 rule = "device_prediction_exceeded"
-            elif imminent and projection:
+            elif imminent and projection_allowed:
                 # Weights loading and prefill allocate in short bursts. Only a
                 # projection that holds for the grace period interrupts; real
                 # exhaustion is caught above by the margin rule.
@@ -1050,6 +1102,8 @@ def guarded_run(
     pressure_data=None,
     prediction_error_bytes=0,
     device_prediction_error_bytes=0,
+    prediction_source=None,
+    admission_required_bytes=None,
     child_bytes=None,
     **kwargs,
 ):
@@ -1071,7 +1125,7 @@ def guarded_run(
         policy=policy,
         check=check,
         on_sample=on_sample,
-        required_bytes=max(required_bytes, interpreter_bytes or 0),
+        required_bytes=max(required_bytes if admission_required_bytes is None else admission_required_bytes, interpreter_bytes or 0),
         required_device_bytes=required_bytes
         if required_device_bytes is None
         else required_device_bytes,
@@ -1115,6 +1169,7 @@ def guarded_run(
             or None,
             "prediction_error_bytes": prediction_error_bytes,
             "device_prediction_error_bytes": device_prediction_error_bytes,
+            "prediction_source": prediction_source,
         },
         daemon=True,
     )

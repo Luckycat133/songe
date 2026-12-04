@@ -16,6 +16,89 @@ from ..storage import private_dir, write_json
 from .objective import divergence, view_key
 
 
+def _qwen_frozen_prefill(text, ids, positions, chunk, *, check, release):
+    import mlx.core as mx
+    from mlx_lm.models.qwen3_5 import TextModel, Qwen3_5TextModel, DecoderLayer, GatedDeltaNet, Attention, MLP, SparseMoeBlock
+    from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
+    from mlx_lm.models.base import create_attention_mask, create_ssm_mask
+
+    if type(text) is not TextModel or type(text.model) is not Qwen3_5TextModel:
+        return None
+    model = text.model
+    if (text.training or model.training or text.sharding_group is not None
+            or model.pipeline_size != 1 or model.pipeline_rank != 0
+            or model.start_idx != 0 or model.end_idx not in (None, len(model.layers))
+            or ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] == 0
+            or type(chunk) is not int or chunk <= 0
+            or not isinstance(positions, slice) or positions.step not in (None, 1)):
+        return None
+    interval = text.args.full_attention_interval
+    if (interval <= 1 or len(model.layers) != text.args.num_hidden_layers
+            or len(model.layers) < interval or model.ssm_idx != 0
+            or model.fa_idx != interval - 1
+            or any(type(layer) is not DecoderLayer
+                   or layer.is_linear != ((index + 1) % interval != 0)
+                   for index, layer in enumerate(model.layers))):
+        return None
+    for layer in model.layers:
+        attention = layer.linear_attn if layer.is_linear else layer.self_attn
+        if (type(attention) is not (GatedDeltaNet if layer.is_linear else Attention)
+                or type(layer.mlp) not in (MLP, SparseMoeBlock)
+                or layer.training or getattr(attention, 'sharding_group', None) is not None
+                or getattr(layer.mlp, 'sharding_group', None) is not None):
+            return None
+    length = ids.shape[1]
+    first, last, _ = positions.indices(length)
+    if first >= last:
+        return None
+    caches = make_prompt_cache(text)
+    if (len(caches) != len(model.layers)
+            or any(type(c) is not (ArraysCache if l.is_linear else KVCache)
+                   for l, c in zip(model.layers, caches))):
+        return None
+    hidden = output = cache = block = None
+    try:
+        check()
+        hidden = mx.stop_gradient(model.embed_tokens(ids))
+        mx.eval(hidden)
+        for index, layer in enumerate(model.layers):
+            check()
+            cache = caches[index]
+            caches[index] = None  # Every other layer still has only empty metadata.
+            if type(cache) is KVCache:
+                cache.step = ((length + cache.step - 1) // cache.step) * cache.step
+            output = None
+            for start in range(0, length, chunk):
+                check()
+                end = min(length, start + chunk)
+                block = hidden[:, start:end]
+                mask = (create_ssm_mask(block, cache) if layer.is_linear
+                        else create_attention_mask(block, cache))
+                block = mx.stop_gradient(layer(block, mask=mask, cache=cache))
+                mx.eval(block, cache.state)
+                if output is None:
+                    # Mixed-precision projections may promote a layer output;
+                    # never cast it back to the previous layer's input dtype.
+                    output = mx.zeros((1, length, block.shape[-1]), dtype=block.dtype)
+                    mx.eval(output)
+                output[:, start:end] = block
+                mx.eval(output)
+                block = None
+                release()
+            # All output is materialized; no earlier-layer KV/state is needed.
+            hidden = output
+            output = cache = None
+            release()
+        # Gather allocates only response rows, without retaining a full hidden view.
+        result = mx.stop_gradient(model.norm(mx.take(hidden, mx.arange(first, last), axis=1)))
+        mx.eval(result)
+        return result
+    finally:
+        block = hidden = output = cache = None
+        caches.clear()
+        release()
+
+
 class Backend:
     kind = "mlx"
     # TorchBackend reads in bigger chunks in the gate; MLX keeps
@@ -28,7 +111,7 @@ class Backend:
         user reads the prompt itself."""
         return None
 
-    def __init__(self, config, check=lambda: None, train=True):
+    def __init__(self, config, check=lambda: None, train=True, *, share_from=None):
         import mlx.core as mx
         import mlx.nn as nn
         import mlx.optimizers as optim
@@ -39,19 +122,34 @@ class Backend:
         self.config, self.check = config, check
         from ..schedule import probe
 
-        hardware = probe()
-        if hardware.available:
-            mx.set_memory_limit(
-                int(
-                    min(
-                        hardware.total_gb * config.memory_fraction,
-                        hardware.free_gb,
-                    )
-                    * 1e9
-                )
-            )
+        from .mlx_memory_budget import budget_after_cache_release
+
+        # MLX's limit is process-wide, including other resident Backends.
+        # Clear only unused buffers before measuring additional OS headroom.
+        self.memory_budget = budget_after_cache_release(mx, probe, config.memory_fraction)
+        if self.memory_budget is not None:
+            mx.set_memory_limit(self.memory_budget["limit_bytes"])
         mx.random.seed(7613)
-        self.model, self.tokenizer = load(config.model)
+        self.shared_parameters = None
+        if share_from is None:
+            from .mlx_weight_io import load_eager_bounded, uncached_weight_reads
+
+            with uncached_weight_reads(mx, config.model) as self.weight_io:
+                self.model, self.tokenizer = load_eager_bounded(mx, load, config.model)
+        else:
+            if train:
+                raise ValueError("Shared checkpoint loading is evaluation-only")
+            from mlx.utils import tree_flatten, tree_unflatten
+            from .shared_weights import share_verified_parameters
+
+            self.model, self.tokenizer = load(config.model, lazy=True)
+            self.shared_parameters = share_verified_parameters(
+                self.model, share_from.model, mx=mx,
+                flatten=tree_flatten, unflatten=tree_unflatten, check=self.check,
+            )
+        from ..inkling_protocol import configure_tokenizer
+
+        configure_tokenizer(self.model, self.tokenizer)
         from ..sleep.compat import apply as make_trainable
 
         # Replace forward-only kernels the loaded architecture uses with
@@ -70,6 +168,11 @@ class Backend:
                     "dropout": 0.0,
                 },
             }
+            if getattr(self._text_model(), "model_type", None) == "inkling2_loop":
+                # Opt-in identity for the separate strict attention serving view.
+                self.adapter_config["model_type"] = "inkling2_loop"
+            if getattr(config, "lora_targets", []):
+                self.adapter_config["lora_parameters"]["keys"] = list(config.lora_targets)
             linear_to_lora_layers(
                 self.model,
                 len(self.model.layers),
@@ -136,37 +239,98 @@ class Backend:
     def _text_model(self):
         return getattr(self.model, "language_model", self.model)
 
+    def _inkling_hidden(self):
+        """Inkling keeps its callable text stack inside a non-callable wrapper.
+
+        Keep _text_model() as the top model: its make_cache() allocates one
+        CacheList per loop visit, rather than one per physical layer.
+        """
+        model = self._text_model()
+        if getattr(model, "model_type", None) in {"inkling2", "inkling2_loop"}:
+            return model.model.language_model
+        return None
+
+    def _hidden_forward(self, ids, **kwargs):
+        inkling = self._inkling_hidden()
+        if inkling is not None:
+            # sleep.compat.apply() selected differentiable reference kernels
+            # before head validation and keeps them for this learner process.
+            return inkling(ids, **kwargs)
+        return self._text_model().model(ids, **kwargs)
+
     def prefix_state(self, ids):
         """Read ids with no gradient, in chunks; keep only the model state.
 
         Returns None when the model's cache kinds cannot be frozen this way;
         the caller then backpropagates through the whole prompt."""
-        from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
+        from mlx_lm.models.cache import (
+            ArraysCache, CacheList, KVCache, RotatingKVCache, make_prompt_cache,
+        )
 
         if not ids:
             return None
         cache = make_prompt_cache(self._text_model())
-        if not all(type(c) in (KVCache, ArraysCache) for c in cache):
+        inkling_loop = getattr(self._text_model(), "model_type", None) == "inkling2_loop"
+
+        def supported(c, nested=False):
+            if type(c) is CacheList:
+                return inkling_loop and all(supported(child, True) for child in c.caches)
+            return type(c) in ((KVCache, ArraysCache, RotatingKVCache)
+                               if nested else (KVCache, ArraysCache))
+
+        if not all(supported(c) for c in cache):
             return None
         was_training = self.model.training
         self.model.eval()
         try:
             for start in range(0, len(ids), self.config.teacher_chunk):
                 self.check()
-                self._text_model().model(
+                self._hidden_forward(
                     self.mx.array([ids[start : start + self.config.teacher_chunk]]),
                     cache=cache,
                 )
                 self.mx.eval([c.state for c in cache])
+                self.release()  # Return unused prefill buffers, retaining live cache arrays.
         finally:
             self.model.train(was_training)
         return cache
 
     def frozen(self, cache):
         """A fresh copy of a prefix state whose arrays are constants."""
-        from mlx_lm.models.cache import ArraysCache, KVCache
+        from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, RotatingKVCache
 
         mx = self.mx
+
+        def constant(x):
+            return None if x is None else mx.stop_gradient(x)
+
+        def clone(c):
+            if type(c) is CacheList or isinstance(c, FrozenList):
+                return FrozenList(*(clone(child) for child in c.caches))
+            if type(c) is KVCache:
+                copy = KVCache()
+                copy.state = (constant(c.keys), constant(c.values), c.offset)
+            elif type(c) is RotatingKVCache:
+                copy = RotatingKVCache(c.max_size, c.keep)
+                copy.state = (constant(c.keys), constant(c.values), c.offset,
+                              c.keep, c.max_size, c._idx)
+            elif type(c) is ArraysCache:
+                copy = ArraysCache(len(c.cache))
+                copy.state = ([constant(x) for x in c.cache],
+                              constant(c.left_padding), constant(c.lengths))
+            else:
+                raise TypeError(f"Unsupported prefix cache: {type(c).__name__}")
+            return copy
+
+        class FrozenList(CacheList):
+            # Inkling allocates one CacheList per layer visit. A checkpointed
+            # decoder reads its KV and convolution leaves on every execution,
+            # including backward recomputation. Return fresh mutable leaves
+            # from the same constant prefix each time, never the leaves that
+            # a previous execution advanced. Arrays are detached too; copying
+            # only the Python container would alias mutable MLX array objects.
+            def __getitem__(self, idx):
+                return clone(self.caches[idx])
 
         class Frozen:
             def __init__(self, c):
@@ -190,7 +354,9 @@ class Backend:
 
         out = []
         for c in cache:
-            if isinstance(c, KVCache):
+            if type(c) is CacheList:
+                out.append(clone(c))
+            elif isinstance(c, KVCache):
                 out.append(Frozen(c))
             else:
                 copy = ArraysCache(len(c.cache))
@@ -201,7 +367,7 @@ class Backend:
         return out
 
     def hidden(self, ids):
-        return self._text_model().model(self.mx.array([ids]))
+        return self._hidden_forward(self.mx.array([ids]))
 
     def teacher_hidden(self, prompt, y, teacher=None):
         """Frozen, cached prefill; keep hidden states only for response positions.
@@ -215,14 +381,26 @@ class Backend:
                 mx.eval(result)
                 self.release()
                 return result
-            from mlx_lm.models.cache import make_prompt_cache
+            result = _qwen_frozen_prefill(
+                self._text_model(), mx.array([ids]), positions,
+                self.config.teacher_chunk, check=self.check, release=self.release,
+            )
+            if result is not None:
+                return result
+            from mlx_lm.models.cache import KVCache, make_prompt_cache
 
             cache = make_prompt_cache(self._text_model())
+            # This frozen forward knows its complete sequence length. Reserve
+            # standard KV caches once instead of concatenating their entire
+            # history at every prefill chunk. Offset and visible KV stay exact.
+            for item in cache:
+                if type(item) is KVCache:
+                    item.step = ((len(ids) + item.step - 1) // item.step) * item.step
             parts = []
             for start in range(0, len(ids), self.config.teacher_chunk):
                 self.check()
                 end = min(len(ids), start + self.config.teacher_chunk)
-                hidden = self._text_model().model(
+                hidden = self._hidden_forward(
                     mx.array([ids[start:end]]), cache=cache
                 )
                 mx.eval(hidden, [c.state for c in cache])
@@ -232,6 +410,7 @@ class Backend:
                     )
                     parts.append(part)
                 del hidden
+                self.release()  # Keep only live KV and selected response hidden states.
             result = mx.concatenate(parts, axis=1)
             mx.eval(result)
             del parts, cache
@@ -240,6 +419,13 @@ class Backend:
 
     def head(self, hidden):
         model = self._text_model()
+        if self._inkling_hidden() is not None:
+            if getattr(model, "sharding_group", None) is not None:
+                raise ValueError("Sharded Inkling output heads are not supported for Songe training")
+            text = model.args.text
+            logits = model.lm_head(hidden).astype(self.mx.float32)
+            logits = self.mx.tanh(logits / text.final_logit_softcapping) * text.final_logit_softcapping
+            return logits[..., : text.unpadded_vocab_size]
         # All supported families use a tied embedding or an explicit lm_head.
         tied = getattr(
             model,
@@ -279,13 +465,25 @@ class Backend:
             self.tokenizer.eos_token_ids = original
 
     def sample(self, prompt, seed=None, *, deterministic=False, max_tokens=None):
+        # A preceding train() can release its last optimizer/gradient references
+        # only after apply() already cleared the unused allocator cache. Return
+        # those now-unused buffers before the next generation, retaining every
+        # live model, adapter and prompt-cache array.
+        self.release()
         from mlx_lm import stream_generate
         from mlx_lm.sample_utils import make_sampler
+        from mlx_lm.models.cache import KVCache, make_prompt_cache
 
         if seed is not None:
             self.mx.random.seed(seed)
         tokens, text, last = [], [], None
         self.model.eval()
+        cache = make_prompt_cache(self.model)
+        budget = self.config.response_tokens if max_tokens is None else max_tokens
+        length = len(prompt) + (budget if type(budget) is int and budget > 0 else 0)
+        for item in cache:
+            if type(item) is KVCache and length > 0:
+                item.step = ((length + item.step - 1) // item.step) * item.step
         for result in stream_generate(
             self.model,
             self.tokenizer,
@@ -294,6 +492,7 @@ class Backend:
             if max_tokens is None
             else max_tokens,
             sampler=make_sampler(temp=0.0 if deterministic else 0.8, top_p=0.95),
+            prompt_cache=cache,
         ):
             self.check()
             tokens.append(result.token)
@@ -307,9 +506,8 @@ class Backend:
         mx = self.mx
         teacher_h = self.teacher_hidden(teacher_prompt, y, self.teacher())
         mx.eval(teacher_h)
-        student_h = self.hidden(student_prompt + y[:-1])[
-            :, response_positions(student_prompt, y)
-        ]
+        # Frozen evaluation keeps the currently selected candidate weights.
+        student_h = self.teacher_hidden(student_prompt, y, contextlib.nullcontext())
         mx.eval(student_h)
         total = 0.0
         for start in range(0, len(y), self.config.token_chunk):
@@ -366,7 +564,7 @@ class Backend:
             scores = []
             with self.base():
                 for prompt in (student, teacher):
-                    h = self.hidden(prompt + y[:-1])[:, response_positions(prompt, y)]
+                    h = self.teacher_hidden(prompt, y, contextlib.nullcontext())
                     scores.append(self.token_logprob(h, y))
             wins += scores[1] > scores[0]
             count += 1
@@ -404,7 +602,11 @@ class Backend:
             teacher_h = base.teacher_hidden(teacher_prompt, y, reference())
             if key is not None:
                 views[key] = teacher_h
-        candidate_h = self.hidden(prompt + y[:-1])[:, response_positions(prompt, y)]
+        chunk = getattr(getattr(self, "config", None), "teacher_chunk", float("inf"))
+        if len(prompt) + len(y) - 1 <= chunk:
+            candidate_h = self.hidden(prompt + y[:-1])[:, response_positions(prompt, y)]
+        else:
+            candidate_h = self.teacher_hidden(prompt, y, contextlib.nullcontext())
         mx.eval(candidate_h)
         total = {"kl": 0.0, "entropy": 0.0, "reference_entropy": 0.0, "agreement": 0.0}
         for start in range(0, len(y), base.config.token_chunk):
@@ -482,7 +684,16 @@ class Backend:
         mx = self.mx
         config = self.config
         prompt, teacher_prompt = paired_prompts(self.tokenizer, step, config)
-        y, _, _ = self.sample(prompt, seed=seed)
+        self.last_training_rollout = None
+        y, text, last = self.sample(prompt, seed=seed)
+        try:
+            from .training import rollout_metadata
+
+            self.last_training_rollout = rollout_metadata(
+                self.tokenizer, prompt, y, text, last, step.get("tools"), config.response_tokens
+            )
+        except Exception:
+            pass  # Observability must never change sampling or gradient success.
         chunk = config.token_chunk
         spans = [(s, min(s + chunk, len(y))) for s in range(0, len(y), chunk)]
         # Hindsight steps learn from this cycle's teacher; general anchors keep
@@ -507,7 +718,7 @@ class Backend:
         def hidden():
             ids = mx.array([tail + y[:-1]])
             cache = self.frozen(state) if state is not None else None
-            return self._text_model().model(ids, cache=cache)[:, positions]
+            return self._hidden_forward(ids, cache=cache)[:, positions]
 
         def head_divergence(hidden, teacher):
             return divergence(
@@ -546,7 +757,15 @@ class Backend:
         from mlx_lm.tuner.trainer import grad_checkpoint
 
         if not getattr(self, "_prepared", False):
-            grad_checkpoint(self.model.layers[0])
+            # Official checkpointing patches the layer's class, not only the
+            # supplied instance. Mixed stacks (Inkling Sliding/Full) need each
+            # actual class once; homogeneous stacks retain their single patch.
+            checkpointed = set()
+            for layer in self.model.layers:
+                cls = type(layer)
+                if cls not in checkpointed:
+                    grad_checkpoint(layer)
+                    checkpointed.add(cls)
             self._prepared = True
 
     def peak_memory(self):

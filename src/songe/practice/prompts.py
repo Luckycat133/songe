@@ -239,4 +239,7 @@ def tool_lines(tools):
         f = t.get("function", {})
         args = ", ".join((f.get("parameters") or {}).get("properties", {}))
         out.append(f"- {f.get('name')}({args}): {' '.join((f.get('description') or '').split())[:120]}")
-    return "\n".join(out)
+    return "\n".join(out) if out else (
+        "No supported tools are available in this request. Use steps=[] and a user_message moment; "
+        "do not include any tool calls, invented tool results, or tool_result moment."
+    )

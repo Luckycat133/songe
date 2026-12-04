@@ -54,7 +54,8 @@ def fuse(
             "adapter": str(adapter),
         },
     )
-    command = [
+    from .fusion_profile import command as native_fusion_command
+    command = native_fusion_command(config, adapter, staging, destination) or [
         sys.executable,
         "-m",
         "songe.sleep.fuse_worker",
@@ -104,6 +105,11 @@ def fuse(
 def candidate_kind(config, platform):
     from ..backends import resolve_kind
 
+    from .fusion_profile import profile
+    if profile(config) is not None:
+        if config.artifact_kind and config.artifact_kind != "mlx-fused":
+            raise ValueError("Explicit artifact kind conflicts with enabled full-VLM fusion")
+        return "mlx-fused"
     if config.artifact_kind:
         return config.artifact_kind
     backend = resolve_kind(config, platform)

@@ -150,7 +150,12 @@ class Reader:
         await self.client.aclose()
 
     def key(self, prompt, schema, name, temperature=0):
-        parts = [self.model, name in self.think, prompt, schema]
+        # Verified serving revision may namespace cache without changing wire model.
+        parts = [getattr(self, "cache_identity", self.model), name in self.think, prompt, schema]
+        # Verified Splash routes inherit the family's official sampling for
+        # ordinary reader questions. Do not reuse the old greedy answers.
+        if getattr(self, "inherit_sampling_defaults", False) is True:
+            parts.append("splash-reader-inherit-sampling-defaults-v1")
         # A sampled answer (practice scenes) is cached by its temperature too.
         parts += [temperature] if temperature else []
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
@@ -173,6 +178,16 @@ class Reader:
             "max_tokens": (max_tokens or self.max_tokens) * (3 if think else 1),
             "stream": False,
         }
+        if getattr(self, "inherit_sampling_defaults", False) is True and temperature == 0:
+            # Zero is Reader's internal default, not a daily chat override.
+            # Leave it out so Splash uses its verified family's defaults;
+            # explicit sampled practice (for example 0.8) stays unchanged.
+            body.pop("temperature")
+        if hasattr(self, "native_adapter"):
+            adapter = self.native_adapter
+            if adapter is not None and not isinstance(adapter, str):
+                raise ValueError("Native Reader adapter must be a path or null")
+            body["adapters"] = adapter
         if not think:
             body["reasoning_effort"] = "none"
         if self.template_switch:
@@ -359,8 +374,22 @@ class Reader:
             )
             if over_window(response):
                 return {"error": "longer than the model's window"}, "window", 0, ""
-            if 400 <= response.status_code < 500:
-                # This server does not take structured output; ask plainly.
+            unsupported = 400 <= response.status_code < 500
+            if response.status_code == 500 and hasattr(self, "native_adapter"):
+                # MLX-VLM reports this known preflight incompatibility as 500,
+                # before it enqueues generation. Other 5xx remain real errors.
+                message = "Structured response_format is not supported with speculative decoding."
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                detail = payload.get("detail") if isinstance(payload, dict) else None
+                unsupported = isinstance(detail, str) and detail in {
+                    message, "Generation failed: " + message,
+                    "An unexpected error occurred: " + message,
+                }
+            if unsupported:
+                # Existing Songe fallback: keep the schema in the prompt.
                 self.structured = False
                 logger.info(
                     "reader_no_structured server=%s refused structured output (%s); asking with the schema in the prompt",

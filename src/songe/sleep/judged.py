@@ -36,6 +36,7 @@ import re
 
 from ..quick import differs, identical, verdict_of, visible
 from .examples import answer
+from .evaluate import sample_with_release
 from .gate import JUDGED
 from .prompts import paired_prompts, render
 
@@ -145,7 +146,7 @@ def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
 
         step = step | {"context": with_lessons(step.get("context") or [], notes)}
     student, _ = paired_prompts(backend.tokenizer, step, backend.config)
-    y, text, _ = backend.sample(student, deterministic=True, max_tokens=max_tokens)
+    y, text, _ = sample_with_release(backend, student, deterministic=True, max_tokens=max_tokens)
     return {"tokens": list(y), **answer(text, backend.tokenizer, step.get("tools"))}
 
 
@@ -182,7 +183,7 @@ def ask(backend, prompt):
         start = list(tok.encode(PREFILL, add_special_tokens=False))
     except Exception:  # noqa: BLE001 - a tokenizer without this form: no prefill
         start = []
-    _, text, _ = backend.sample(list(ids) + start if start else ids, deterministic=True, max_tokens=JUDGE_TOKENS)
+    _, text, _ = sample_with_release(backend, list(ids) + start if start else ids, deterministic=True, max_tokens=JUDGE_TOKENS)
     return (PREFILL + text) if start else text
 
 
@@ -433,7 +434,7 @@ def judge(backend, journal, steps, before, after, name, check, store=None):
     once per strength (live: 6 of 22 judge calls of a night repeated a
     question already answered)."""
     def key(sid):
-        return f"judged-{name}-verdict-{sid}"
+        return f"judged-{name}-verdict-{sid}-native-r2"
 
     def ask_once(step, answer):
         found = hashlib.sha256(prompt_for(step, answer).encode("utf-8")).hexdigest()[:20]

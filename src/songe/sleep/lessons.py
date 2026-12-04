@@ -64,7 +64,7 @@ def error_class(step):
     return step.get("signal") or "tool_error"
 
 
-def signal_counts(steps):
+def signal_counts(steps, *, reviewed=None):
     counts = dict.fromkeys(
         [
             "tool_error_fixed",
@@ -90,7 +90,7 @@ def signal_counts(steps):
         labels |= {
             kind
             for m in messages
-            if m.get("role") == "user" and (kind := user_signal(m))
+            if m.get("role") == "user" and (kind := user_signal(m, reviewed=reviewed))
         }
         if step.get("action") and not valid_action(
             step["action"], step.get("tools", [])

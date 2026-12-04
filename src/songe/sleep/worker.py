@@ -5,6 +5,7 @@ import gc
 import json
 import logging
 import math
+import os
 import re
 import signal
 import time
@@ -21,6 +22,7 @@ from ..config import (
     training_setting_sources,
     training_settings_snapshot,
 )
+from .fusion_profile import profile as full_fusion_profile
 from ..log import Store
 from ..platform import Rooted, current, power_status
 from ..platform.locking import acquire
@@ -52,6 +54,29 @@ def files_fingerprint(path):
     ])
 
 
+def verify_work(work, store, night):
+    """Refuse work outside this installation's owned artifact roots."""
+    from ..artifacts.storage import artifact_roots
+
+    owned = {"night": night, "installation_id": store.get("installation_id")}
+    if (
+        work.is_symlink()
+        or not any(
+            work.parent.resolve() == (r / "versions").resolve()
+            for r in artifact_roots(store.root)
+        )
+        or work.exists()
+        and (
+            not (work / "songe_work.json").is_file()
+            or json.loads((work / "songe_work.json").read_text(encoding="utf-8"))
+            != owned
+        )
+    ):
+        raise StorageWait(
+            f"Learning work is unavailable or no longer owned: {work}"
+        )
+
+
 def general_steps():
     prompts = json.loads(
         (Path(__file__).parent / "anchors.json").read_text(encoding="utf-8")
@@ -70,10 +95,49 @@ def general_steps():
     ]
 
 
+def prepared_resume(config, store):
+    """Cheap availability of the latest compatible Night's owned preparation.
+
+    Read only the ownership marker and one journal byte, never the full pool.
+    Journal still loads the frozen data and all worker preflight gates run.
+    """
+    for night in reversed(store.nights()):
+        if not can_resume(night, store, config):
+            continue
+        record = night["record"]
+        if not (
+            isinstance(record.get("selected_revisions"), dict)
+            and record["selected_revisions"]
+            and record.get("work")
+        ):
+            return False
+        try:
+            work = Path(record["work"])
+            if (work / "songe_work.json").is_symlink():
+                return False
+            verify_work(work, store, night["id"])
+            for name in ("snapshot", "experience"):
+                saved = work / f"{name}.json"
+                # Journal loads snapshot first. Never use experience to
+                # excuse a present but unusable snapshot.
+                if saved.is_symlink():
+                    return False
+                if saved.exists():
+                    if not saved.is_file():
+                        return False
+                    with saved.open("rb") as stream:
+                        return bool(stream.read(1))
+        except (OSError, ValueError, TypeError):
+            return False
+        return False
+    return False
+
+
 def preview(config, store):
     from ..experience import refresh
 
-    refresh(config, store)
+    if not prepared_resume(config, store):
+        refresh(config, store)
     store.sync_steps(store.active_steps())
     examples, conversations = store.feedback_counts()
     if examples >= config.min_train and conversations >= config.min_heldout + 1:
@@ -235,6 +299,11 @@ def run(
         config, sizing, store.get("calibration"), store, slice_id
     )
     night, record, journal = None, {}, None
+    from .prepared_memory import measuring_check
+    checking = measuring_check(sizing)
+    check_meter = None
+    check_finished = False
+    startup = None
     reason_key = "reason"
     power_platform = current()
     next_power_check = 0
@@ -282,6 +351,11 @@ def run(
             if store.get("paused", False) or model and not model["enabled"]:
                 interrupted_by = interrupted_by or "paused"
                 raise Interrupted(interrupted_by)
+            if checking and startup is not None:
+                from .prepared_memory import check_provenance
+                if not check_provenance(policy_config, store, startup):
+                    interrupted_by = interrupted_by or "trained check source or identity changed"
+                    raise Interrupted(interrupted_by)
         if include_deadline and now >= deadline:
             interrupted_by = "slice deadline"
             raise Interrupted(interrupted_by)
@@ -301,6 +375,19 @@ def run(
         journal.indivisible(f"fused-{scale}", produce)
 
     try:
+        from .prepared_memory import verify as verify_startup
+        if checking:
+            # The actual native continuation is the measurement. Start before
+            # frozen preparation/cold model load, not a separate benchmark.
+            from ..memory import snapshot
+            from .measurement import Meter
+            platform = Rooted(TrainingPlatform(power_platform, config), store.root)
+            check_meter = Meter(platform, snapshot(platform), interval=config.guard_min_interval)
+            check_meter.__enter__()
+        try:
+            startup = verify_startup(policy_config, store, sizing, include_inputs=checking)
+        except Exception as exc:
+            raise Interrupted("prepared startup proof changed") from exc
         expected_seconds = (
             slice_seconds
             if slice_seconds is not None
@@ -336,9 +423,15 @@ def run(
             return result
         if export_only:
             return {"reason": "No eligible adapter export to resume"}
-        info, train_steps, heldout = preview(config, store)
+        if checking:
+            frozen = startup['inputs']['snapshot']
+            train_steps, heldout = frozen['pool'], frozen['heldout']
+            info = {'train':len(train_steps), 'heldout':len(heldout),
+                    'reason':'Continuing the saved trained check'}
+        else:
+            info, train_steps, heldout = preview(config, store)
         # Installations from before learning modes trained on real steps.
-        if store.get("learning_mode", "hindsight") != config.learning:
+        if not checking and store.get("learning_mode", "hindsight") != config.learning:
             # Revisions count exchanges under hindsight and practice rows under
             # dreams: what was trained under one says nothing about the other.
             store.set("experience_watermark", 0)
@@ -347,11 +440,11 @@ def run(
             store.set("learning_mode", config.learning)
         if info["reason"] == "Waiting for experience":
             return info
-        if not config.calibration_available:
+        if not checking and not config.calibration_available:
             raise ValueError("Calibration is required before training")
         from .calibration_state import needs_growth
 
-        if needs_growth(config, store):
+        if not checking and needs_growth(config, store):
             return info | {"reason": "Waiting for calibration growth"}
         if sizing:
             from .calibration_state import smallest_pending
@@ -361,7 +454,7 @@ def run(
                 < config.response_tokens
             ):
                 return info | {"reason": "Waiting for calibration growth"}
-            shortest = smallest_pending(config, store.get("calibration") or {}, store)
+            shortest = None if checking else smallest_pending(config, store.get("calibration") or {}, store)
             if (
                 shortest is not None
                 and sizing.get("max_teacher_sequence", float("inf")) < shortest
@@ -391,6 +484,11 @@ def run(
             ),
             None,
         )
+        if checking:
+            binding = startup['binding']
+            if (not resumable or resumable['id'] != binding['night']
+                    or resumable['record'].get('work') != binding['work']):
+                raise Interrupted('trained check Night selection changed')
         if any(n["status"] == "ready" for n in store.nights()):
             return info | {"reason": "Waiting to switch version"}
         if not resumable and not rebuild_pending(policy_config, store):
@@ -436,7 +534,7 @@ def run(
                 resumable["record"].get("work")
                 or store.root / "versions" / f"night-{resumable['id']}"
             )
-            if volume(previous_work) != volume(target):
+            if not checking and volume(previous_work) != volume(target):
                 # A pending legacy unit may still point at the full data disk.
                 # Retire it; its selected experience remains in the durable pool.
                 store.night(resumable["id"], status="discarded")
@@ -471,7 +569,8 @@ def run(
         owned = {"night": night, "installation_id": store.get("installation_id")}
         verify_work(work, store, night)
         private_dir(work)
-        write_json(work / "songe_work.json", owned)
+        if not (sizing or {}).get("prepared_startup"):
+            write_json(work / "songe_work.json", owned)
         record["work"] = str(work)
         store.night(night, status="running", record=record)
         if sizing:
@@ -552,10 +651,50 @@ def run(
                 record=record,
             )
 
+        from .stage_memory import metadata as stage_metadata, full_phase_admission
+        guard_identity = os.environ.get("SONGE_GUARD_PID", "")
+        guard_pid = int(guard_identity) if guard_identity.isdigit() else 0
+        guard_birth = None
+        if guard_pid == os.getppid():
+            from ..child import ParentProcess
+
+            try:
+                with ParentProcess(guard_pid) as owner:
+                    guard_birth = owner.handle.birth
+            except Exception:
+                pass  # Missing ownership telemetry retains the original budget.
+        # Reuse the fixed snapshot once; no reconstruction or re-tokenization.
+        try:
+            if checking:
+                from .prepared_memory import unchanged
+                if not unchanged(policy_config, store, startup):
+                    raise ValueError('trained check changed during preparation')
+                # Keep original recovery protection, before any model residency.
+                from .checkpoint_retention import protect_trained
+                protect_trained(store, policy_config, work, night)
+                if not unchanged(policy_config, store, startup):
+                    raise ValueError('trained check changed during protection')
+                full_phase_admission(policy_config, store, platform, sizing)
+                verified_startup = startup
+            else:
+                verified_startup = verify_startup(policy_config, store, sizing, running=True, include_inputs=True)
+        except Exception as exc:
+            raise Interrupted("prepared startup proof changed before loading") from exc
+        snapshot = verified_startup['inputs']['snapshot'] if verified_startup else journal.load("snapshot", None)
+        saved_anchors = verified_startup['inputs']['anchors'] if verified_startup else journal.load("anchors", None)
+        record.pop("memory_stage", None)
+        training_pending = journal.load("trained", None) is None
+        if training_pending and snapshot is not None and saved_anchors is not None:
+            record["memory_stage"] = stage_metadata(
+                snapshot["pool"], saved_anchors, sizing, record,
+                store.get("calibration") or {}, guard_pid, guard_birth=guard_birth)
+            store.night(night, phase="rewind", record=record)
         backend_type = choose(config, platform)
         # Inside a unit (per token, per micro-batch) the deadline is not
         # checked; at unit boundaries backend.boundary() checks it.
         backend = backend_type(config, inner_check)
+        if check_meter is not None:
+            check_meter.backend = backend
         backend.boundary = check
         practice_token_limit = (sizing or {}).get(
             "response_tokens", config.response_tokens
@@ -581,20 +720,20 @@ def run(
         # Under dreams, lessons come from read signals (reading/), not here.
         lessons = (
             []
-            if config.learning == "dreams"
+            if checking or config.learning == "dreams"
             else extract_lessons(
                 store, backend, journal, train_steps, token_limit=practice_token_limit
             )
         )
-        record["lessons"] = len(lessons)
-        store.night(night, phase="rewind", record=record)
+        if not checking:
+            record["lessons"] = len(lessons)
+            store.night(night, phase="rewind", record=record)
         if lessons:
             # Once per round, however many times it resumes.
             journal.unit(
                 "lessons-shown",
                 lambda: store.event("rewind", f"{len(lessons)} lessons") or True,
             )
-        snapshot = journal.load("snapshot", None)
         if snapshot:
             pool, heldout = snapshot["pool"], snapshot["heldout"]
         else:
@@ -664,7 +803,7 @@ def run(
                 pool = marked(store, pool)
             from .calibration_state import pending_keys
 
-            pending_practice = pending_keys(store)
+            pending_practice = pending_keys(store, config)
             pool, remaining = bounded_batch(
                 pool,
                 config,
@@ -727,26 +866,29 @@ def run(
                 store.night(night, status="waiting", record=record)
                 return record
             journal.commit("snapshot", {"pool": pool, "heldout": heldout})
-        prune_lessons(store)
+        if not checking:
+            prune_lessons(store)
         # The night's gate set is fixed: the snapshot's held-out steps and the
         # anchors first admitted. Memory deferral never shrinks it (see gate).
         night_gate = heldout + journal.unit(
             "gate-anchors", lambda: admission.admit(general_steps(), backend.tokenizer)
         )
-        anchors = admission.admit(night_gate[len(heldout) :], backend.tokenizer)
+        anchors = admission.admit(night_gate[len(heldout) :], backend.tokenizer, full_context=checking)
         drift_set = admission.admit(
-            journal.unit("gate-drift", lambda: drift_steps(store)), backend.tokenizer
+            journal.unit("gate-drift", lambda: drift_steps(store)), backend.tokenizer, full_context=checking
         )
         heldout = admission.admit(heldout, backend.tokenizer, full_context=True)
-        training_anchors = journal.unit(
+        training_anchors = saved_anchors if verified_startup else journal.unit(
             "anchors", lambda: anchors + [s | {"hindsight": []} for s in pool]
         )
-        pool = admission.admit(pool, backend.tokenizer)
+        if not checking:
+            pool = admission.admit(pool, backend.tokenizer)
         if not pool:
             record.update(admission.record, reason="Waiting for learnable experience")
             store.night(night, status="waiting", record=record)
             return record
-        training_anchors = admission.admit(training_anchors, backend.tokenizer)
+        if not checking:
+            training_anchors = admission.admit(training_anchors, backend.tokenizer)
         # Increase rehearsal using observed drift, preserving original-base teacher.
         drift_ratio = (
             min(1, store.get("cumulative_drift", 0) / config.general_drift_limit)
@@ -770,7 +912,13 @@ def run(
             },
         )
         backend.config = replace(backend.config, **policy)
-        journal.phase = "train"
+        if training_pending:
+            record["memory_stage"] = stage_metadata(
+                pool, training_anchors, sizing, record,
+                store.get("calibration") or {}, guard_pid, guard_birth=guard_birth)
+        if not checking:
+            store.night(night, phase="distill", record=record)
+        journal.phase = "gate" if checking else "train"
         from ..backends.training import sample_plan
 
         samples = len(
@@ -778,7 +926,8 @@ def run(
         )
         previous_progress = journal.load("train-progress", {"completed": 0})
         sample_seconds = step_seconds / config.accumulation
-        data_progress("train", previous_progress["completed"], samples, sample_seconds)
+        if not checking:
+            data_progress("train", previous_progress["completed"], samples, sample_seconds)
 
         def progress(completed, total, live=None):
             journal.commit("train-progress", {"completed": completed, "total": total})
@@ -796,10 +945,20 @@ def run(
                 ) + max(0, time.monotonic() - started)
                 store.night(night, record=record)
 
-        result = journal.unit(
-            "trained",
-            consolidate,
-        )
+        if checking:
+            result = journal.load('trained', None)
+            if not isinstance(result, dict) or not result:
+                raise Interrupted('saved trained unit changed; refusing to retrain')
+        else:
+            result = journal.unit("trained", consolidate)
+            from .checkpoint_retention import protect_trained
+            protect_trained(store, policy_config, work, night)
+            data_progress("train", samples, samples, sample_seconds)
+        journal.phase = "gate"
+        store.night(night, phase="check", progress=0.7, record=record)
+        # The trained unit is durable. Reserve the full envelope before even
+        # restoring/copying the final adapter or doing any gate preparation.
+        full_phase_admission(config, store, platform, sizing)
         # Checkpoints only resume training; once "trained" is recorded the
         # final adapter is all that is read again.
         import shutil
@@ -832,7 +991,6 @@ def run(
         record["trained_signals"] = sorted(
             {member for signal in practised for member in same.get(signal, [signal])}
         )
-        data_progress("train", samples, samples, sample_seconds)
         if "trained_revisions" in result:
             record["watermark"] = max(
                 result["trained_revisions"].values(),
@@ -1323,9 +1481,16 @@ def run(
                         )
                     ),
                 ),
-                check,
+                inner_check,
                 train=False,
+                **({"share_from": backend} if (
+                    kind == "mlx-fused" and getattr(backend, "kind", None) == "mlx"
+                    and full_fusion_profile(config) is not None
+                ) else {}),
             )
+            # Match the training backend: cancellation remains immediate,
+            # while a slice deadline is checked only between complete units.
+            fused.boundary = check
             try:
                 journal.phase = "gate"
                 # The fused model is the same candidate: the judged outcomes stand.
@@ -1380,6 +1545,12 @@ def run(
                 journal.unit("teacher-gain", lambda: backend.teacher_gain(heldout)),
             )
         if config.learning == "dreams" and not moments:
+            if checking:
+                # Mutable example collection is outside the frozen check.
+                # Withdraw measurement mode before the original full barrier.
+                record['check_memory_full_required'] = True
+                store.night(night, phase='check', record=record)
+                full_phase_admission(config, store, platform, sizing, force_full=True)
             # Before/after examples the older way, only when the gate could
             # not judge moments (the judged moments are the examples then).
             from ..practice.pool import practice_steps
@@ -1485,6 +1656,14 @@ def run(
                     record["learned_error"] = type(exc).__name__
                 store.night(night, record=record)
         check_time(record)
+        if checking:
+            from .prepared_memory import check_provenance
+            if not check_provenance(policy_config, store, startup):
+                raise Interrupted('trained check source changed before completion')
+        check_finished = True
+        if checking:
+            from .prepared_memory import finalizing_check
+            record['check_measurement_finalizing'] = finalizing_check(startup,guard_pid,guard_birth)
         record.update(decision.dict())
         change = decision.heldout_change
         store.event(
@@ -1525,9 +1704,11 @@ def run(
                     else f"{config.public_model}/{version_id}"
                 ),
                 "artifact": str(artifact),
-                "adapter": str(artifact)
-                if kind in {"gguf-lora", "peft-adapter"}
-                else str(adapter),
+                # A full checkpoint already contains the learned delta. Keep
+                # its original LoRA only for the next training cycle.
+                "adapter": None if kind == "mlx-fused" else (
+                    str(artifact) if kind in {"gguf-lora", "peft-adapter"} else str(adapter)
+                ),
                 "training_adapter": str(adapter),
                 "kind": kind,
                 "base": config.model_ref.get("path", config.model),
@@ -1615,6 +1796,20 @@ def run(
         raise
     finally:
         import logging
+        if check_meter is not None:
+            import sys
+            active = sys.exc_info()
+            try:
+                check_meter.__exit__(*active)
+                observed = check_meter.result()
+                observed.update(complete=check_finished, scope='actual_native_trained_check',
+                                training=False, used_for_training_admission=False)
+                record.setdefault('check_memory_measurements', []).append(observed)
+                if night is not None:
+                    store.night(night, record=record)
+            except Exception:
+                # Resource logging cannot replace the real gate/cancellation.
+                logging.getLogger("songe").exception("check_memory_observation_failed")
 
         from .cleanup import collect_work
 
@@ -1689,7 +1884,9 @@ def isolated(config, store, *, dry_run=False, slice_seconds=None):
         sample = snapshot(platform)
         history = PressureHistory(store.get("memory_pressure_history", {}))
         observe(sample)
-        sizing = choose_size(config, store.get("calibration"), sample, history.data)
+        from .prepared_memory import size as prepared_size, required as startup_required
+        sizing = prepared_size(config, store, sample, history.data,
+                               choose_size(config, store.get("calibration"), sample, history.data))
         if sizing is None:
             calibration = store.get("calibration")
             return {
@@ -1701,18 +1898,25 @@ def isolated(config, store, *, dry_run=False, slice_seconds=None):
             }
         store.set("last_slice_size", sizing)
         argv += ["--sizing", json.dumps(sizing)]
+    prediction_source = None
+    if sizing and not dry_run:
+        from .stage_memory import Source as StagePredictionSource
+
+        prediction_source = StagePredictionSource(config, store, sizing)
     nights_before = store.nights()
     try:
         result = guarded_run(
             argv,
             platform=platform,
             required_bytes=sizing["host_bytes"] if sizing else 0,
+            admission_required_bytes=startup_required(sizing) if sizing else None,
             required_device_bytes=sizing["device_bytes"] if sizing else 0,
             margin_bytes=sizing["margin_bytes"] if sizing else 0,
             prediction_error_bytes=sizing["prediction_error_bytes"] if sizing else 0,
             device_prediction_error_bytes=sizing["device_prediction_error_bytes"]
             if sizing
             else 0,
+            prediction_source=prediction_source,
             on_sample=observe if measure and config.calibration_available else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
