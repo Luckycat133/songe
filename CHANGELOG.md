@@ -7,6 +7,10 @@ What changed in each release of Songe, from the pull requests merged into
 ## Unreleased
 
 ### Local integration
+- Explicit positive MLX export admission uses the matched whole export
+  envelope and current owned physical consumption. The subprocess launcher
+  respects that remaining-headroom budget instead of adding the model-resident
+  parent as a second interpreter estimate; unknown exports retain their fallback.
 - Retirement-triggered rebuilds use the learner's existing source ownership
   and learning cutoff. Retiring another model's experience does not schedule
   this model to rebuild.

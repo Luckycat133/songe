@@ -1,6 +1,8 @@
 import functools
+import math
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import uuid
@@ -9,8 +11,89 @@ from ..memory import guarded_run
 from ..storage import private_dir, private_tree, write_json
 
 
+def _export_admission(config, platform):
+    """Remaining measured whole-export headroom, never a child RSS estimate.
+
+    Only explicit Darwin MLX fusion can use this credit. Unknown identity,
+    incomplete observations or a nonpositive remainder retain the old runner
+    fallback. Calibration can be globally partial: the export phase itself
+    must already have completed under this exact native policy/hardware.
+    """
+    if platform is None or getattr(platform, "name", None) != "darwin" or config.upstream != "mlx":
+        return {}
+    try:
+        from ..api import ReadOnlyStore
+        from ..backends import resolve_kind
+        from ..memory import process_tree_bytes, snapshot
+        from .calibration_state import fusion_policy, fusion_row_valid, policy_key
+        from .sizing import PressureHistory
+
+        fusion = fusion_policy(config)
+        if fusion is None or resolve_kind(config, platform) != "mlx":
+            return {}
+        store = ReadOnlyStore(platform.data_dir())
+        if config.model_key:
+            store = store.scoped(config.model_key)
+        saved = store.get("calibration") or {}
+        progress = saved.get("progress") or {}
+        if (saved.get("model") != config.model
+                or progress.get("policy") != policy_key(config)
+                or progress.get("fusion_policy") != fusion):
+            return {}
+        sample = snapshot(platform)
+        baseline = saved.get("memory_baseline") or {}
+        if (sample.total <= 0 or sample.vram or baseline.get("total") != sample.total
+                or [(d.get("kind"), d.get("memory_total")) for d in baseline.get("vram", [])]
+                != [(d.kind, d.memory_total) for d in sample.vram]):
+            return {}
+        factor = saved.get("peak_correction")
+        factor = 1.0 if factor is None else factor
+        if type(factor) not in (int, float) or not math.isfinite(factor) or factor < 1:
+            return {}
+        rows = saved.get("rows")
+        if not isinstance(rows, list) or not rows:
+            return {}
+        peaks = []
+        for row in rows:
+            if not fusion_row_valid(row):
+                return {}
+            export = row["phase_peaks"]["export"]
+            observation = export.get("host_component_observations") or {}
+            peak = export.get("host_peak_bytes")
+            whole = row.get("host_peak_bytes")
+            if (observation.get("complete") is not True
+                    or type(peak) not in (int, float) or not math.isfinite(peak) or peak <= 0
+                    or (observation.get("at_host_peak") or {}).get("host_peak_bytes") != peak
+                    or type(whole) not in (int, float) or not math.isfinite(whole)
+                    or peak > whole
+                    or type(export.get("device_peak_bytes")) not in (int, float)
+                    or export["device_peak_bytes"] != 0
+                    or type(row.get("device_peak_bytes")) not in (int, float)
+                    or row["device_peak_bytes"] != 0):
+                return {}
+            peaks.append(math.ceil(peak * factor))
+        host = max(peaks)
+        # Same minimum uncertainty as native sizing, preserving measured spread.
+        error = max(host // 20, max(peaks) - min(peaks))
+        # Credit this calibration/worker tree only, never an outer guard or
+        # sibling's resident memory. That cannot over-credit Meter's tree.
+        owned = process_tree_bytes(platform, os.getpid())
+        if type(owned) not in (int, float) or not math.isfinite(owned) or owned <= 0:
+            return {}
+        remaining = math.ceil(host + error - owned)
+        if remaining <= 0:
+            return {}
+        pressure = store.get("memory_pressure_history", {})
+        return {"platform": platform, "admission_required_bytes": remaining,
+                "margin_bytes": PressureHistory(pressure).margin_for(sample),
+                "pressure_data": pressure}
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, OverflowError, sqlite3.Error):
+        return {}
+
+
 def fuse(
-    config, adapter, destination, check=lambda: None, *, scratch=None, progress=None
+    config, adapter, destination, check=lambda: None, *, scratch=None, progress=None,
+    platform=None,
 ):
     """Reuse official fuse; stage a new immutable directory. No in-place models."""
     from ..artifacts.storage import require_publish_volume
@@ -68,7 +151,8 @@ def fuse(
     ] + (["--songe-progress", str(progress)] if progress else [])
     try:
         proc = guarded_run(
-            command, check=check, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+            command, check=check, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            **_export_admission(config, platform),
         )
         if proc.returncode:
             from ..telemetry import failure_hint, log_child_stderr
@@ -192,6 +276,7 @@ def export_candidate(
             check,
             scratch=scratch,
             progress=progress,
+            platform=platform,
         )
 
     # A partial, not a new function: interpreter_for recognises the real

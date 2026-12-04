@@ -1110,22 +1110,38 @@ def guarded_run(
     """subprocess.run equivalent, with isolation, bounded cancellation and guard.
 
     child_bytes: the child's own size when the caller knows it. Otherwise the
-    child is assumed as large as this interpreter, which is wrong for one that
-    holds a model in host RAM (Flash-Next's trainer: 69 GB)."""
+    child is assumed as large as this interpreter. A finite positive explicit
+    admission_required_bytes is already the caller's measured remaining
+    headroom; do not add a second resident-interpreter proxy to that budget.
+    This changes pre-allocation admission only, never the running prediction.
+    """
     platform, policy = platform or current(), policy or GuardPolicy()
+    try:
+        finite_admission = (
+            type(admission_required_bytes) in (int, float)
+            and math.isfinite(admission_required_bytes)
+        )
+    except OverflowError:
+        finite_admission = False
+    measured_headroom = (
+        child_bytes is None and finite_admission and admission_required_bytes > 0
+    )
     interpreter_bytes = (
-        child_bytes
+        0 if measured_headroom else child_bytes
         if child_bytes is not None
         else platform.process_bytes(os.getpid())
         if hasattr(platform, "process_bytes")
         else 0
+    )
+    admission = (
+        admission_required_bytes if finite_admission else required_bytes
     )
     memory = capture_baseline(
         platform,
         policy=policy,
         check=check,
         on_sample=on_sample,
-        required_bytes=max(required_bytes if admission_required_bytes is None else admission_required_bytes, interpreter_bytes or 0),
+        required_bytes=max(admission, interpreter_bytes or 0),
         required_device_bytes=required_bytes
         if required_device_bytes is None
         else required_device_bytes,

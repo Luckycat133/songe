@@ -55,3 +55,16 @@ These rebuild fixes are a local source candidate, not a claim that an active
 installation was changed. Deployment follows the normal native idle and service
 ownership checks; a healthy running calibration or Dream is allowed to finish.
 The package retains upstream version `0.1.0a17`.
+
+A completed unified-memory MLX export observation may supply a positive
+remaining phase-headroom budget: the corrected whole export peak plus
+uncertainty, less current physical consumption of the same process tree.
+It requires the same native model/policy, fusion worker and hardware identity.
+This is a native phase-envelope prediction, not a measured child-process peak.
+The launcher respects this explicit admission budget instead of adding the
+model-resident parent as another interpreter estimate. Unknown or invalid
+observations, nonpositive remainder and dedicated devices retain the original
+fallback. Running prediction, actual pressure, reserve, paging and cancellation
+remain active. A partial overall calibration may contain a completed export
+phase; a partial export observation cannot grant this budget. CPU checks do
+not establish that a live export or calibration has completed.
