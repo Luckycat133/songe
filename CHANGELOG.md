@@ -6,6 +6,17 @@ What changed in each release of Songe, from the pull requests merged into
 
 ## Unreleased
 
+### Local integration
+- Retirement-triggered rebuilds use the learner's existing source ownership
+  and learning cutoff. Retiring another model's experience does not schedule
+  this model to rebuild.
+- Versioned rebuild identities ignore calibration and interface settings while
+  retaining training, base, generation and environment changes. Legacy completed
+  attempts remain recognizable from their original completion evidence.
+- An owned pre-selection memory deferral can resume the same Night before its
+  snapshot exists. Any training trace, stale source or unknown work file keeps
+  the stricter frozen-work checks.
+
 ### Privacy and undo
 - Keys and passwords in a conversation are never learned: lessons, Quick
   Dream notes and practice scenes keep `[REDACTED]` in their place; the

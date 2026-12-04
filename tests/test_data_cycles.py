@@ -292,7 +292,7 @@ def test_status_reports_data_counts_and_eta_without_a_time_budget(
 
 @pytest.fixture
 def cycle(config, store, monkeypatch):
-    from songe.platform import Accel
+    from songe.platform import Accel, Memory
     from songe.sleep import gate
 
     class Model(Backend):
@@ -313,6 +313,19 @@ def cycle(config, store, monkeypatch):
         }
         for s in steps(3)
     ]
+    # A later test registers this learner. Its histories must have actual
+    # assistant exchange ownership, rather than invented source rowids.
+    for step in pool:
+        exchange = store.record(
+            "/v1/chat/completions",
+            {"model": config.base_identifier, "messages": step["context"]},
+            {
+                "model": config.base_identifier,
+                "choices": [{"message": {"role": "assistant", "content": "CPU fixture response"}}],
+            },
+            binding=config.base_identifier + ":base",
+        )
+        assert exchange == step["source_id"]
     held = pool[0] | {"id": "held", "conversation": "held", "split": "heldout"}
     store.sync_steps(pool + [held])
     monkeypatch.setattr(
@@ -329,7 +342,10 @@ def cycle(config, store, monkeypatch):
         worker,
         "current",
         lambda: SimpleNamespace(
-            name="darwin", accelerators=lambda: [Accel("metal", "stand-in")]
+            name="darwin",
+            accelerators=lambda: [Accel("metal", "stand-in")],
+            memory=lambda: Memory(total=8 * 1024**3, available=4 * 1024**3),
+            process_bytes=lambda pid: 0,
         ),
     )
     monkeypatch.setattr(worker, "choose", lambda *a: Model)
@@ -377,6 +393,8 @@ def test_memory_sized_interruption_keeps_cycle_resumable(cycle, config, store):
         "response_tokens": 128,
         "token_chunk": 32,
         "accumulation": 4,
+        "host_bytes": 1024**2,  # Positive budget for the scalar CPU stand-in.
+        "margin_bytes": 1024**2,
     }
     assert worker.run(config, store, sizing=sizing) == {"interrupted": True}
     assert store.nights()[0]["status"] == "interrupted"
@@ -411,7 +429,13 @@ def test_worker_saves_resolved_training_settings_at_cycle_start(
     selected.accumulation = 2
     selected.save(store.root)
     monkeypatch.setattr(telemetry, "configure", lambda root: None)
-    sizing = {"max_sequence": 1024, "token_chunk": 32, "response_tokens": 128}
+    sizing = {
+        "max_sequence": 1024,
+        "token_chunk": 32,
+        "response_tokens": 128,
+        "host_bytes": 1024**2,
+        "margin_bytes": 1024**2,
+    }
     argv = ["worker", "--child", "--data-dir", str(store.root), "--model-key", "fixture"]
     argv += ["--sizing", json.dumps(sizing)]
     monkeypatch.setattr(sys, "argv", argv)
@@ -488,6 +512,8 @@ def test_long_selected_sample_waits_intact_then_trains_when_memory_returns(
         "response_tokens": config.response_tokens,
         "token_chunk": 1,
         "accumulation": 1,  # Stale sizing must never override optimizer policy.
+        "host_bytes": 1024**2,
+        "margin_bytes": 1024**2,
     }
     seen = []
     original_train = model.train
@@ -538,6 +564,8 @@ def test_gate_waits_for_memory_rather_than_scoring_a_held_out_subset(
         "max_teacher_sequence": teacher,
         "response_tokens": config.response_tokens,
         "token_chunk": 1,
+        "host_bytes": 1024**2,
+        "margin_bytes": 1024**2,
     }
     scored = []
     original = evaluate.references
@@ -587,6 +615,8 @@ def test_gate_does_not_wait_for_a_sample_this_machine_never_fits(cycle, config, 
         "max_teacher_sequence": teacher,
         "response_tokens": config.response_tokens,
         "token_chunk": 1,
+        "host_bytes": 1024**2,
+        "margin_bytes": 1024**2,
     }
     model.interrupt_training = True
     assert worker.run(config, store, sizing=sizing) == {"interrupted": True}

@@ -1540,9 +1540,11 @@ class Store:
 
     def retirement_fraction(self):
         with self.connect() as db:
+            eligible, params = self._learning_filter(db)
             active, retired = db.execute(
-                "SELECT SUM(retired_at IS NULL),SUM(retired_at > ?) FROM steps",
-                (self.get("rebuilt_at", 0),),
+                "SELECT SUM(s.retired_at IS NULL),SUM(s.retired_at > ?) "
+                "FROM steps s WHERE " + eligible,
+                (self.get("rebuilt_at", 0), *params),
             ).fetchone()
         total = (active or 0) + (retired or 0)
         return (retired or 0) / total if total else 0.0

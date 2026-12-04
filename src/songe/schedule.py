@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import math
 import re
 import subprocess
 import sys
@@ -334,7 +335,8 @@ def base_fingerprint(config):
     return digest({"path": config.model, "files": files})
 
 
-def rebuild_key(config, store):
+def legacy_rebuild_key(config, store):
+    """Original key, kept for exact comparisons with existing completions."""
     return digest(
         {
             "reason": rebuild_reason(config, store),
@@ -344,6 +346,73 @@ def rebuild_key(config, store):
             "environment": store.get("environment_fingerprint"),
         }
     )
+
+
+def _semantic_rebuild_key(config, store, reason):
+    return digest(
+        {
+            "schema": 2,
+            "reason": reason,
+            "configuration": training_fingerprint(config),
+            "base": base_fingerprint(config),
+            "generation": store.get("candidate_generation"),
+            "environment": store.get("environment_fingerprint"),
+        }
+    )
+
+
+def rebuild_key(config, store):
+    """An attempt's training meaning; UI and calibration changes do not re-arm it."""
+    return _semantic_rebuild_key(config, store, rebuild_reason(config, store))
+
+
+def _completed_attempt_key(config, store, night, reason):
+    """Derive a stamp from a real finite native rejection, never a pending gate."""
+    record = night.get("record") or {}
+    ended = record.get("ended_at")
+    progress = night.get("progress")
+    if (
+        night.get("model_id") != store.model_id
+        or night.get("status") != "rejected"
+        or night.get("phase") != "check"
+        or type(progress) not in (int, float)
+        or progress != 1
+        or type(ended) not in (int, float)
+        or not math.isfinite(ended)
+        or ended <= 0
+        or not reason
+        or record.get("rebuild") != reason
+        or not isinstance(record.get("rebuild_key"), str)
+        or not record["rebuild_key"]
+        or record.get("configuration") != training_fingerprint(config)
+        or record.get("base_fingerprint") != base_fingerprint(config)
+        or record.get("generation") != store.get("candidate_generation")
+        or record.get("environment") != store.get("environment_fingerprint")
+    ):
+        return None
+    return _semantic_rebuild_key(config, store, reason)
+
+
+def mark_rebuild_completed(config, store, night_id):
+    """Record only the worker's real terminal attempt; preserve its original key.
+
+    Resumed pre-v2 Nights retain their legacy record/key. The additional marker
+    binds that same completed attempt to the semantic identity without editing
+    its record, a watermark or an earlier completion.
+    """
+    night = next((n for n in store.nights() if n["id"] == night_id), None)
+    if night is None:
+        return False
+    record = night.get("record") or {}
+    key = _completed_attempt_key(config, store, night, record.get("rebuild"))
+    if key is None:
+        return False
+    store.set("completed_rebuild", record["rebuild_key"])
+    store.set(
+        "completed_rebuild_v2",
+        {"schema": 2, "key": key, "night": night_id, "attempt_key": record["rebuild_key"]},
+    )
+    return True
 
 
 # How long a model the server refused to load is answered without loading.
@@ -365,9 +434,32 @@ def refusal_reason(exc):
 
 
 def rebuild_pending(config, store):
-    return bool(rebuild_reason(config, store)) and store.get(
-        "completed_rebuild"
-    ) != rebuild_key(config, store)
+    reason = rebuild_reason(config, store)
+    if not reason:
+        return False
+    key = _semantic_rebuild_key(config, store, reason)
+    completed = store.get("completed_rebuild")
+    # Preserve the original exact comparison. New workers also keep their
+    # attempt key in this old field for existing clients and resumed Nights.
+    if completed == key or completed == legacy_rebuild_key(config, store):
+        return False
+    marker = store.get("completed_rebuild_v2")
+    nights = store.nights()
+    if isinstance(marker, dict) and type(marker.get("schema")) is int and marker["schema"] == 2:
+        night = next((n for n in nights if n["id"] == marker.get("night")), None)
+        if (night is not None and marker.get("key") == key
+                and marker.get("attempt_key") == (night.get("record") or {}).get("rebuild_key")
+                and _completed_attempt_key(config, store, night, reason) == key):
+            return False
+    # A calibration/UI change prevents re-hashing an old all-Config key.
+    # Migrate only by reading the actual terminal record matching that exact
+    # old completion; do not fabricate or persist an acknowledgement here.
+    if isinstance(completed, str) and completed:
+        for night in reversed(nights):
+            if ((night.get("record") or {}).get("rebuild_key") == completed
+                    and _completed_attempt_key(config, store, night, reason) == key):
+                return False
+    return True
 
 
 def reason(

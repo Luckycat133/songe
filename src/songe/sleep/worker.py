@@ -28,6 +28,7 @@ from ..platform import Rooted, current, power_status
 from ..platform.locking import acquire
 from ..schedule import (
     base_fingerprint,
+    mark_rebuild_completed,
     pending_export,
     probe,
     rebuild_key,
@@ -1746,7 +1747,7 @@ def run(
             if record["rebuild"]:
                 # A rejected rebuild is still a completed finite attempt. Wait
                 # for new evidence or a changed rebuild request before retrying.
-                store.set("completed_rebuild", record["rebuild_key"])
+                mark_rebuild_completed(policy_config, store, night)
         print(json.dumps(record), flush=True)
         return record
     except StorageWait as exc:

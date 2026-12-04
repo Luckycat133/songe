@@ -304,6 +304,33 @@ def frozen_trained_eligible(night, store, config):
         return False
 
 
+def _unfrozen_rewind(night, store, work):
+    """An owned pre-snapshot selection, never recovery of missing trained data."""
+    if (night.get("status") != "interrupted" or night.get("phase") != "rewind"
+            or night.get("model_id") != store.model_id):
+        return False
+    record = night["record"]
+    trained_keys = {
+        "consolidate_started", "consolidate_seconds", "iterations", "steps_learned",
+        "trained_revisions", "training_rollouts", "samples", "losses", "layer_deltas",
+        "memory_stage", "trained_signals",
+    }
+    if trained_keys.intersection(record):
+        return False
+    progress = record.get("data_progress") or {}
+    if progress and (not isinstance(progress, dict) or progress.get("phase") != "score"):
+        return False
+    # Only the native pre-selection journal is permitted. Even an empty
+    # checkpoint/adapter/training-plan, unknown directory or symlink is a
+    # training/unknown trace, not evidence that its missing snapshot is fresh.
+    names = {"songe_work.json", "experience.json", "lessons-shown.json"}
+    for path in work.iterdir():
+        if (path.is_symlink() or not path.is_file()
+                or path.name not in names and not (path.name.startswith("lesson-") and path.suffix == ".json")):
+            return False
+    return (work / "experience.json").is_file()
+
+
 def resume_allowed(night, store, config):
     """Recheck training-source eligibility before reusing frozen Night inputs.
 
@@ -318,10 +345,11 @@ def resume_allowed(night, store, config):
         return True
 
     if config.learning == "dreams":
-        allowed = {step["id"] for step in practice_steps(store)}
+        current = practice_steps(store)
     else:
-        allowed = {step["id"] for step in store.active_steps("train") if step.get("hindsight")}
-        allowed |= {step["id"] for step in store.pool()}
+        current = [step for step in store.active_steps("train") if step.get("hindsight")]
+        current += store.pool()
+    allowed = {step["id"] for step in current}
     record = night["record"]
     selected = record.get("selected_revisions") or {}
     if not isinstance(selected, dict) or not set(selected) <= allowed:
@@ -336,6 +364,16 @@ def resume_allowed(night, store, config):
 
         work = Path(work)
         verify_work(work, store, night["id"])
+        early_rewind = _unfrozen_rewind(night, store, work)
+        current_revisions = {}
+        if early_rewind:
+            from .steps import revision_id
+
+            for step in current:
+                current_revisions[step["id"]] = max(current_revisions.get(step["id"], 0), revision_id(step))
+            if any(type(revision) is not int or current_revisions.get(key) != revision
+                   for key, revision in selected.items()):
+                return False
         frozen_names = ("snapshot.json", "experience.json", "checkpoint.json", "training-plan.json", "trained.json")
         fresh_select = fresh_select and not any(
             (work / name).exists() or (work / name).is_symlink() for name in frozen_names)
@@ -344,7 +382,7 @@ def resume_allowed(night, store, config):
             if path.is_symlink():
                 return False
             if not path.exists():
-                if not fresh_select:
+                if not fresh_select and not (early_rewind and name == "snapshot"):
                     return False
                 continue
             saved = json.loads(path.read_text(encoding="utf-8"))
@@ -353,6 +391,10 @@ def resume_allowed(night, store, config):
                 if (not isinstance(steps, list) or any(step.get("id") not in allowed for step in steps)
                         or name == "snapshot" and key == "pool" and not steps and not fresh_select):
                     return False
+                if early_rewind and any(current_revisions.get(step["id"]) != revision_id(step) for step in steps):
+                    return False
+            if early_rewind and name == "experience" and not (saved["new"] or saved["pool"]):
+                return False
         return True
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False

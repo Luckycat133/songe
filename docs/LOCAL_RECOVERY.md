@@ -31,3 +31,27 @@ approval is fabricated for an old pending scene.
 CPU tests, a completed optimizer run, a completed quality check, improvement,
 and serving adoption are separate outcomes. Frontier distillation remains
 optional and uses upstream's consent, provider test, and budget controls.
+
+Retirement-triggered rebuilds count only experience eligible under the learner's
+existing source ownership and learning policy, including its recording-time
+cutoff. The unscoped administrative view remains global. Retirement timestamps,
+the last rebuild boundary and the configured rebuild threshold keep their
+original meanings.
+
+Rebuild deduplication uses a versioned training identity instead of the whole
+configuration. Calibration measurements and interface settings cannot re-arm a
+completed attempt; meaningful training, base, generation and environment changes
+still can. Legacy completion markers are preserved and matched against their
+original keys or strictly matching completed native attempts. Frozen jobs and
+their training data, progress and verdicts are not rewritten for migration.
+
+An interrupted `rewind` may resume before selection writes its snapshot only
+when its owned work contains the known pre-selection journal and no training
+trace. Current source eligibility and revisions must still match its saved
+experience. Missing frozen inputs after training, checkpoint or adapter files,
+unknown work files, and changed identities keep the original refusal behavior.
+
+These rebuild fixes are a local source candidate, not a claim that an active
+installation was changed. Deployment follows the normal native idle and service
+ownership checks; a healthy running calibration or Dream is allowed to finish.
+The package retains upstream version `0.1.0a17`.
