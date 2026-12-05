@@ -1,6 +1,7 @@
 """A stopped rewind is resumable work, not an active Dream."""
 
 import json
+import time
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -88,6 +89,35 @@ async def test_interrupted_rewind_waits_for_the_normal_preflight(
     assert "already running" not in reply["message"]
     assert store.get("requested_sleep") is not True
     assert store.get("requested_model") is None
+    assert learner.nights() == before
+    scheduler.read_now.assert_not_awaited()
+
+
+async def test_interrupted_retry_clears_the_stale_stopped_note(
+    interrupted_rewind, monkeypatch
+):
+    """A press re-arming a stopped rewind clears the stale stopped note and any
+    leftover memory wait instead of carrying them into the retry."""
+    scheduler, store, learner, _ = interrupted_rewind
+    learner.set(
+        "dream_stopped",
+        {"kind": "deep", "at": time.time(), "reason": "training"},
+    )
+    learner.set(
+        "memory_wait",
+        {"at": time.time(), "try": 1, "tries": 3, "retry_after": 60},
+    )
+    before = deepcopy(learner.nights())
+
+    reply = await scheduler.dream("other")
+
+    assert reply["started"] is True
+    assert reply["message"] == "Deep Dream retry requested · continuing the saved Night"
+    assert store.get("requested_model") == "other"
+    assert store.get("requested_sleep") is True
+    assert learner.get("dream_stopped") is None
+    assert learner.get("memory_wait") is None
+    assert learner.get("dream_memory_waits") is None
     assert learner.nights() == before
     scheduler.read_now.assert_not_awaited()
 
