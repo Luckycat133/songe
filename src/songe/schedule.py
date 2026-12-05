@@ -2025,13 +2025,20 @@ class ModelScheduler(Scheduler):
             # Before practice: found only at calibration, it cost 11 to 23
             # minutes of practice first (#257).
             return {"started": False, "message": dream_message(blocked=missing)}
+        pressed = self.installation_store.scoped(model)
+        pressed.set("dream_stopped", None)
+        pressed.set("dream_growth", None)
+        pressed.set("dream_capacity_edges", None)
+        pressed.set("memory_wait", None)
+        pressed.set("dream_memory_waits", None)
         if interrupted_rewind:
             # A rewind stopped before optimization is durable work, not a live
-            # worker. Retry it after the normal preflight without rereading or
-            # replacing the Night. A check between slices stays underway above.
-            learner = self.installation_store.scoped(model)
+            # worker. Retry it after the normal preflight: the stale stopped
+            # note and any leftover memory wait are cleared above, so nothing
+            # holds the retry run and the old "stopped before training" note
+            # does not outlive the press. A check between slices stays above.
             config = self.config_for(model)
-            if not any(resumable(n, learner, config) for n in interrupted_rewind):
+            if not any(resumable(n, pressed, config) for n in interrupted_rewind):
                 return {"started": False, "message": dream_retry_message(changed=True)}
             wait = await self.training_wait(model)
             if wait is not None:
@@ -2039,12 +2046,6 @@ class ModelScheduler(Scheduler):
             self.installation_store.set("requested_model", model)
             self.installation_store.set("requested_sleep", True)
             return {"started": True, "message": dream_retry_message()}
-        pressed = self.installation_store.scoped(model)
-        pressed.set("dream_stopped", None)
-        pressed.set("dream_growth", None)
-        pressed.set("dream_capacity_edges", None)
-        pressed.set("memory_wait", None)
-        pressed.set("dream_memory_waits", None)
         wait = await self.training_wait(model)
         reading, unread = await self.read_now(model)
         if wait is None:
