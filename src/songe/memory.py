@@ -740,6 +740,7 @@ def guard(
     device_prediction_error_bytes=0,
     projection=True,
     prediction_source=None,
+    on_rss=None,
 ):
     """Block until exit, polling RAM/VRAM; callbacks receive measured Memory.
 
@@ -840,6 +841,9 @@ def guard(
                 if hasattr(platform, "process_bytes")
                 else None
             )
+            if rss is not None and on_rss is not None:
+                with contextlib.suppress(Exception):
+                    on_rss(rss)
             if initial_rss is None and rss is not None:
                 initial_rss = rss
             swapped = (

@@ -814,10 +814,18 @@ class Scheduler:
         when the estimate fails, park it and measure before deciding."""
         from .sleep.calibration_state import smallest_pending
         from .sleep.sizing import choose_size as original_choose_size, free_needed, waiting_reason
-        from .sleep.prepared_memory import size as prepared_size
+        from .sleep.prepared_memory import needed_teacher_sequence, size as prepared_size
 
         def choose_size(config, calibration, sample, history):
-            return prepared_size(config, store, sample, history, original_choose_size(config, calibration, sample, history))
+            needed = needed_teacher_sequence(config, store, calibration)
+            normal = (
+                original_choose_size(
+                    config, calibration, sample, history, max_teacher_needed=needed
+                )
+                if needed is not None
+                else original_choose_size(config, calibration, sample, history)
+            )
+            return prepared_size(config, store, sample, history, normal)
 
         calibration = store.get("calibration") or {}
         from .sleep.prepared_memory import check_resume
@@ -832,6 +840,21 @@ class Scheduler:
             )
 
         owned = getattr(self.upstream, "owns_server", lambda: False)()
+        cache_key = (
+            config.model_key,
+            before.available // (256 * 1024 * 1024),
+            reclaimable,
+            shortest,
+            bool(retrying),
+            owned,
+            len(calibration.get("rows", [])),
+            len(calibration.get("teacher_rows", [])),
+            calibration.get("peak_correction"),
+        )
+        cached = getattr(self, "_memory_wait_cache", None)
+        if cached and cached[0] == cache_key and time.monotonic() - cached[1] < 60.0:
+            self.last_fit = cached[3]
+            return cached[2]
         estimated = (
             after_unload(before, reclaimable, process_memory=True)
             if owned
@@ -839,6 +862,7 @@ class Scheduler:
         )
         size = choose_size(config, calibration, estimated, history)
         if not retrying and fits(size):
+            self._memory_wait_cache = None
             return None
         if size and not fits(size):
             # Training would fit, but no teacher length the examples need
@@ -849,14 +873,18 @@ class Scheduler:
             if asked is not None:
                 store.set("calibration", asked)
                 self.last_fit = None
+                self._memory_wait_cache = None
                 return "Measuring memory for longer conversations"
         if owned and not retrying and time.monotonic() >= self.unload_retry_at:
             # The idle/in-flight checks, parking journal, fresh snapshot and
             # restore-on-failure in tick still apply. Never invent free VRAM.
+            self._memory_wait_cache = None
             return None
         needed = free_needed(config, calibration, before, history, fits)
         self.last_fit = (before, needed)  # for note_fit_wait
-        return waiting_reason(before, history, needed)
+        reason_text = waiting_reason(before, history, needed)
+        self._memory_wait_cache = (cache_key, time.monotonic(), reason_text, self.last_fit)
+        return reason_text
 
     def note_fit_wait(self, sample, needed):
         """A pressed Deep Dream that waits for memory before training starts
@@ -899,15 +927,13 @@ class Scheduler:
                 return
             # Every second only while a worker runs or an update waits to be
             # applied; an idle service checks less often (each check probes
-            # memory and the model server).
-            await asyncio.sleep(
-                self.config.guard_max_interval
-                * (
-                    1
-                    if self.process or getattr(self, "state", None) == "ready"
-                    else IDLE_TICKS
-                )
+            # memory and the model server). Back off further during memory_wait.
+            idle_mult = (
+                1
+                if self.process or getattr(self, "state", None) == "ready"
+                else (IDLE_TICKS * 3 if memory_waiting(self.reason) else IDLE_TICKS)
             )
+            await asyncio.sleep(self.config.guard_max_interval * idle_mult)
 
     UPGRADE_CHECK_SECONDS = 30.0
 
@@ -1032,6 +1058,18 @@ class Scheduler:
                         "stop",
                         "used more memory than measured · next run is sized for it",
                     )
+        elif (
+            code == 0
+            and not self.calibrating
+            and not self.exporting
+            and getattr(self, "guard_peak_rss", 0) > 0
+            and getattr(self, "guard_raw_host", 0) > 0
+        ):
+            last_slice = self.store.last_slice() or {}
+            if last_slice.get("units_done"):
+                from .sleep.sizing import relax_peak
+
+                relax_peak(self.store, self.guard_peak_rss, self.guard_raw_host)
         self.process = None
         self.exporting = False
         if self.calibrating:
@@ -1321,11 +1359,22 @@ class Scheduler:
                     await self.dual_engine.before_native()
                 from .memory import TrainingPlatform
                 from .sleep.sizing import choose_size as original_choose_size
-                from .sleep.prepared_memory import size as prepared_size, required as startup_required
+                from .sleep.prepared_memory import needed_teacher_sequence, size as prepared_size, required as startup_required
 
                 def choose_size(config, calibration, sample, history):
-                    return prepared_size(config, self.store, sample, history,
-                                         original_choose_size(config, calibration, sample, history))
+                    needed = needed_teacher_sequence(config, self.store, calibration)
+                    normal = (
+                        original_choose_size(
+                            config,
+                            calibration,
+                            sample,
+                            history,
+                            max_teacher_needed=needed,
+                        )
+                        if needed is not None
+                        else original_choose_size(config, calibration, sample, history)
+                    )
+                    return prepared_size(config, self.store, sample, history, normal)
 
                 # Keep the served model loaded when training fits at full size
                 # beside it; unloading costs the next request a reload.
@@ -1585,6 +1634,18 @@ class Scheduler:
                     except Exception:
                         logger.exception("memory_alarm_persistence_failed")
 
+                self.guard_peak_rss = 0
+                cal_factor = (
+                    (self.store.get("calibration") or {}).get("peak_correction") or 1.0
+                )
+                self.guard_raw_host = (
+                    int(host / cal_factor) if host and cal_factor > 0 else 0
+                )
+
+                def track_rss(rss_bytes):
+                    if rss_bytes > self.guard_peak_rss:
+                        self.guard_peak_rss = rss_bytes
+
                 self.guard_task = asyncio.create_task(
                     asyncio.to_thread(
                         guard,
@@ -1610,6 +1671,7 @@ class Scheduler:
                         stop=self.guard_stop,
                         prediction_source=prediction_source,
                         on_sample=self.observe_memory,
+                        on_rss=track_rss,
                         # Measuring what fits: real limits stop it, not a
                         # projection of the weights loading.
                         projection=not self.calibrating,

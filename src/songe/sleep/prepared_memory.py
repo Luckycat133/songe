@@ -50,6 +50,39 @@ def read(config, store):
     return night, snapshot['pool'], anchors, identity(config, store, night), saved
 
 
+def _step_teacher_upper_bound(step, sample_index, rev_id_fn):
+    exact = sample_index.get((step.get('id'), rev_id_fn(step)))
+    if exact is not None:
+        return exact
+    # Conservative upper bound (<= 2 chars/token + overhead) when a step's
+    # revision changed (e.g. SFD teacher_note updated) since calibration.
+    raw_chars = len(json.dumps(step, ensure_ascii=False))
+    return max(1024, (raw_chars + 1) // 2)
+
+
+def needed_teacher_sequence(config, store, calibration):
+    """Max teacher_sequence actually needed by a resumable prepared Night, or None."""
+    try:
+        prepared = read(config, store)
+    except Exception:
+        return None
+    if not prepared:
+        return None
+    _, pool, anchors, _, _ = prepared
+    from ..steps import revision_id as _rev_id
+
+    sample_index = {
+        (s.get('id'), s.get('revision')): s.get('teacher_sequence')
+        for s in ((calibration or {}).get('samples') or [])
+        if isinstance(s.get('teacher_sequence'), int) and s.get('teacher_sequence') > 0
+    }
+    lengths = [
+        _step_teacher_upper_bound(step, sample_index, _rev_id)
+        for step in (*pool, *anchors)
+    ]
+    return max(lengths) if lengths else None
+
+
 def size(config, store, sample, history, normal=None):
     """Use the real sample; enumerate exact rows without a fictitious free RAM."""
     checked = check_size(config, store, sample, history, normal)
@@ -82,6 +115,34 @@ def size(config, store, sample, history, normal=None):
                  for k in ('host_peak_bytes','device_peak_bytes')}
         minimum_sequence = max(min(r['sequence'] for r in rows),
                                min(r['sequence']-dimensions(r)[1] for r in rows)+config.response_tokens)
+        # Bound teacher rows to what this frozen Night actually needs when all
+        # pool + anchor lengths are recorded in calibration.samples.
+        from ..steps import revision_id as _rev_id
+        sample_index = {
+            (s.get('id'), s.get('revision')): s.get('teacher_sequence')
+            for s in (calibration.get('samples') or [])
+            if isinstance(s.get('teacher_sequence'), int) and s.get('teacher_sequence') > 0
+        }
+        needed_lengths = [
+            _step_teacher_upper_bound(step, sample_index, _rev_id)
+            for step in (*pool, *anchors)
+        ]
+        needed_teacher = max(needed_lengths) if needed_lengths else None
+        valid_teachers = [
+            r for r in cal.get('teacher_rows', [])
+            if valid_bytes(r.get('host_peak_bytes')) and valid_bytes(r.get('device_peak_bytes'))
+        ]
+        if needed_teacher is not None:
+            covering = [
+                r['teacher_sequence']
+                for r in valid_teachers
+                if r.get('teacher_sequence', 0) >= needed_teacher
+            ]
+            if covering:
+                cap = min(covering)
+                valid_teachers = [
+                    r for r in valid_teachers if r.get('teacher_sequence', 0) <= cap
+                ]
         options = []
         for row in rows:
             seq, response, chunk, accum = dimensions(row)
@@ -93,8 +154,7 @@ def size(config, store, sample, history, normal=None):
             same = [r for r in rows + cal.get('capacity_limits', []) if dimensions(r)[:3] == (seq,response,chunk)]
             if any(not valid_bytes(r.get(k)) for r in same for k in floor):
                 continue
-            teachers = [r for r in cal.get('teacher_rows', [])
-                        if valid_bytes(r.get('host_peak_bytes')) and valid_bytes(r.get('device_peak_bytes'))]
+            teachers = valid_teachers
             peaks = {k:max([floor[k]]+[r[k] for r in same]+[r.get(k,0) for r in teachers]) for k in floor}
             sizing = {'max_sequence':seq,'response_tokens':response,'token_chunk':chunk,'accumulation':accum,
                       'host_bytes':peaks['host_peak_bytes'],'device_bytes':peaks['device_peak_bytes'],

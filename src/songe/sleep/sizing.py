@@ -243,7 +243,31 @@ def learn_peak(store, stop):
     return saved[key]
 
 
-def choose_size(config, calibration, sample, pressure_data):
+def relax_peak(store, observed_bytes, raw_predicted_bytes):
+    """Gradually relax a stale host peak_correction after clean completed slices
+    prove actual footprint stays well below the inflated envelope."""
+    if not observed_bytes or not raw_predicted_bytes or raw_predicted_bytes <= 0:
+        return None
+    saved = store.get("calibration") or {}
+    factor = saved.get("peak_correction") or 1.0
+    if factor <= 1.0:
+        return None
+    target = max(1.0, (observed_bytes * 1.15) / raw_predicted_bytes)
+    if target >= factor:
+        return None
+    relaxed = round((factor + target) / 2.0, 3)
+    if relaxed <= 1.02:
+        saved.pop("peak_correction", None)
+        store.set("calibration", saved)
+        return 1.0
+    if relaxed < factor:
+        saved["peak_correction"] = relaxed
+        store.set("calibration", saved)
+        return relaxed
+    return None
+
+
+def choose_size(config, calibration, sample, pressure_data, *, max_teacher_needed=None):
     if sample.pressure == "critical":
         return None
     calibration = corrected(calibration)
@@ -445,9 +469,21 @@ def choose_size(config, calibration, sample, pressure_data):
     measured = [r for r in rows if dimensions(r)[:3] == tuple(size)[:3]]
     # The admitted long teachers run inside this slice: the guard's prediction
     # is the larger of the student envelope and their measured peaks.
+    all_teachers = (calibration or {}).get("teacher_rows", [])
+    if max_teacher_needed and max_teacher_needed > 0:
+        covering = [
+            t["teacher_sequence"]
+            for t in all_teachers
+            if t.get("teacher_sequence", 0) >= max_teacher_needed
+        ]
+        if covering:
+            cap = min(covering)
+            all_teachers = [
+                t for t in all_teachers if t.get("teacher_sequence", 0) <= cap
+            ]
     teachers = [
         t
-        for t in (calibration or {}).get("teacher_rows", [])
+        for t in all_teachers
         if fits_budget(max(host, t["host_peak_bytes"]),
                        max(device, t.get("device_peak_bytes") or 0), size)
     ]

@@ -1,0 +1,337 @@
+"""Tests for stability and efficiency optimizations:
+- Bounded teacher_rows selection for prepared/short-sample slices
+- peak_correction relaxation on clean completed slices
+- guard on_rss tracking
+- New mlx-lm Qwen3.5 nested wrapper & Qwen4 MoE compatibility
+- Direct-cloud SFD attachment & right_action fallback
+- DualEngine idle serving unload & configurable cloud HTTP timeout
+"""
+
+from types import SimpleNamespace
+
+from songe.config import Config
+from songe.memory import GuardPolicy, Memory, Snapshot, guard
+from songe.sleep.sizing import choose_size, relax_peak
+
+
+GB = 10**9
+
+
+def test_choose_size_respects_max_teacher_needed():
+    cfg = Config(max_sequence=2048, response_tokens=384, token_chunk=32, accumulation=4)
+    cal = {
+        "rows": [
+            {
+                "sequence": 512,
+                "response_tokens": 384,
+                "token_chunk": 1,
+                "accumulation": 4,
+                "teacher_sequence": 512,
+                "host_peak_bytes": 22 * GB,
+                "device_peak_bytes": 0,
+                "phase_peaks": {
+                    "load": {"host_peak_bytes": 16 * GB, "device_peak_bytes": 0},
+                    "teacher": {"host_peak_bytes": 18 * GB, "device_peak_bytes": 0},
+                    "train": {"host_peak_bytes": 22 * GB, "device_peak_bytes": 0},
+                },
+            },
+            {
+                "sequence": 2048,
+                "response_tokens": 384,
+                "token_chunk": 32,
+                "accumulation": 4,
+                "teacher_sequence": 2048,
+                "host_peak_bytes": 30 * GB,
+                "device_peak_bytes": 0,
+                "phase_peaks": {
+                    "load": {"host_peak_bytes": 16 * GB, "device_peak_bytes": 0},
+                    "teacher": {"host_peak_bytes": 25 * GB, "device_peak_bytes": 0},
+                    "train": {"host_peak_bytes": 30 * GB, "device_peak_bytes": 0},
+                },
+            },
+        ],
+        "teacher_rows": [
+            {"teacher_sequence": 15408, "host_peak_bytes": 22 * GB, "device_peak_bytes": 0},
+            {"teacher_sequence": 247664, "host_peak_bytes": 42 * GB, "device_peak_bytes": 0},
+        ],
+    }
+    sample = Snapshot(68 * GB, 55 * GB, "normal")
+
+    # Without cap: greedily includes the 247K teacher row (42 GB).
+    unbounded = choose_size(cfg, cal, sample, {})
+    assert unbounded is not None
+    assert unbounded["host_bytes"] == 42 * GB
+    assert unbounded["max_teacher_sequence"] == 247664
+
+    # With cap=9756: only includes the covering 15408 teacher row, keeping host_bytes at 30 GB!
+    bounded = choose_size(cfg, cal, sample, {}, max_teacher_needed=9756)
+    assert bounded is not None
+    assert bounded["host_bytes"] == 30 * GB
+    assert bounded["max_teacher_sequence"] == 15408
+
+
+def test_relax_peak_gradually_lowers_stale_peak_correction():
+    state = {"calibration": {"peak_correction": 1.346}}
+
+    class MemStore:
+        def get(self, k, default=None):
+            return state.get(k, default)
+
+        def set(self, k, v):
+            state[k] = v
+
+    store = MemStore()
+    # Real peak is 18 GB vs raw 30 GB -> target = 1.0, halfway = 1.173
+    new_f = relax_peak(store, 18 * GB, 30 * GB)
+    assert new_f == 1.173
+    assert state["calibration"]["peak_correction"] == 1.173
+
+    # Repeated clean runs converge cleanly back to 1.0 and remove the stale key.
+    for _ in range(10):
+        relax_peak(store, 18 * GB, 30 * GB)
+    assert "peak_correction" not in state["calibration"]
+
+
+def test_guard_on_rss_callback_records_peak():
+    observed_rss = []
+    baseline = Memory(64 * GB, 50 * GB, "normal")
+    rss_values = iter([10 * GB, 17 * GB, 15 * GB])
+
+    class FakeProc:
+        pid = 12345
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+    proc = FakeProc()
+    samples = [baseline, baseline, baseline]
+
+    class FakePlatform:
+        name = "darwin"
+
+        def memory(self):
+            if not samples:
+                proc.returncode = 0
+                return baseline
+            return samples.pop(0)
+
+        def accelerators(self):
+            return []
+
+        def process_bytes(self, pid):
+            val = next(rss_values, 15 * GB)
+            if not samples:
+                proc.returncode = 0
+            return val
+
+    guard(
+        proc,
+        FakePlatform(),
+        policy=GuardPolicy(min_interval=0.01, max_interval=0.01, grace_seconds=0.05),
+        baseline=baseline,
+        margin_bytes=6 * GB,
+        predicted_peak_bytes=30 * GB,
+        on_rss=observed_rss.append,
+    )
+    assert max(observed_rss) == 17 * GB
+
+
+def test_compat_gated_delta_patches_new_mlx_lm_recurrent_layout(monkeypatch):
+    import sys
+    from types import ModuleType
+    from songe.sleep import compat
+
+    fake_rec = ModuleType("mlx_lm.layers.recurrent")
+    fake_rec.gated_delta_ops = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "mlx_lm.layers.recurrent", fake_rec)
+    monkeypatch.setattr(compat.mx, "fast", SimpleNamespace(gated_delta_update=lambda *a: (a[0], a[4])), raising=False)
+
+    assert compat._gated_delta() is True
+    assert getattr(fake_rec.gated_delta_ops, "__songe__", False) is True
+
+
+def test_mlx_hidden_forward_and_head_support_nested_language_model_wrapper():
+    from songe.backends.mlx import Backend
+
+    class FakeEmbed:
+        def as_linear(self, x):
+            return ("tied", x)
+
+    class FakeLM:
+        def __init__(self):
+            self.embed_tokens = FakeEmbed()
+
+        def __call__(self, ids, **kwargs):
+            return ("hidden", ids, kwargs)
+
+    class NonCallableWrapper:
+        def __init__(self):
+            self.language_model = FakeLM()
+
+    class FakeModel:
+        def __init__(self, tied):
+            self.model_type = "qwen3_5"
+            self.args = SimpleNamespace(text=SimpleNamespace(tie_word_embeddings=tied))
+            self.model = NonCallableWrapper()
+            if not tied:
+                self.lm_head = lambda h: ("untied", h)
+
+    learner = object.__new__(Backend)
+    learner.model = FakeModel(tied=False)
+    assert learner._hidden_forward([1, 2], cache="c") == ("hidden", [1, 2], {"cache": "c"})
+    assert learner.head("h") == ("untied", "h")
+
+    learner.model = FakeModel(tied=True)
+    assert learner.head("h") == ("tied", "h")
+
+
+def test_sfd_attach_uses_direct_cloud_answer_and_supports_right_action_scenes(tmp_path, monkeypatch):
+    import asyncio
+    from songe.practice import sfd
+
+    seen_step_due = []
+
+    def fake_cloud_answer(store, context, tools, lesson, step=""):
+        seen_step_due.append(step)
+        return {
+            "say": "Writing helper script.",
+            "tool_calls": [{"type": "function", "function": {"name": "write", "arguments": "{\"path\":\"run.ps1\"}"}}],
+        }
+
+    monkeypatch.setattr(sfd, "cloud_answer", fake_cloud_answer)
+
+    class FakeReader:
+        server = "splash"
+
+        async def reply(self, messages, **kw):
+            raise AssertionError("local rewrite should not be called in direct-cloud SFD mode")
+
+    store = SimpleNamespace(root=tmp_path)
+    row = {
+        "id": "row-1",
+        "messages": [{"role": "user", "content": "Move files using PowerShell."}],
+        "tools": [{"type": "function", "function": {"name": "write", "parameters": {}}}],
+        "scene": {"right_action": "Write a .ps1 script using write tool."},
+        "teacher_note": "Use a .ps1 file.",
+    }
+    state = {"on": True}
+    ok = asyncio.run(sfd.attach(store, FakeReader(), row, "Use .ps1 scripts.", state))
+    assert ok is True
+    assert seen_step_due == ["Write a .ps1 script using write tool."]
+    assert row["sfd"]["version"] == "cloud"
+    assert "run.ps1" in row["sfd"]["text"]
+    assert "dropped" not in row["sfd"]
+    assert "A reference response for this situation" in row["teacher_note"]
+
+
+def test_cloud_client_timeout_env_override(monkeypatch):
+    from songe.cloud import client
+
+    monkeypatch.delenv("SONGE_CLOUD_TIMEOUT", raising=False)
+    assert client._timeout().read == client.TIMEOUT.read
+    monkeypatch.setenv("SONGE_CLOUD_TIMEOUT", "300")
+    assert client._timeout().read == 300.0
+    monkeypatch.setenv("SONGE_CLOUD_TIMEOUT", "not-a-number")
+    assert client._timeout().read == client.TIMEOUT.read
+
+
+def test_dual_engine_unload_idle_serving_releases_after_10_minutes():
+    import asyncio
+    import time
+    from songe.dual_engine import DualEngine
+
+    stopped = []
+    parked = []
+    released = []
+
+    class FakeSplash:
+        process = SimpleNamespace(returncode=None)
+
+        async def stop(self):
+            stopped.append(True)
+            self.process = None
+
+    class FakeNative:
+        async def park(self):
+            parked.append(True)
+
+    class FakeLease:
+        def release(self):
+            released.append(True)
+
+    de = object.__new__(DualEngine)
+    de.transition = asyncio.Lock()
+    de.chat_waking = False
+    de.active = 0
+    de.engine_key = ("splash", "m", "rev", "art", "srev")
+    de.native_active = False
+    de.reader_route = {"url": "x"}
+    de.splash = FakeSplash()
+    de.native = FakeNative()
+    de.lease = FakeLease()
+    de.scheduler = SimpleNamespace(
+        last_traffic=time.monotonic() - 120.0,
+        in_flight={},
+        process=None,
+        reading_task=None,
+        review_task=None,
+    )
+
+    # Under 10 minutes: stays resident
+    assert asyncio.run(de.unload_idle_serving(600.0)) is False
+    assert not stopped
+
+    # Over 10 minutes: unloads cleanly and releases lease
+    de.scheduler.last_traffic = time.monotonic() - 605.0
+    assert asyncio.run(de.unload_idle_serving(600.0)) is True
+    assert stopped == [True]
+    assert released == [True]
+    assert de.engine_key is None
+    assert de.reader_route is None
+
+    # A bare native learning reservation (native_active=True, engine_key=None)
+    # must NOT be torn down by unload_idle_serving (avoids thrash during memory_wait).
+    de.native_active = True
+    de.engine_key = None
+    assert asyncio.run(de.unload_idle_serving(600.0)) is False
+    assert not parked
+
+
+def test_prepared_memory_upper_bound_falls_back_when_revision_changed():
+    from songe.sleep.prepared_memory import _step_teacher_upper_bound
+
+    step = {"id": "s1", "messages": [{"role": "user", "content": "hello world" * 100}]}
+    # Exact match wins when present
+    assert _step_teacher_upper_bound(step, {("s1", "rev1"): 4321}, lambda _: "rev1") == 4321
+    # Missing revision uses conservative char/2 upper bound instead of None
+    est = _step_teacher_upper_bound(step, {}, lambda _: "rev2")
+    assert est >= 1024
+    assert est < 5000
+
+
+def test_worker_admits_gate_heldout_and_drift_only_after_training():
+    from pathlib import Path
+
+    worker_src = (
+        Path(__file__).resolve().parent.parent / "src" / "songe" / "sleep" / "worker.py"
+    ).read_text(encoding="utf-8")
+    trained_pos = worker_src.index('journal.unit("trained", consolidate)')
+    admit_heldout_pos = worker_src.index(
+        "heldout = admission.admit(heldout, backend.tokenizer, full_context=True)"
+    )
+    admit_drift_pos = worker_src.index(
+        "drift_set = admission.admit(raw_drift, backend.tokenizer, full_context=checking)"
+    )
+    gate_drift_pos = worker_src.index('raw_drift = journal.unit("gate-drift"')
+    # gate-drift.json is still materialized before training (check_resume expects it),
+    # while heldout/drift teacher-length admission runs only in the check phase.
+    assert gate_drift_pos < trained_pos
+    assert admit_drift_pos > trained_pos
+    assert admit_heldout_pos > trained_pos
+
+
+
+
+
+

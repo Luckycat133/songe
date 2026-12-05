@@ -875,10 +875,7 @@ def run(
             "gate-anchors", lambda: admission.admit(general_steps(), backend.tokenizer)
         )
         anchors = admission.admit(night_gate[len(heldout) :], backend.tokenizer, full_context=checking)
-        drift_set = admission.admit(
-            journal.unit("gate-drift", lambda: drift_steps(store)), backend.tokenizer, full_context=checking
-        )
-        heldout = admission.admit(heldout, backend.tokenizer, full_context=True)
+        raw_drift = journal.unit("gate-drift", lambda: drift_steps(store))
         training_anchors = saved_anchors if verified_startup else journal.unit(
             "anchors", lambda: anchors + [s | {"hindsight": []} for s in pool]
         )
@@ -1022,6 +1019,11 @@ def run(
         # between is not check time).
         record["check_began"] = time.time()
         store.night(night, phase="check", progress=0.7, record=record)
+        # Admit gate-only sets only once training is complete: a prepared
+        # training slice sizes its teacher envelope for pool + anchors, while
+        # longer held-out/drift conversations are evaluated in the check phase.
+        drift_set = admission.admit(raw_drift, backend.tokenizer, full_context=checking)
+        heldout = admission.admit(heldout, backend.tokenizer, full_context=True)
         # A slice short on memory waits here, with training kept, instead of
         # scoring a subset: results stay comparable and a finished gate stays
         # finished across the night's slices.
