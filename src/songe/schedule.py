@@ -3969,6 +3969,9 @@ class ModelScheduler(Scheduler):
             else:
                 await super().tick()
             return
+        dual = getattr(self, "dual_engine", None)
+        if dual is not None and not any(self.in_flight.values()):
+            await dual.unload_idle_serving(600.0)
         gaps = gap_history(
             self.installation_store.traffic_times(
                 self.installation_config.idle_history_limit

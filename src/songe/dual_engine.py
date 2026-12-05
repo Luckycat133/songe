@@ -450,6 +450,40 @@ class DualEngine:
                 self.lease.release()
             return True
 
+    async def unload_idle_serving(self, idle_seconds=600.0):
+        """Unload any idle resident serving model (Splash or native) once user
+        traffic has been quiet for `idle_seconds` (default 10 min)."""
+        quiet = time.monotonic() - getattr(self.scheduler, "last_traffic", time.monotonic())
+        if quiet < idle_seconds:
+            return False
+        async with self.transition:
+            if (self.chat_waking or self.active or any(self.scheduler.in_flight.values())
+                    or getattr(self.scheduler, "process", None) is not None):
+                return False
+            if any(task is not None and not task.done() for task in (
+                    getattr(self.scheduler, "reading_task", None),
+                    getattr(self.scheduler, "review_task", None))):
+                return False
+            quiet = time.monotonic() - getattr(self.scheduler, "last_traffic", time.monotonic())
+            if quiet < idle_seconds:
+                return False
+            has_splash = self.splash.process is not None and self.splash.process.returncode is None
+            has_native_serving = self.native_active and self.engine_key is not None
+            if not has_splash and not has_native_serving:
+                return False
+            self.reader_route = None
+            if has_splash:
+                await self.splash.stop()
+            if has_native_serving:
+                await self.native.park()
+                self.native_active = False
+            self.engine_key = None
+            self.lease.release()
+            import logging
+
+            logging.getLogger("songe").info("dual_engine_idle_unload after %.0fs", quiet)
+            return True
+
     async def _reuse_ready_splash_reader(self, model, version):
         # Read/judge/practice may reuse only the already-ready exact current target.
         learner = self.scheduler.installation_store.scoped(model)
