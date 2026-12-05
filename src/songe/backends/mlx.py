@@ -18,13 +18,24 @@ from .objective import divergence, view_key
 
 def _qwen_frozen_prefill(text, ids, positions, chunk, *, check, release):
     import mlx.core as mx
-    from mlx_lm.models.qwen3_5 import TextModel, Qwen3_5TextModel, DecoderLayer, GatedDeltaNet, Attention, MLP, SparseMoeBlock
+    try:
+        from mlx_lm.models.qwen3_5 import TextModel, Qwen3_5TextModel, DecoderLayer, GatedDeltaNet, Attention, MLP, SparseMoeBlock
+        from mlx_lm.models.base import create_attention_mask, create_ssm_mask
+    except ImportError:
+        try:
+            from mlx_lm.models.qwen3_5.model import Model as TextModel, Qwen3_5TextModel
+            from mlx_lm.models.qwen3_5.layers import DecoderLayer, GatedDeltaNet
+            from mlx_lm.layers.attention import create_attention_mask
+            from mlx_lm.layers.recurrent import create_ssm_mask
+            Attention = MLP = SparseMoeBlock = None
+        except ImportError:
+            return None
     from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
-    from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 
-    if type(text) is not TextModel or type(text.model) is not Qwen3_5TextModel:
+    model = text.model if type(getattr(text, "model", None)) is Qwen3_5TextModel else getattr(getattr(text, "model", None), "language_model", None)
+    if type(text) is not TextModel or type(model) is not Qwen3_5TextModel:
         return None
-    model = text.model
+    text_args = getattr(text.args, "text", text.args)
     if (text.training or model.training or text.sharding_group is not None
             or model.pipeline_size != 1 or model.pipeline_rank != 0
             or model.start_idx != 0 or model.end_idx not in (None, len(model.layers))
@@ -32,8 +43,8 @@ def _qwen_frozen_prefill(text, ids, positions, chunk, *, check, release):
             or type(chunk) is not int or chunk <= 0
             or not isinstance(positions, slice) or positions.step not in (None, 1)):
         return None
-    interval = text.args.full_attention_interval
-    if (interval <= 1 or len(model.layers) != text.args.num_hidden_layers
+    interval = text_args.full_attention_interval
+    if (interval <= 1 or len(model.layers) != text_args.num_hidden_layers
             or len(model.layers) < interval or model.ssm_idx != 0
             or model.fa_idx != interval - 1
             or any(type(layer) is not DecoderLayer
@@ -42,10 +53,16 @@ def _qwen_frozen_prefill(text, ids, positions, chunk, *, check, release):
         return None
     for layer in model.layers:
         attention = layer.linear_attn if layer.is_linear else layer.self_attn
-        if (type(attention) is not (GatedDeltaNet if layer.is_linear else Attention)
-                or type(layer.mlp) not in (MLP, SparseMoeBlock)
-                or layer.training or getattr(attention, 'sharding_group', None) is not None
-                or getattr(layer.mlp, 'sharding_group', None) is not None):
+        if Attention is not None and (
+            type(attention) is not (GatedDeltaNet if layer.is_linear else Attention)
+            or type(layer.mlp) not in (MLP, SparseMoeBlock)
+        ):
+            return None
+        if (
+            layer.training
+            or getattr(attention, "sharding_group", None) is not None
+            or getattr(layer.mlp, "sharding_group", None) is not None
+        ):
             return None
     length = ids.shape[1]
     first, last, _ = positions.indices(length)
@@ -256,7 +273,10 @@ class Backend:
             # sleep.compat.apply() selected differentiable reference kernels
             # before head validation and keeps them for this learner process.
             return inkling(ids, **kwargs)
-        return self._text_model().model(ids, **kwargs)
+        inner = self._text_model().model
+        if not callable(inner) and callable(getattr(inner, "language_model", None)):
+            return inner.language_model(ids, **kwargs)
+        return inner(ids, **kwargs)
 
     def prefix_state(self, ids):
         """Read ids with no gradient, in chunks; keep only the model state.
@@ -270,11 +290,15 @@ class Backend:
         if not ids:
             return None
         cache = make_prompt_cache(self._text_model())
-        inkling_loop = getattr(self._text_model(), "model_type", None) == "inkling2_loop"
+        cache_list_ok = getattr(self._text_model(), "model_type", None) in {
+            "inkling2_loop",
+            "qwen4_moe",
+            "qwen4_exp",
+        }
 
         def supported(c, nested=False):
             if type(c) is CacheList:
-                return inkling_loop and all(supported(child, True) for child in c.caches)
+                return cache_list_ok and all(supported(child, True) for child in c.caches)
             return type(c) in ((KVCache, ArraysCache, RotatingKVCache)
                                if nested else (KVCache, ArraysCache))
 
@@ -427,13 +451,18 @@ class Backend:
             logits = self.mx.tanh(logits / text.final_logit_softcapping) * text.final_logit_softcapping
             return logits[..., : text.unpadded_vocab_size]
         # All supported families use a tied embedding or an explicit lm_head.
+        text_args = getattr(model.args, "text", model.args)
         tied = getattr(
             model,
             "tie_word_embeddings",
-            getattr(model.args, "tie_word_embeddings", not hasattr(model, "lm_head")),
+            getattr(text_args, "tie_word_embeddings", not hasattr(model, "lm_head")),
+        )
+        inner = model.model
+        embed = getattr(inner, "embed_tokens", None) or getattr(
+            getattr(inner, "language_model", None), "embed_tokens", None
         )
         logits = (
-            model.model.embed_tokens.as_linear(hidden)
+            embed.as_linear(hidden)
             if tied
             else model.lm_head(hidden)
         )
