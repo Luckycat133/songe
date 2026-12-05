@@ -56,6 +56,14 @@ def test_reminder_blocks_are_removed_separately_and_unclosed_one_is_not_feedback
     assert rules.rule_sentence("<system-reminder>Do NOT call any tools.") is None
 
 
+def test_unclosed_reminder_at_start_keeps_following_rule():
+    body = "<system-reminder>Do NOT call any tools.\nAlways run tests before committing changes."
+    assert rules.rule_sentence(body) == "Always run tests before committing changes."
+    items = timeline.build([exchange(1, "Inspect the project."), exchange(2, body)])
+    assert items[2] == {"kind": "user", "content": "Always run tests before committing changes."}
+    assert rules.stated_rules(items) == [(2, "Always run tests before committing changes.")]
+
+
 @pytest.mark.parametrize("body", ["Do NOT call any tools.", '"Always run tests before committing changes."'])
 def test_direct_user_rules_and_opencode_quoted_messages_still_work(body):
     expected = body.strip('"')

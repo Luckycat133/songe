@@ -208,7 +208,11 @@ CONDITIONAL = re.compile(r"^(please\s+)?(when|whenever|if)\b[^,.;]{3,80},\s*(ple
 
 # Claude Code adds these messages in the user role while compacting context.
 # They are context supplied by the harness, not standing user preferences.
-SYSTEM_REMINDER = re.compile(r"<system-reminder\b[^>]*>.*?(?:</system-reminder\s*>|\Z)", re.I | re.S)
+# Only closed blocks are stripped: an unclosed opener must not swallow the
+# rest of the message, and a reminder is treated as harness context only when
+# it stands at the very start of the message (to end of its line).
+SYSTEM_REMINDER_BLOCK = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder\s*>", re.I | re.S)
+UNCLOSURE_REMINDER_AT_START = re.compile(r"^<system-reminder\b[^>]*>[^\n]*", re.I)
 CLAUDE_SUMMARY = "This session is being continued from a previous conversation"
 CLAUDE_COMPACT_PREFIX = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
 CLAUDE_COMPACT_TASK = "Your task is to create a detailed summary of the conversation so far"
@@ -216,7 +220,10 @@ CLAUDE_COMPACT_TASK = "Your task is to create a detailed summary of the conversa
 
 def user_text(text):
     """Remove harness reminders while retaining the user's surrounding text."""
-    return SYSTEM_REMINDER.sub("", str(text or "")).strip()
+    body = str(text or "")
+    body = SYSTEM_REMINDER_BLOCK.sub("", body)
+    body = UNCLOSURE_REMINDER_AT_START.sub("", body)
+    return body.strip()
 
 
 def summary_context(text):
