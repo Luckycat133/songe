@@ -529,7 +529,7 @@ def record_memory_stop(store, sample, *, calibration=False, nights_before=None):
     if calibration:
         from .storage import write_json
 
-        saved = store.get("calibration", {}) | {"memory_stop": record}
+        saved = (store.get("calibration") or {}) | {"memory_stop": record}
         store.set("calibration", saved)
         path = store.root / "calibration.json"
         data = (
