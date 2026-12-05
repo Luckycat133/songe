@@ -136,6 +136,12 @@ class Backend:
     def _text_model(self):
         return getattr(self.model, "language_model", self.model)
 
+    def _hidden_model(self):
+        inner = self._text_model().model
+        if not callable(inner) and callable(getattr(inner, "language_model", None)):
+            return inner.language_model
+        return inner
+
     def prefix_state(self, ids):
         """Read ids with no gradient, in chunks; keep only the model state.
 
@@ -153,7 +159,7 @@ class Backend:
         try:
             for start in range(0, len(ids), self.config.teacher_chunk):
                 self.check()
-                self._text_model().model(
+                self._hidden_model()(
                     self.mx.array([ids[start : start + self.config.teacher_chunk]]),
                     cache=cache,
                 )
@@ -201,7 +207,7 @@ class Backend:
         return out
 
     def hidden(self, ids):
-        return self._text_model().model(self.mx.array([ids]))
+        return self._hidden_model()(self.mx.array([ids]))
 
     def teacher_hidden(self, prompt, y, teacher=None):
         """Frozen, cached prefill; keep hidden states only for response positions.
@@ -222,7 +228,7 @@ class Backend:
             for start in range(0, len(ids), self.config.teacher_chunk):
                 self.check()
                 end = min(len(ids), start + self.config.teacher_chunk)
-                hidden = self._text_model().model(
+                hidden = self._hidden_model()(
                     mx.array([ids[start:end]]), cache=cache
                 )
                 mx.eval(hidden, [c.state for c in cache])
@@ -240,14 +246,15 @@ class Backend:
 
     def head(self, hidden):
         model = self._text_model()
+        text_args = getattr(model.args, "text", model.args)
         # All supported families use a tied embedding or an explicit lm_head.
         tied = getattr(
             model,
             "tie_word_embeddings",
-            getattr(model.args, "tie_word_embeddings", not hasattr(model, "lm_head")),
+            getattr(text_args, "tie_word_embeddings", not hasattr(model, "lm_head")),
         )
         logits = (
-            model.model.embed_tokens.as_linear(hidden)
+            self._hidden_model().embed_tokens.as_linear(hidden)
             if tied
             else model.lm_head(hidden)
         )
@@ -507,7 +514,7 @@ class Backend:
         def hidden():
             ids = mx.array([tail + y[:-1]])
             cache = self.frozen(state) if state is not None else None
-            return self._text_model().model(ids, cache=cache)[:, positions]
+            return self._hidden_model()(ids, cache=cache)[:, positions]
 
         def head_divergence(hidden, teacher):
             return divergence(

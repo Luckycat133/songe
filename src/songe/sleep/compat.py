@@ -23,19 +23,27 @@ _applied = set()
 
 
 def _gated_delta():
-    module = sys.modules.get("mlx_lm.models.gated_delta")
-    if module is None or not hasattr(mx.fast, "gated_delta_update"):
+    if not hasattr(mx.fast, "gated_delta_update"):
         return False
-    if getattr(module.gated_delta_ops, "__songe__", False):
-        return True
+    patched = False
+    for name in ("mlx_lm.models.gated_delta", "mlx_lm.layers.recurrent"):
+        module = sys.modules.get(name)
+        if module is None or not hasattr(module, "gated_delta_ops"):
+            continue
+        if getattr(module.gated_delta_ops, "__songe__", False):
+            patched = True
+            continue
 
-    def gated_delta_ops(q, k, v, g, beta, state=None, mask=None):
-        y, final_state = mx.fast.gated_delta_update(q, k, v, g, beta, state, mask)[:2]
-        return y, final_state
+        def gated_delta_ops(q, k, v, g, beta, state=None, mask=None):
+            y, final_state = mx.fast.gated_delta_update(
+                q, k, v, g, beta, state, mask
+            )[:2]
+            return y, final_state
 
-    gated_delta_ops.__songe__ = True
-    module.gated_delta_ops = gated_delta_ops
-    return True
+        gated_delta_ops.__songe__ = True
+        module.gated_delta_ops = gated_delta_ops
+        patched = True
+    return patched
 
 
 def sdpa_with_sinks(queries, keys, values, scale, mask, sinks):
@@ -75,7 +83,10 @@ def sdpa_with_sinks(queries, keys, values, scale, mask, sinks):
 def _sinks():
     patched = False
     for name, module in list(sys.modules.items()):
-        if not name.startswith("mlx_lm.models.") or module is None:
+        if (
+            not name.startswith(("mlx_lm.models.", "mlx_lm.layers."))
+            or module is None
+        ):
             continue
         original = getattr(module, "scaled_dot_product_attention", None)
         if original is None or getattr(original, "__songe__", False):

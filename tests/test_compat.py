@@ -74,8 +74,35 @@ def test_patches_only_touch_loaded_modules(monkeypatch):
     assert fake.scaled_dot_product_attention is patched
 
 
+def test_patches_cover_mlx_lm_layers_layout(monkeypatch):
+    calls = []
+
+    def original_sdpa(queries, keys, values, cache, scale, mask, sinks=None):
+        calls.append(sinks is None)
+        return queries
+
+    fake_attn = types.ModuleType("mlx_lm.layers.attention")
+    fake_attn.scaled_dot_product_attention = original_sdpa
+    monkeypatch.setitem(sys.modules, "mlx_lm.layers.attention", fake_attn)
+
+    fake_rec = types.ModuleType("mlx_lm.layers.recurrent")
+    fake_rec.gated_delta_ops = lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, "mlx_lm.layers.recurrent", fake_rec)
+
+    compat.apply()
+
+    q, k, v, sinks = tensors()
+    out = fake_attn.scaled_dot_product_attention(q, k, v, None, 0.125, "causal", sinks)
+    assert not calls and out.shape == q.shape
+    if hasattr(mx.fast, "gated_delta_update"):
+        assert getattr(fake_rec.gated_delta_ops, "__songe__", False) is True
+
+
 def test_gated_delta_patch_matches_reference():
-    gated_delta = pytest.importorskip("mlx_lm.models.gated_delta")
+    try:
+        import mlx_lm.layers.recurrent as gated_delta
+    except ImportError:
+        gated_delta = pytest.importorskip("mlx_lm.models.gated_delta")
     if not hasattr(mx.fast, "gated_delta_update"):
         pytest.skip("MLX without the gated delta primitive")
     reference = gated_delta.gated_delta_ops
