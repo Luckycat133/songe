@@ -3031,7 +3031,10 @@ class ModelScheduler(Scheduler):
         restart = getattr(self.upstream, "restart", None)
         if not (owns and owns()) and version and restart:
             if self.installation_store.get("paused", False):
-                return url, served
+                # The user's server no longer answers while paused; route
+                # Songe's own calls to its own copy, same as when it does
+                # not answer (below), instead of a dead endpoint.
+                return config.upstream_url, served
             await restart(version)
         logger.info("own_calls_on_songe_server %s: %s does not answer", identifier, source)
         return config.upstream_url, served

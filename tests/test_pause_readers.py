@@ -118,7 +118,8 @@ class PauseTests(unittest.IsolatedAsyncioTestCase):
             return False
 
         with patch.object(schedule, "answers", answers):
-            await s.own_calls_endpoint({"id": "base"}, "model")
+            url, served = await s.own_calls_endpoint({"id": "base"}, "model")
+        self.assertEqual(url, "http://owned/v1")
         restart.assert_not_called()
 
     async def control(self, store, scheduler, action):
@@ -155,7 +156,12 @@ class PauseTests(unittest.IsolatedAsyncioTestCase):
             response = await self.control(store, s, "pause")
             self.assertEqual(response.status_code, 200)
             await asyncio.sleep(0)
-            self.assertTrue(all(t.cancelled() for t in background))
+            # Only the owned background reading and review are cancelled; a
+            # pressed Dream (dream_task) is left alone — it stops itself on
+            # the next paused check instead of vanishing without a note.
+            self.assertTrue(background[0].cancelled())
+            self.assertTrue(background[1].cancelled())
+            self.assertFalse(background[2].cancelled())
             self.assertFalse(foreground.done())
             self.assertEqual(s.in_flight, {"live": 1})
             self.assertEqual(s.last_traffic, 123)
