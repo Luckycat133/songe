@@ -8,13 +8,26 @@ key (the caller turns cloud learning off rather than keep a broken key on).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 
 import httpx
 
-TIMEOUT = httpx.Timeout(120, connect=10)
+TIMEOUT = httpx.Timeout(240, connect=10)
 # Tests replace this with an httpx.MockTransport; nothing here may reach a
 # real provider from the test suite.
 TRANSPORT = None
+
+
+def _timeout():
+    raw = os.environ.get("SONGE_CLOUD_TIMEOUT")
+    if raw:
+        try:
+            seconds = float(raw)
+            if seconds > 0:
+                return httpx.Timeout(seconds, connect=10)
+        except ValueError:
+            pass
+    return TIMEOUT
 
 
 class CloudError(Exception):
@@ -40,7 +53,7 @@ class Reply:
 
 
 def http():
-    return httpx.Client(timeout=TIMEOUT, transport=TRANSPORT, follow_redirects=False)
+    return httpx.Client(timeout=_timeout(), transport=TRANSPORT, follow_redirects=False)
 
 
 def _headers(provider, key):
