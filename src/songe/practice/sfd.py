@@ -257,21 +257,53 @@ async def hybrid(reader, messages, tools, answer):
     return drafted(draft, tools), k / len(ids)
 
 
+def _strip_reference(note: str) -> str:
+    marker = "\n\nA reference response for this situation, written by a stronger model:\n"
+    idx = (note or "").find(marker)
+    return note[:idx] if idx >= 0 else (note or "")
+
+
+def apply_cloud_answer(row, answer, intended=None):
+    """Attach a cloud teacher's direct reference answer onto `row` without local rewrite."""
+    from .walk import is_the_step
+
+    text = readable(answer.get("say"), answer.get("tool_calls"))
+    if not text:
+        return False
+    row["sfd"] = {"version": "cloud", "text": text}
+    if intended is not None:
+        normalized = {
+            "content": answer.get("say") or "",
+            "tool_calls": [
+                {"name": name, "arguments": args}
+                for name, args in calls_of(answer.get("tool_calls"))
+            ],
+        }
+        if not is_the_step(normalized, intended):
+            row["sfd"]["dropped"] = "not at the step"
+            return False
+    row["teacher_note"] = _strip_reference(row.get("teacher_note") or "") + REFERENCE.format(answer=text)
+    return True
+
+
 async def attach(store, reader, row, lesson, state):
-    """Add the reference to a kept agent scene's teacher note. state: this
-    practice's {"on": bool}, set off once the cloud is unavailable. Returns
-    whether the scene got one."""
-    from ..sleep.prompts import practice_messages
+    """Add the cloud teacher's direct reference to a kept agent scene's teacher
+    note (skipping local-model rewrite so concrete paths/commands aren't
+    degraded). state: this practice's {"on": bool}, set off once the cloud is
+    unavailable. Returns whether the scene got one."""
     from .frame import at_step
-    from .walk import due, is_the_step
+    from .walk import due
 
     if not state.get("on"):
         return False
     context = at_step(row)
     tools = row.get("tools") or []
-    intended = ((row.get("scene") or {}).get("right_steps") or [{}])[-1]
+    scene = row.get("scene") or {}
+    right_steps = scene.get("right_steps") or []
+    intended = right_steps[-1] if right_steps else None
+    step_due = due(intended) if intended is not None else str(scene.get("right_action") or "").strip()
     try:
-        answer = await asyncio.to_thread(cloud_answer, store, context, tools, lesson, due(intended))
+        answer = await asyncio.to_thread(cloud_answer, store, context, tools, lesson, step_due)
     except cloud.Unavailable as exc:
         logger.info("sfd_off %s", exc.reason)
         state["on"] = False
@@ -281,30 +313,4 @@ async def attach(store, reader, row, lesson, state):
         return False
     if not (answer["say"] or answer["tool_calls"]):
         return False
-    messages = practice_messages(context, row["teacher_note"], tools=True)
-    draft, version, share = readable(answer["say"], answer["tool_calls"]), "rewrite", None
-    if getattr(reader, "server", "") == "vllm":
-        try:
-            found = await hybrid(reader, messages, tools, answer)
-            if found:
-                (draft, share), version = found, "handoff"
-        except Exception as exc:  # noqa: BLE001 - rewrite-only instead
-            logger.info("sfd_handoff_failed %s: %s", row.get("id"), exc)
-    try:
-        again = await reader.reply(with_user(messages, REWRITE.format(draft=draft)), max_tokens=REWRITE_TOKENS,
-                                   think=False, tools=tools)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("sfd_rewrite_failed %s: %s", row.get("id"), exc)
-        return False
-    text = readable(again.get("content"), again.get("tool_calls"))
-    if not text:
-        return False
-    row["sfd"] = {"version": version, "text": text} | ({"kept_share": round(share, 3)} if share is not None else {})
-    if not is_the_step(again, intended):
-        # A reference that looks around instead (a git status where the
-        # lesson is about the commit) pulls the teacher away from the step
-        # (live, Qwen3.8-27B: 1 rewrite in 3).
-        row["sfd"]["dropped"] = "not at the step"
-        return False
-    row["teacher_note"] = row["teacher_note"] + REFERENCE.format(answer=text)
-    return True
+    return apply_cloud_answer(row, answer, intended=intended)

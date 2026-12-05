@@ -265,7 +265,7 @@ def counts(store):
     kept = sum(n for k, _, n in rows if k)
     dropped_by = {d: n for k, d, n in rows if not k and d}
     return {"written": written, "kept": kept, "dropped": written - kept, "dropped_by": dropped_by,
-            "sfd": sum(n for k, n in sfd.items() if k in ("handoff", "rewrite")), "sfd_by": sfd}
+            "sfd": sum(n for k, n in sfd.items() if k in ("handoff", "rewrite", "cloud")), "sfd_by": sfd}
 
 
 def save(store, row):
