@@ -114,3 +114,36 @@ def test_mlx_optimizer_accepts_float_schedule_past_warmup():
     params = {"w": mx.ones((2,))}
     optimizer.update(params, {"w": mx.ones((2,), dtype=mx.bfloat16)})
     mx.eval(params)
+
+
+def test_qwen4_exp_compat_stops_gradient_on_integer_indices(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from songe.sleep import compat
+
+    stopped = []
+    fake_mx = SimpleNamespace(
+        stop_gradient=lambda v: (stopped.append(v), ("stopped", v))[1]
+    )
+    monkeypatch.setattr(compat, "mx", fake_mx)
+
+    class FakeNGram:
+        def __call__(self, ids, cache=None):
+            return ("ngram", ids, cache)
+
+    class FakeQSA:
+        def __call__(self, x, cache=None, positions=None):
+            return ("tok", "valid") if x is not None else None
+
+    fake_mod = ModuleType("mlx_lm.models.qwen4_exp.layers")
+    fake_mod.NGramEmbedding = FakeNGram
+    fake_mod.QSAIndexer = FakeQSA
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.qwen4_exp.layers", fake_mod)
+
+    assert compat._qwen4_exp() is True
+    assert FakeNGram()("ids-val", "c") == ("ngram", ("stopped", "ids-val"), "c")
+    assert FakeQSA()("x") == (("stopped", "tok"), ("stopped", "valid"))
+    assert FakeQSA()(None) is None
+    assert compat._qwen4_exp() is False
+
