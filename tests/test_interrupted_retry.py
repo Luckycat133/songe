@@ -75,6 +75,14 @@ async def test_interrupted_rewind_waits_for_the_normal_preflight(
     interrupted_rewind, monkeypatch
 ):
     scheduler, store, learner, _ = interrupted_rewind
+    learner.set(
+        "dream_stopped",
+        {"kind": "deep", "at": time.time(), "reason": "training"},
+    )
+    learner.set(
+        "memory_wait",
+        {"at": time.time(), "try": 1, "tries": 3, "retry_after": 60},
+    )
     before = deepcopy(learner.nights())
     probes = schedule.Probes(
         available=True, thermal=0, total_gb=64, free_gb=1,
@@ -89,7 +97,35 @@ async def test_interrupted_rewind_waits_for_the_normal_preflight(
     assert "already running" not in reply["message"]
     assert store.get("requested_sleep") is not True
     assert store.get("requested_model") is None
+    assert learner.get("dream_stopped") is not None
+    assert learner.get("memory_wait") is not None
     assert learner.nights() == before
+    scheduler.read_now.assert_not_awaited()
+
+
+@pytest.mark.parametrize("phase", ["select", "score"])
+async def test_interrupted_select_and_score_phases_can_also_be_retried(
+    interrupted_rewind, phase
+):
+    scheduler, store, learner, night = interrupted_rewind
+    learner.night(night, status="interrupted", phase=phase)
+    learner.set(
+        "dream_stopped",
+        {"kind": "deep", "at": time.time(), "reason": "training"},
+    )
+    learner.set(
+        "memory_wait",
+        {"at": time.time(), "try": 1, "tries": 3, "retry_after": 60},
+    )
+
+    reply = await scheduler.dream("other")
+
+    assert reply["started"] is True
+    assert reply["message"] == "Deep Dream retry requested · continuing the saved Night"
+    assert store.get("requested_model") == "other"
+    assert store.get("requested_sleep") is True
+    assert learner.get("dream_stopped") is None
+    assert learner.get("memory_wait") is None
     scheduler.read_now.assert_not_awaited()
 
 
