@@ -331,6 +331,82 @@ def test_worker_admits_gate_heldout_and_drift_only_after_training():
     assert admit_heldout_pos > trained_pos
 
 
+def test_owned_splash_ensure_skips_memory_admit_for_foreground_serving(monkeypatch, tmp_path):
+    import asyncio
+    import json
+    import socket
+
+    import songe.memory as songe_memory
+    from songe.dual_engine import OwnedSplash
+    from songe.upstream import protection, supervisor
+
+    admit_calls = []
+    guard_calls = []
+    monkeypatch.setattr(protection, "admit", lambda *a, **kw: admit_calls.append(a))
+    monkeypatch.setattr(protection, "load_seconds", lambda *a, **kw: 10.0)
+    monkeypatch.setattr(songe_memory, "guard", lambda *a, **kw: guard_calls.append(a))
+    monkeypatch.setattr(supervisor, "owns_endpoint", lambda *a, **kw: True)
+
+    class FakeStdin:
+        def write(self, data):
+            pass
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    class FakeStdout:
+        async def readline(self):
+            return json.dumps({"pid": 99999, "create_time": 1234.5}).encode() + b"\n"
+
+    class FakeProc:
+        pid = 99999
+        returncode = None
+        stdin = FakeStdin()
+        stdout = FakeStdout()
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "ready": True,
+                "instance": {"id": "i1", "model": "splash/qwen4-35b-a3b"},
+                "memory_plan": {"model": {"model_name": str(tmp_path)}},
+            }
+
+    class FakeClient:
+        async def get(self, url, timeout=5):
+            return FakeResp()
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    cfg = SimpleNamespace(upstream_timeout=5.0, guard_grace_seconds=1.0)
+    splash = OwnedSplash(cfg, tmp_path, "/usr/bin/true", FakeClient())
+    binding = {
+        "model": "splash/qwen4-35b-a3b",
+        "artifact": str(tmp_path),
+        "draft": str(tmp_path),
+        "port": port,
+        "persistent_cache": False,
+    }
+    asyncio.run(splash.ensure(binding, serving=True))
+    assert admit_calls == []
+    assert guard_calls == []
+    assert splash.guard_task is None
+    assert splash.binding == binding
+
+
 
 
 

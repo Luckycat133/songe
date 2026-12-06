@@ -275,7 +275,7 @@ class OwnedSplash:
             command += ["--weights", "original"]
         return command
 
-    async def ensure(self, binding):
+    async def ensure(self, binding, *, serving=True):
         from .memory import guard, owned_command, process_options
         from .platform import current
         from .upstream.protection import admit, weight_bytes, load_seconds
@@ -291,8 +291,14 @@ class OwnedSplash:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", binding["port"]))
         platform = current()
-        required = await asyncio.to_thread(lambda: weight_bytes(binding["artifact"]) + weight_bytes(binding["draft"]))
-        baseline = await asyncio.to_thread(admit, platform, required)
+        # Match upstream.protection: a load the user's own foreground chat
+        # request needs is never refused with 502 MemoryPressure or cancelled
+        # midway by a background memory guard (macOS reclaims purgeable/inactive
+        # cache lazily as Splash maps weights).
+        baseline = None
+        if not serving:
+            required = await asyncio.to_thread(lambda: weight_bytes(binding["artifact"]) + weight_bytes(binding["draft"]))
+            baseline = await asyncio.to_thread(admit, platform, required)
         command = self._command(binding)
         self.finished = threading.Event()
         # A pre-exec handshake closes the spawn→identity cancellation gap.
@@ -313,8 +319,9 @@ class OwnedSplash:
             if (identity.get("pid") != self.process.pid or type(identity.get("create_time")) not in (float, int)):
                 raise RuntimeError("Private launcher did not attest its owned group identity")
             self.birth = identity["create_time"]
-            self.guard_task = asyncio.create_task(asyncio.to_thread(
-                guard, self.process, platform, stop=self.finished, baseline=baseline))
+            if not serving:
+                self.guard_task = asyncio.create_task(asyncio.to_thread(
+                    guard, self.process, platform, stop=self.finished, baseline=baseline))
             self.process.stdin.write(b"1")
             self.granted = True
             await self.process.stdin.drain()
