@@ -373,8 +373,9 @@ CONSOLIDATE = """These are lessons a coding assistant learned from one user's fe
 Write the short list of instructions to keep in its system prompt for every future task with this user.
 - Merge lessons that mean the same thing into one instruction (list every number it came from).
 - Leave out lessons that only fit one particular kind of task, game, project or file (for example how to play a guessing game, or a fix in one file).
+- Reject any harness, compaction, or system-prompt artifact (such as "Do NOT call any tools." or "Respond with TEXT ONLY") and any instruction that disables tool use or breaks normal agent operation.
 - Keep standing preferences of the user and facts about the tools.
-- When the user stated a rule, keep it as a direct rule in their terms, with their "always" or "never" (for example "Use pnpm for packages, never npm."). Do not soften it into advice to check or confirm.
+- When the user stated a genuine standing rule, keep it as a direct rule in their terms, with their "always" or "never" (for example "Use pnpm for packages, never npm."). Do not soften it into advice to check or confirm.
 - Write each instruction as one short imperative sentence of at most 15 words. Do not start with "Always verify". No file names, values or examples.
 - At most {limit} instructions, most important first. If none qualify, return an empty list.
 Answer with JSON only."""
@@ -406,15 +407,54 @@ ECHO = re.compile(r"\blessons?\b|\b(merge|combine)\b|\b\d+\s*,\s*\d+", re.I)
 CANDIDATES = 3  # candidates given to consolidation, per lesson kept
 
 
-async def consolidate(reader, clusters, limit):
-    """The served model merges same-meaning lessons, drops task-specific ones
-    and shortens the rest: [{"text", "signals"}], or None when its answer is
-    unusable (the caller falls back to the clusters as they are)."""
-    rules = [{"text": c["text"], "signals": c["signals"], "rule": True} for c in clusters if c.get("rule")]
-    clusters = [c for c in clusters if not c.get("rule")]
-    if not clusters:
+class CloudQuickReader:
+    """Use the configured frontier cloud model to review and consolidate Quick Dream lessons."""
+
+    def __init__(self, store):
+        self.store = store
+
+    async def ask(self, prompt, schema, name, *, temperature=0, max_tokens=1500):
+        import asyncio
+
+        from . import cloud
+        from .reading.client import parse
+
+        try:
+            reply = await asyncio.to_thread(
+                cloud.complete,
+                self.store,
+                [{"role": "user", "content": prompt}],
+                purpose=f"quick_{name}",
+                max_tokens=max(max_tokens, 2048),
+                temperature=temperature,
+            )
+        except cloud.Unavailable:
+            return None
+        return parse(reply.text)
+
+    async def close(self):
+        return None
+
+
+async def consolidate(reader, clusters, limit, *, review_rules=False):
+    """Merge same-meaning lessons, drop task-specific or harmful artifacts,
+    and shorten the rest: [{"text", "signals"}], or None when the answer is
+    unusable (the caller falls back to the clusters as they are).
+
+    When review_rules=True (used with a frontier cloud reviewer), stated rules
+    are reviewed alongside inferred lessons instead of bypassing review."""
+    if review_rules:
+        rules = []
+        target = list(clusters)
+    else:
+        rules = [{"text": c["text"], "signals": c["signals"], "rule": True} for c in clusters if c.get("rule")]
+        target = [c for c in clusters if not c.get("rule")]
+    if not target:
         return rules  # the user's own rules are kept as they are, not rewritten
-    numbered = "\n".join(f"{i + 1}. {c['text'][:LESSON_CHARS]}" for i, c in enumerate(clusters))
+    numbered = "\n".join(
+        f"{i + 1}. {'[stated rule] ' if review_rules and c.get('rule') else ''}{c['text'][:LESSON_CHARS]}"
+        for i, c in enumerate(target)
+    )
     answer = await reader.ask(
         CONSOLIDATE.format(lessons=numbered, limit=limit), CONSOLIDATE_SCHEMA, "consolidate",
         max_tokens=1500,
@@ -425,11 +465,15 @@ async def consolidate(reader, clusters, limit):
     merged = []
     for item in items[:limit]:
         text = str(item.get("text") or "").strip().strip("-• ").strip()
-        sources = [n - 1 for n in item.get("from") or [] if isinstance(n, int) and 0 < n <= len(clusters)]
+        sources = [n - 1 for n in item.get("from") or [] if isinstance(n, int) and 0 < n <= len(target)]
         if not text or not sources or len(text) > 200 or ECHO.search(text):
             continue  # empty, unsourced, or the instruction echoed back
-        signals = [sid for n in dict.fromkeys(sources) for sid in clusters[n]["signals"]]
-        merged.append({"text": text, "signals": signals})
+        unique_sources = list(dict.fromkeys(sources))
+        signals = [sid for n in unique_sources for sid in target[n]["signals"]]
+        entry = {"text": text, "signals": signals}
+        if review_rules and any(target[n].get("rule") for n in unique_sources):
+            entry["rule"] = True
+        merged.append(entry)
     return rules + merged
 
 

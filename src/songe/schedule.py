@@ -3812,17 +3812,23 @@ class ModelScheduler(Scheduler):
         return reader
 
     async def quick_dream(self, model, *, idle=False, reader=None):
-        """Publish one learner's prompt lessons (quick.py): the served model
-        consolidates the candidates (merges same-meaning ones, drops
-        task-specific ones, shortens them); its candidates as they are if that
-        answer is unusable. Idle: only when signals changed since the last
-        Quick Dream. Waits (None) when the learner's model is not loaded."""
-        from . import quick
+        """Publish one learner's prompt lessons (quick.py): when frontier
+        cloud distillation is available, the cloud model reviews and
+        consolidates all candidates (including stated rules) before they enter
+        the prompt; otherwise falls back to config.quick_consolidate with the
+        served model or tidied candidates. Idle: only when signals changed
+        since the last Quick Dream."""
+        from . import cloud, quick
         from .reading.client import Stopped
 
         learner = self.installation_store.scoped(model)
+        use_cloud = bool(await asyncio.to_thread(cloud.available, self.installation_store))
         dual = getattr(self, "dual_engine", None)
-        if dual and not await dual.prepare_reader(model, await asyncio.to_thread(learner.version), quick=True):
+        if (
+            not use_cloud
+            and dual
+            and not await dual.prepare_reader(model, await asyncio.to_thread(learner.version), quick=True)
+        ):
             return None
         seen = await asyncio.to_thread(self.signals_seen, learner)
         if learner.get("quick_seen") == seen:
@@ -3831,12 +3837,17 @@ class ModelScheduler(Scheduler):
             learner.set("quick_checked", {"at": time.time(), "nothing_new": True})
             return None
         config = self.config_for(model)
-        # Only consolidation needs the served model; without it Quick Dream
-        # is Songe's own selection and runs whether or not the model is loaded.
-        own = reader is None and config.quick_consolidate
-        if config.quick_consolidate:
-            reader = reader or await self.reader_for(model, quick=True)
-            if reader is None:
+        # Cloud review runs without loading the local model; local consolidation
+        # needs the served model only when quick_consolidate is enabled.
+        consolidate_on = use_cloud or config.quick_consolidate
+        own = False
+        review_reader = None
+        if use_cloud:
+            review_reader = quick.CloudQuickReader(self.installation_store)
+        elif config.quick_consolidate:
+            own = reader is None
+            review_reader = reader or await self.reader_for(model, quick=True)
+            if review_reader is None:
                 return None
         try:
             clusters = await asyncio.to_thread(
@@ -3850,18 +3861,39 @@ class ModelScheduler(Scheduler):
                 # live run Granite 4.2 3B answered "general, not covered" for
                 # every lesson, so it cost calls and changed nothing.
                 merged = (
-                    await quick.consolidate(reader, fresh, config.prompt_lessons)
-                    if fresh and config.quick_consolidate
+                    await quick.consolidate(
+                        review_reader,
+                        fresh,
+                        config.prompt_lessons,
+                        review_rules=use_cloud,
+                    )
+                    if fresh and consolidate_on and review_reader is not None
                     else None  # the clusters' own text (tidied)
                 )
+                if merged is None and use_cloud and fresh:
+                    if config.quick_consolidate:
+                        local_reader = reader or await self.reader_for(model, quick=True)
+                        if local_reader is not None:
+                            try:
+                                merged = await quick.consolidate(
+                                    local_reader, fresh, config.prompt_lessons
+                                )
+                            finally:
+                                if reader is None:
+                                    await local_reader.close()
+                    if merged is None:
+                        # Fail closed: do not publish unreviewed lessons when
+                        # cloud review failed temporarily (e.g. 429/timeout).
+                        logger.warning("quick_cloud_review_deferred %s", model)
+                        return None
             except Stopped:
                 return None  # The user came back; the next quiet time finishes it.
             except Exception as exc:  # Consolidation failed: candidates as they are.
                 logger.warning("quick_consolidate_failed %s: %s", model, exc)
                 merged = None
         finally:
-            if own:
-                await reader.close()
+            if own and review_reader is not None:
+                await review_reader.close()
         before_block = quick.block(quick.active(learner))
         result = await asyncio.to_thread(
             quick.quick_dream, learner, config, None, fresh if merged is None else merged, kept
