@@ -1123,3 +1123,17 @@ async def test_examples_of_a_thinking_model_are_asked_without_its_reasoning(serv
     assert all(body["reasoning_effort"] == "none" for body in sent)
     switch = server in {"mlx", "llamacpp", "vllm"}
     assert all(("chat_template_kwargs" in body) == switch for body in sent)
+
+
+def test_words_and_similar_reuse_cached_normalization():
+    quick._tokens_cached.cache_clear()
+    quick._words_frozen.cache_clear()
+    a = "Always keep responses concise and direct."
+    b = "Always keep responses concise."
+    first = quick.words(a)
+    first.add("mutated")
+    assert "mutated" not in quick.words(a)
+    assert quick.similar(a, b) is True
+    assert quick.similar(a, b) is True
+    assert quick._words_frozen.cache_info().hits >= 3
+
