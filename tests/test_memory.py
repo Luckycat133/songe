@@ -139,3 +139,20 @@ def test_vram_is_checked_before_start_with_measured_numbers(monkeypatch):
         MemoryPressure, match="VRAM fixture GPU: available=0 bytes, total=500 bytes"
     ):
         guarded_run(["unused"], platform=platform)
+
+
+def test_record_memory_stop_handles_null_calibration_state(tmp_path):
+    from songe.log import Store
+    from songe.memory import Snapshot, record_memory_stop
+
+    store = Store(tmp_path)
+    store.set("calibration", None)
+    sample = MemoryPressure(
+        Snapshot(1000, 100, "critical"),
+        {"rule": "critical_pressure"},
+    )
+    record_memory_stop(store, sample, calibration=True)
+    saved = store.get("calibration")
+    assert isinstance(saved, dict)
+    assert saved["memory_stop"]["stop_reason"]["rule"] == "critical_pressure"
+
