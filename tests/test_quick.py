@@ -1147,10 +1147,11 @@ async def test_consolidate_review_rules_drops_poisoned_rule_and_preserves_valid_
     reader = FakeReader(
         {
             "lessons": [
+                123,
                 {
                     "text": "Always use pnpm here, never npm.",
                     "from": [order.index("good1") + 1],
-                }
+                },
             ]
         }
     )

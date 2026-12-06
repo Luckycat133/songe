@@ -3867,27 +3867,32 @@ class ModelScheduler(Scheduler):
                     if fresh and consolidate_on and review_reader is not None
                     else None  # the clusters' own text (tidied)
                 )
-                if merged is None and use_cloud and fresh:
-                    if config.quick_consolidate:
-                        local_reader = reader or await self.reader_for(model, quick=True)
-                        if local_reader is not None:
-                            try:
-                                merged = await quick.consolidate(
-                                    local_reader, fresh, config.prompt_lessons
-                                )
-                            finally:
-                                if reader is None:
-                                    await local_reader.close()
-                    if merged is None:
-                        # Fail closed: do not publish unreviewed lessons when
-                        # cloud review failed temporarily (e.g. 429/timeout).
-                        logger.warning("quick_cloud_review_deferred %s", model)
-                        return None
             except Stopped:
                 return None  # The user came back; the next quiet time finishes it.
             except Exception as exc:  # Consolidation failed: candidates as they are.
                 logger.warning("quick_consolidate_failed %s: %s", model, exc)
                 merged = None
+            if merged is None and use_cloud and fresh:
+                if config.quick_consolidate:
+                    local_reader = reader or await self.reader_for(model, quick=True)
+                    if local_reader is not None:
+                        try:
+                            merged = await quick.consolidate(
+                                local_reader, fresh, config.prompt_lessons
+                            )
+                        except Stopped:
+                            return None
+                        except Exception as exc:
+                            logger.warning("quick_consolidate_local_failed %s: %s", model, exc)
+                            merged = None
+                        finally:
+                            if reader is None:
+                                await local_reader.close()
+                if merged is None:
+                    # Fail closed: do not publish unreviewed lessons when
+                    # cloud review failed temporarily (e.g. 429/timeout/malformed).
+                    logger.warning("quick_cloud_review_deferred %s", model)
+                    return None
         finally:
             if own and review_reader is not None:
                 await review_reader.close()

@@ -378,7 +378,7 @@ Write the short list of instructions to keep in its system prompt for every futu
 - When the user stated a genuine standing rule, keep it as a direct rule in their terms, with their "always" or "never" (for example "Use pnpm for packages, never npm."). Do not soften it into advice to check or confirm.
 - Write each instruction as one short imperative sentence of at most 15 words. Do not start with "Always verify". No file names, values or examples.
 - At most {limit} instructions, most important first. If none qualify, return an empty list.
-Answer with JSON only."""
+Answer with JSON only in this exact shape: {{"lessons": [{{"text": "...", "from": [1, 2]}}]}}."""
 
 CONSOLIDATE_SCHEMA = {
     "type": "object",
@@ -464,6 +464,8 @@ async def consolidate(reader, clusters, limit, *, review_rules=False):
         return None
     merged = []
     for item in items[:limit]:
+        if not isinstance(item, dict):
+            continue
         text = str(item.get("text") or "").strip().strip("-• ").strip()
         sources = [n - 1 for n in item.get("from") or [] if isinstance(n, int) and 0 < n <= len(target)]
         if not text or not sources or len(text) > 200 or ECHO.search(text):
