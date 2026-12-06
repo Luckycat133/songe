@@ -3058,7 +3058,7 @@ class ModelScheduler(Scheduler):
     async def review_replies(self, *, force=False):
         """Idle gaps first read new user replies with the loaded model.
         Returns how many it read."""
-        if self.installation_store.get("paused", False):
+        if not force and self.installation_store.get("paused", False):
             return 0
         if getattr(self.installation_config, "learning", "") == "dreams":
             return 0  # Dreams read whole sessions instead (read_sessions).
@@ -3095,7 +3095,6 @@ class ModelScheduler(Scheduler):
                         self.last_traffic == traffic
                         and not self.process
                         and not any(self.in_flight.values())
-                        and not self.installation_store.get("paused", False)
                     ),
                 )
             )
@@ -3193,7 +3192,7 @@ class ModelScheduler(Scheduler):
         reading (a Deep Dream's reading does too, before it writes practice).
         Never loads a model; a learner whose model is not loaded
         waits. Returns how many sessions were read and scenes written."""
-        if self.installation_store.get("paused", False):
+        if not force and self.installation_store.get("paused", False):
             return 0
         if self.installation_config.learning != "dreams":
             return 0
@@ -3225,7 +3224,7 @@ class ModelScheduler(Scheduler):
             done = 0
             learner = None
             for row in registry.entries(self.installation_store):
-                if self.installation_store.get("paused", False):
+                if not force and self.installation_store.get("paused", False):
                     return done
                 if not row["enabled"] or (only and row["id"] != only):
                     continue
@@ -3289,7 +3288,6 @@ class ModelScheduler(Scheduler):
                         self.last_traffic == traffic
                         and not self.process
                         and not any(self.in_flight.values())
-                        and not self.installation_store.get("paused", False)
                     ),
                 )
                 # What the cycle record shows while there is no night yet.
@@ -3686,6 +3684,9 @@ class ModelScheduler(Scheduler):
                         await self.finish()
             else:
                 await super().tick()
+            return
+        if self.installation_store.get("paused", False):
+            self.reason = "Paused"
             return
         gaps = gap_history(
             self.installation_store.traffic_times(

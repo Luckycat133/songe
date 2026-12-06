@@ -27,18 +27,41 @@ class Store:
         self.values[key] = value
         self.writes.append((key, value))
 
+    def event(self, *args, **kwargs):
+        pass
+
 
 class PauseTests(unittest.IsolatedAsyncioTestCase):
-    async def test_paused_reader_early_exits_even_forced(self):
+    async def test_paused_background_reader_early_exits_while_forced_dream_continues(
+        self,
+    ):
         s = schedule.ModelScheduler.__new__(schedule.ModelScheduler)
         s.installation_store = Store(True)
-        for force in (False, True):
-            self.assertEqual(await s.read_sessions(force=force, practice=True), 0)
+        s.installation_config = SimpleNamespace(learning="dreams")
+        s.process = None
+        s.in_flight = {}
+        # Background idle reading stops immediately when paused.
+        self.assertEqual(await s.read_sessions(force=False, practice=True), 0)
+        # A pressed Dream (force=True) is not silently dropped when paused:
+        # it reaches its normal flow (and finishes with its note/state intact).
+        s.platform = SimpleNamespace(
+            memory=lambda: SimpleNamespace(pressure="critical")
+        )
+        # Reaches memory check instead of exiting at the paused guard.
+        called = []
+        s.platform = SimpleNamespace(
+            memory=lambda: (
+                called.append(True),
+                SimpleNamespace(pressure="critical"),
+            )[1]
+        )
+        self.assertEqual(await s.read_sessions(force=True, practice=True), 0)
+        self.assertEqual(called, [True])
 
-    async def test_paused_nondream_review_early_exits_even_forced(self):
+    async def test_paused_nondream_background_review_early_exits(self):
         s = schedule.ModelScheduler.__new__(schedule.ModelScheduler)
         s.installation_store = Store(True)
-        self.assertEqual(await s.review_replies(force=True), 0)
+        self.assertEqual(await s.review_replies(force=False), 0)
 
     async def test_paused_after_memory_await_does_not_prepare_next_model(self):
         from songe.models import registry
@@ -63,40 +86,58 @@ class PauseTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             registry, "entries", return_value=[{"id": "inkling", "enabled": True}]
         ):
-            self.assertEqual(await s.read_sessions(force=True, practice=True), 0)
+            self.assertEqual(await s.read_sessions(force=False, practice=True), 0)
 
-    async def test_reader_still_idle_stops_on_pause_without_traffic(self):
-        store = Store(False)
+    async def test_tick_skips_idle_reading_when_paused_and_resumes_when_unpaused(self):
+        from unittest.mock import AsyncMock
+
+        store = Store(True)
+        store.values["requested_sleep"] = True
+        store.values["requested_model"] = "m"
+        store.traffic_times = lambda limit: []
+        store.scoped = lambda model: SimpleNamespace(get=lambda *a, **k: None)
         s = schedule.ModelScheduler.__new__(schedule.ModelScheduler)
-        s.installation_store = store
-        s.last_traffic = 123
-        s.traffic_revision = 17
+        s.returning = False
         s.process = None
         s.in_flight = {}
-        store.scoped = lambda model: SimpleNamespace(
-            version=lambda: {"id": "base", "identifier": "inkling"}
-        )
+        s.last_traffic = 0.0
+        s.installation_store = store
+        s.store = store
         s.installation_config = SimpleNamespace(
-            upstream="mlx",
-            server_source_url="",
-            upstream_url="http://127.0.0.1:0/v1",
-            server_owned=False,
+            calibration_available=False,
+            idle_history_limit=10,
+            idle_read_seconds=0.0,
+            quick_quiet_seconds=0.0,
+            deep_quiet_seconds=0.0,
+            idle_default_seconds=0.0,
+            idle_history_min=1,
+            idle_tail_min=1,
+            idle_survival_probability=0.8,
+            slice_default_seconds=60.0,
+            slice_max_seconds=1800.0,
+            calibrated_step_seconds=0.0,
+            calibrated_score_seconds=0.0,
         )
+        s.config = s.installation_config
+        s.sync_served_contexts = AsyncMock()
+        s.tidy_recordings = AsyncMock()
+        s.review_replies = AsyncMock(return_value=0)
+        s.read_sessions = AsyncMock(return_value=0)
+        s.discover_models = AsyncMock()
+        s.reading_busy = lambda: True  # Stop right after read_sessions on resume.
+        s.idle_wait = lambda gaps: 0.0
+        s.deep_underway = lambda req: False
+        s.deep_quiet = lambda: 0.0
 
-        async def listing():
-            return None
+        await s.tick()
+        self.assertEqual(s.reason, "Paused")
+        s.read_sessions.assert_not_awaited()
+        s.review_replies.assert_not_awaited()
 
-        s.loaded_identifiers = listing
-        s.serving_endpoint = lambda *args: ("http://127.0.0.1:0/v1", "inkling")
-        r = await s.reader_for("inkling")
-        try:
-            self.assertTrue(r.still_idle())
-            store.values["paused"] = True
-            self.assertFalse(r.still_idle())
-            self.assertEqual(s.last_traffic, 123)
-            self.assertEqual(s.traffic_revision, 17)
-        finally:
-            await r.close()
+        # Once resumed, tick picks the armed pressed Dream back up.
+        store.values["paused"] = False
+        await s.tick()
+        s.read_sessions.assert_awaited_once_with(practice=True, only="m")
 
     async def test_pause_during_endpoint_probe_does_not_restart_server(self):
         from unittest.mock import AsyncMock
@@ -134,17 +175,17 @@ class PauseTests(unittest.IsolatedAsyncioTestCase):
                 headers={"x-songe-installation": "offline-test"},
             )
 
-    async def test_api_pause_cancels_only_owned_background_and_preserves_foreground(
+    async def test_api_pause_cancels_idle_background_and_preserves_foreground(
         self,
     ):
         store = Store(False)
         event = asyncio.Event()
-        background = [asyncio.create_task(event.wait()) for _ in range(3)]
+        background = [asyncio.create_task(event.wait()) for _ in range(2)]
         foreground = asyncio.create_task(event.wait())
         s = SimpleNamespace(
             reading_task=background[0],
             review_task=background[1],
-            dream_task=background[2],
+            dream_task=None,
             foreground_task=foreground,
             in_flight={"live": 1},
             last_traffic=123,
@@ -156,12 +197,8 @@ class PauseTests(unittest.IsolatedAsyncioTestCase):
             response = await self.control(store, s, "pause")
             self.assertEqual(response.status_code, 200)
             await asyncio.sleep(0)
-            # Only the owned background reading and review are cancelled; a
-            # pressed Dream (dream_task) is left alone — it stops itself on
-            # the next paused check instead of vanishing without a note.
             self.assertTrue(background[0].cancelled())
             self.assertTrue(background[1].cancelled())
-            self.assertFalse(background[2].cancelled())
             self.assertFalse(foreground.done())
             self.assertEqual(s.in_flight, {"live": 1})
             self.assertEqual(s.last_traffic, 123)
@@ -177,6 +214,33 @@ class PauseTests(unittest.IsolatedAsyncioTestCase):
             for t in [*background, foreground]:
                 t.cancel()
             await asyncio.gather(*background, foreground, return_exceptions=True)
+
+    async def test_api_pause_does_not_cancel_active_pressed_dream_or_its_reader(
+        self,
+    ):
+        store = Store(False)
+        event = asyncio.Event()
+        reading_task = asyncio.create_task(event.wait())
+        dream_task = asyncio.create_task(event.wait())
+        s = SimpleNamespace(
+            reading_task=reading_task,
+            review_task=None,
+            dream_task=dream_task,
+            interrupt=Mock(),
+        )
+        try:
+            response = await self.control(store, s, "pause")
+            self.assertEqual(response.status_code, 200)
+            await asyncio.sleep(0)
+            # Active pressed Dream and the reader task it awaits stay alive so
+            # the Dream finishes cleanly instead of vanishing without a note.
+            self.assertFalse(dream_task.cancelled())
+            self.assertFalse(reading_task.cancelled())
+            s.interrupt.assert_called_once_with("paused")
+        finally:
+            for t in (reading_task, dream_task):
+                t.cancel()
+            await asyncio.gather(reading_task, dream_task, return_exceptions=True)
 
     async def test_resume_does_not_cancel_tasks_or_interrupt(self):
         store = Store(True)
