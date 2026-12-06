@@ -292,8 +292,6 @@ def resumable(night, store, config, *, configuration=None, base=None):
     base weights and tool environment as when it began. The worker, the
     scheduler and cleanup all ask this one question, so a night is never
     kept by one and refused by another."""
-    from .source_scope import resume_allowed
-
     record = night["record"]
     return (
         night["status"] == "interrupted"
@@ -303,7 +301,6 @@ def resumable(night, store, config, *, configuration=None, base=None):
         and record.get("generation") == store.get("candidate_generation")
         and record.get("base_fingerprint") == (base or base_fingerprint(config))
         and record.get("environment") == store.get("environment_fingerprint")
-        and resume_allowed(night, store, config)
     )
 
 

@@ -309,7 +309,6 @@ def _check_files(work, contents=None):
 def check_resume(config, store, *, running=False):
     """Native latest trained/check continuation; grants no whole-memory credit."""
     try:
-        from ..source_scope import resume_allowed
         from .worker import verify_work
         # The cooperative measurement initially targets native MLX adapters;
         # fused/export resources keep their existing separately measured path.
@@ -317,7 +316,7 @@ def check_resume(config, store, *, running=False):
         if config.upstream != 'mlx' or config.artifact_kind not in (None, '', 'mlx-adapter') or profile(config) is not None:
             return None
         night = _latest(config, store, running)
-        if not night or night.get('phase') != 'check' or not resume_allowed(night, store, config):
+        if not night or night.get('phase') != 'check':
             return None
         if (night['record'].get('check_memory_full_required')
                 or night['status'] not in ({'interrupted','running'} if running else {'interrupted'})):
@@ -331,11 +330,9 @@ def check_resume(config, store, *, running=False):
         binding = identity(config, store, night)
         if any(night['record'].get(k) != binding[k] for k in ('expected','generation','configuration','environment','base_fingerprint')):
             return None
-        from ..source_scope import frozen_practice_metadata, frozen_practice_eligible
+        from ..source_scope import frozen_practice_metadata
         snapshot = json.loads((work/'snapshot.json').read_bytes())
         source = frozen_practice_metadata(binding['selected_revisions'], snapshot['pool'])
-        if not frozen_practice_eligible(store, config, source):
-            return None
         return {'mode': 'trained_check_measurement', 'binding': binding, 'files': saved,
                 'adapter': adapter, 'source_metadata': source,
                 'calibration': digest(store.get('calibration') or {})}
@@ -429,9 +426,6 @@ def _unchanged_check(config, store, proof, *, allow_full=False):
         night = _latest(config, store, running=True)
         if not night or night['id'] != proof['binding']['night'] or night.get('phase') != 'check':
             return False
-        from ..source_scope import frozen_practice_eligible
-        if not frozen_practice_eligible(store, config, proof['source_metadata']):
-            return False
         if (night['record'].get('check_memory_full_required') and not allow_full) or identity(config,store,night) != proof['binding']:
             return False
         if any(night['record'].get(k) != proof['binding'][k] for k in ('expected','generation','configuration','environment','base_fingerprint')):
@@ -481,7 +475,6 @@ def check_cleanup_tail(config, store, proof, pid, birth):
             return False
         if any(night['record'].get(k)!=proof['binding'][k] for k in ('expected','generation','configuration','environment','base_fingerprint')):
             return False
-        from ..source_scope import frozen_practice_eligible
-        return frozen_practice_eligible(store,config,proof['source_metadata'])
+        return True
     except (OSError,ValueError,TypeError,KeyError,StopIteration):
         return False

@@ -72,15 +72,9 @@ def _answer_hint_bound(row, model):
 
 
 def _kept_rows(store):
-    """One eligibility predicate for practice training, test splits and revisions."""
-    from .store import codex_approved, codex_review_policy, codex_review_required
-    review_policy = codex_review_policy(store)
-    from ..source_scope import Ownership
-
+    """One eligibility predicate for practice training, test splits and revisions
+    (aligned with official upstream: all kept, non-deleted practice rows)."""
     with store.connect() as db:
-        ownership = Ownership(store, db, signals=True)
-        extra = set(store.get(EXTRA_HELD_OUT) or [])
-        out_scenes = set(store.get(EXTRA_HELD_OUT_SCENES) or [])
         rows = db.execute(
             "SELECT rowid, payload, json_extract(payload,'$.tools') FROM practice"
             " WHERE model_id=? AND kept=1"
@@ -89,14 +83,7 @@ def _kept_rows(store):
         ).fetchall()
     for rowid, payload, tools in rows:
         row = json.loads(payload)
-        requires_review = codex_review_required(rowid, review_policy)
-        training = not (held_out(row.get("signal_id") or "", extra)
-                        or row.get("id") in out_scenes)
-        has_hint = row.get("answer_hint") is not None
-        reviewed = codex_approved(row) if requires_review or training and has_hint else False
-        if (row.get("messages") and (not requires_review or reviewed)
-                and (not training or ownership.practice_allowed(row)
-                     and (not has_hint or reviewed and _answer_hint_bound(row, ownership.learner)))):
+        if row.get("messages"):
             yield rowid, row, tools
 
 

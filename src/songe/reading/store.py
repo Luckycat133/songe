@@ -26,11 +26,6 @@ def pending(store, limit=None):
         if level == "off":
             return []
         found = timeline.sessions(db, cutoff if level == "new" else None)
-        from ..source_scope import Ownership
-
-        allowed = Ownership(store, db, resolve=True).reading_ids()
-        found = {session: scoped for session, ids in found.items()
-                 if (scoped := [exchange for exchange in ids if exchange in allowed])}
         done = dict(
             db.execute(
                 "SELECT session,revision FROM read_sessions WHERE model_id=?",

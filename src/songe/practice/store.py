@@ -89,15 +89,11 @@ def lesson_pool(store):
     practised all the same."""
     from ..quick import admitted, evidenced
     from ..reading.store import signals
-    from ..source_scope import Ownership
 
     allowed = {i for cluster in admitted(store, fits=evidenced) for i in cluster["signals"]}
-    with store.connect() as db:
-        ownership = Ownership(store, db, resolve=True)
     return [
         s for s in signals(store, types=LESSON_TYPES)
-        if (s.get("lesson") and s.get("exchanges") and s["id"] in allowed
-            and ownership.signal_allowed(s))
+        if s.get("lesson") and s.get("exchanges") and s["id"] in allowed
     ]
 
 

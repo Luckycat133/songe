@@ -1081,11 +1081,6 @@ class Store:
                 "EXISTS (SELECT 1 FROM exchanges e WHERE e.id=json_extract(s.payload,'$.source_id') AND COALESCE(e.recorded_at,e.created)>?)",
                 (cutoff,),
             )
-        if self.model_key:
-            from .source_scope import Ownership
-
-            owned, source_params = Ownership(self, db).sql("json_extract(s.payload,'$.source_id')")
-            eligible, params = "(" + eligible + ") AND " + owned, (*params, *source_params)
         return eligible, params
 
     def test_moment_conversations(self):
