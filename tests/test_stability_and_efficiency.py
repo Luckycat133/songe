@@ -407,6 +407,47 @@ def test_owned_splash_ensure_skips_memory_admit_for_foreground_serving(monkeypat
     assert splash.binding == binding
 
 
+def test_compat_qwen4_exp_patches_stop_gradient(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from songe.sleep import compat
+
+    stopped = []
+    fake_mx = SimpleNamespace(stop_gradient=lambda v: (stopped.append(v), ("stopped", v))[1])
+    monkeypatch.setattr(compat, "mx", fake_mx)
+
+    class FakeNGram:
+        def __call__(self, ids, cache=None):
+            return ("ngram", ids, cache)
+
+    class FakeQSA:
+        def __call__(self, x, cache=None, positions=None):
+            return ("tok", "valid") if x is not None else None
+
+    fake_mod = ModuleType("mlx_lm.models.qwen4_exp.layers")
+    fake_mod.NGramEmbedding = FakeNGram
+    fake_mod.QSAIndexer = FakeQSA
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.qwen4_exp.layers", fake_mod)
+
+    assert compat._qwen4_exp() is True
+    assert FakeNGram()("ids-val", "c") == ("ngram", ("stopped", "ids-val"), "c")
+    assert FakeQSA()("x") == (("stopped", "tok"), ("stopped", "valid"))
+    assert FakeQSA()(None) is None
+    # Idempotent on second call
+    assert compat._qwen4_exp() is False
+
+
+def test_quick_words_and_similar_cached_semantics():
+    from songe import quick
+
+    assert quick.normal("Please fix the bug") == "fix the bug"
+    assert quick.words("Running tests quickly") == {"runn", "test", "quick"}
+    assert quick.similar("Fix the bug now", "Fix the bug immediately") is True
+    assert quick.similar("Fix the bug", "Completely unrelated sentence") is False
+
+
+
 
 
 

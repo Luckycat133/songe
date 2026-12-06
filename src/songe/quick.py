@@ -23,6 +23,7 @@ Lesson: {"id", "text", "signals": [signal ids], "added_at", "count", "rule",
 "joined" (only when the text holds several wordings of one wish)}
 """
 
+from functools import lru_cache
 import re
 import time
 import unicodedata
@@ -61,12 +62,17 @@ EXCEPTIONS = (
 )
 
 
+@lru_cache(maxsize=4096)
+def _tokens_cached(text):
+    norm = unicodedata.normalize("NFKC", text.lower())
+    cleaned = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn" and ch != "\u0640")
+    return tuple(WORDS.findall(cleaned))
+
+
 def _tokens(text):
     """Unicode word tokens (splitting CJK ideographs/kana so no-space scripts
     still match, and stripping combining marks/tatweel so Arabic words stay intact)."""
-    norm = unicodedata.normalize("NFKC", str(text).lower())
-    cleaned = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn" and ch != "\u0640")
-    return WORDS.findall(cleaned)
+    return list(_tokens_cached(str(text)))
 
 
 def stem(word):
@@ -77,19 +83,24 @@ def stem(word):
     return word
 
 
+@lru_cache(maxsize=4096)
+def _words_frozen(text):
+    return frozenset(stem(w) for w in _tokens_cached(text) if w not in COMMON)
+
+
 def words(text):
-    return {stem(w) for w in _tokens(text) if w not in COMMON}
+    return set(_words_frozen(str(text)))
 
 
 def normal(text):
     """For telling two sentences are the same one: lower case, words only, a
     leading "please" ignored."""
-    tokens = _tokens(text)
-    return " ".join(tokens[1:] if tokens[:1] == ["please"] else tokens)
+    tokens = _tokens_cached(str(text))
+    return " ".join(tokens[1:] if tokens[:1] == ("please",) else tokens)
 
 
 def similar(a, b):
-    x, y = words(a), words(b)
+    x, y = _words_frozen(str(a)), _words_frozen(str(b))
     return bool(x and y) and len(x & y) / len(x | y) >= SIMILAR
 
 

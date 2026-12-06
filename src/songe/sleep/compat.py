@@ -148,6 +148,45 @@ def _inkling():
     return True
 
 
+def _qwen4_exp():
+    """Stop gradient on integer indices inside Qwen4 layers under mx.checkpoint.
+
+    mlx_lm's Qwen4 DecoderLayer passes integer token `ids` into NGramEmbedding
+    (gather) and returns non-stopped `tok` from QSAIndexer. Under MLX's
+    grad_checkpoint wrapper, tracing those integer arrays as checkpoint inputs
+    raises `ValueError: [gather] Cannot calculate VJP with respect to indices`.
+    """
+    module = sys.modules.get("mlx_lm.models.qwen4_exp.layers")
+    if module is None:
+        return False
+    patched = False
+    ngram_cls = getattr(module, "NGramEmbedding", None)
+    if ngram_cls is not None:
+        original_ngram = getattr(ngram_cls, "__call__", None)
+        if original_ngram is not None and not getattr(original_ngram, "__songe__", False):
+            def ngram_call(self, ids, cache=None, _original=original_ngram):
+                return _original(self, mx.stop_gradient(ids), cache)
+
+            ngram_call.__songe__ = True
+            ngram_cls.__call__ = ngram_call
+            patched = True
+    qsa_cls = getattr(module, "QSAIndexer", None)
+    if qsa_cls is not None:
+        original_qsa = getattr(qsa_cls, "__call__", None)
+        if original_qsa is not None and not getattr(original_qsa, "__songe__", False):
+            def qsa_call(self, x, cache=None, positions=None, _original=original_qsa):
+                result = _original(self, x, cache, positions)
+                if result is None:
+                    return None
+                tok, valid = result
+                return mx.stop_gradient(tok), mx.stop_gradient(valid)
+
+            qsa_call.__songe__ = True
+            qsa_cls.__call__ = qsa_call
+            patched = True
+    return patched
+
+
 def apply():
     """Patch whatever the loaded model uses. Safe to call more than once."""
     for name, patch in (
@@ -155,6 +194,7 @@ def apply():
         ("attention_sinks", _sinks),
         ("sinkhorn", _sinkhorn),
         ("inkling_reference_kernels", _inkling),
+        ("qwen4_exp_stop_gradient", _qwen4_exp),
     ):
         if patch():
             _applied.add(name)
