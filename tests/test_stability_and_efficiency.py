@@ -807,6 +807,105 @@ def test_cloud_fallback_and_local_401_stays_enabled(tmp_path, monkeypatch):
     assert len(ledger.calls(store)) >= 3
 
 
+def test_calibrate_skips_model_load_when_tokenizer_shows_pool_covered(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+    import songe.backends as backends
+    import songe.memory as memory
+    import songe.platform as plat
+    import songe.schedule as sched
+    from songe.config import Config
+    from songe.log import Store
+    from songe.sleep import calibrate, calibration_state, prompts
+
+    model_dir = tmp_path / "m"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "qwen3_5_moe"}')
+    (model_dir / "model.safetensors").write_bytes(b"stub")
+
+    root = tmp_path / "inst"
+    store = Store(root)
+    cfg = Config(model=str(model_dir), backend="mlx", max_sequence=2048, response_tokens=384, token_chunk=8)
+    cfg.save(root)
+
+    fake_mem = memory.Snapshot(total=64_000_000_000, available=48_000_000_000, pressure="normal")
+    fake_plat = SimpleNamespace(
+        name="darwin",
+        memory=lambda: fake_mem,
+        process_bytes=lambda pid: 0,
+        data_dir=lambda: root,
+    )
+    monkeypatch.setattr(plat, "current", lambda: fake_plat)
+    monkeypatch.setattr(
+        sched,
+        "probe",
+        lambda p: SimpleNamespace(available=True, dict=lambda: {"available": True}),
+    )
+    monkeypatch.setattr(memory, "admit", lambda *a, **kw: fake_mem)
+    monkeypatch.setattr(calibrate, "collect_calibration", lambda *a, **kw: None)
+
+    existing_rows = [
+        {
+            "sequence": 2048,
+            "response_tokens": 384,
+            "token_chunk": 8,
+            "accumulation": 4,
+            "host_peak_bytes": 25_000_000_000,
+            "device_peak_bytes": 0,
+            "teacher_sequence": 10000,
+            "step_seconds": 5.0,
+            "score_seconds": 1.0,
+        }
+    ]
+    store.set(
+        "calibration",
+        {
+            "model": str(model_dir),
+            "rows": existing_rows,
+            "teacher_rows": [{"teacher_sequence": 10000, "host_peak_bytes": 22_000_000_000, "device_peak_bytes": 0}],
+            "capacity_limits": [],
+            "memory_baseline": {"total": 64_000_000_000, "vram": []},
+            "progress": {
+                "complete": True,
+                "policy": calibration_state.policy_key(cfg),
+                "pool": "old-pool",
+                "target_sequence": 2048,
+                "measured_sequence": 2048,
+                "teacher_target_sequence": 10000,
+                "teacher_measured_sequence": 10000,
+            },
+        },
+    )
+
+    class ExplodingBackend:
+        kind = "mlx"
+
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("Should NOT load 30GB model weights when pool is already covered")
+
+    monkeypatch.setattr(backends, "choose", lambda *a, **kw: ExplodingBackend)
+    fake_tok_mod = ModuleType("mlx_lm.tokenizer_utils")
+    fake_tok_mod.load_tokenizer = lambda path: SimpleNamespace(name="fake-tok")
+    monkeypatch.setitem(sys.modules, "mlx_lm.tokenizer_utils", fake_tok_mod)
+    monkeypatch.setattr(prompts, "paired_prompts", lambda tok, step, c, **kw: ([1] * 20, [1] * 40))
+    monkeypatch.setattr(
+        calibration_state,
+        "measure_pool",
+        lambda c, s, tok, prev=(): (
+            [{"id": "s1", "revision": 1, "required_sequence": 512, "teacher_sequence": 4000}],
+            512,
+            "new-pool",
+        ),
+    )
+
+    rows = calibrate._calibrate(cfg, root, (256, 512, 1024, 2048))
+    assert rows == existing_rows
+    updated = store.get("calibration")
+    assert updated["progress"]["pool"] == "new-pool"
+    assert updated["progress"]["complete"] is True
+
+
+
 
 
 
