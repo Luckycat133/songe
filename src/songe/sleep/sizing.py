@@ -4,8 +4,16 @@ import itertools
 import math
 from dataclasses import asdict
 
-# Always leave this share of RAM free (product decision: 10-15%).
+# Always leave this share of RAM free, up to RAM_RESERVE_MAX_BYTES so
+# high-memory machines (64-192 GB) do not hold back 7-19 GB statically;
+# the learned critical-pressure boundary can still raise the margin above this.
 RAM_RESERVE_FRACTION = 0.10
+RAM_RESERVE_MAX_BYTES = 4 * 10**9
+
+
+def default_reserve(total):
+    reserve = int(total * RAM_RESERVE_FRACTION)
+    return min(reserve, RAM_RESERVE_MAX_BYTES) if RAM_RESERVE_MAX_BYTES else reserve
 
 
 class PressureHistory:
@@ -77,7 +85,7 @@ class PressureHistory:
         # Warn is the OS making room, not harm: the margin is learned only
         # from the boundary where critical pressure began.
         critical = PressureHistory(self.data.get("critical_boundary")).margin
-        return max(int(sample.total * RAM_RESERVE_FRACTION), critical)
+        return max(default_reserve(sample.total), critical)
 
 
 def dimensions(row):
@@ -292,19 +300,11 @@ def choose_size(config, calibration, sample, pressure_data, *, max_teacher_neede
     }
     margin = PressureHistory(pressure_data).margin_for(sample)
 
-    def fits_budget(host, device, size):
-        # Reserve the same uncertainty published to the guard. Choosing a
-        # window right up to mean+reserve otherwise leaves no room for ordinary
-        # measured variation during startup, before the first sample can train.
-        measured = [r for r in rows if dimensions(r)[:3] == tuple(size)[:3]]
-        host_error = max(host // 20, spread(measured, "host_peak_bytes")
-                         if measured or not models else models["host"]["error_bytes"])
-        device_error = max(device // 20, spread(measured, "device_peak_bytes")
-                           if measured or not models else models["device"]["error_bytes"])
+    def fits_budget(host, device, _size=None):
         return (
-            host + host_error + margin <= sample.available
+            host + margin <= sample.available
             and (not device or bool(sample.vram))
-            and all(device + device_error <= a.memory_free for a in sample.vram)
+            and all(device <= a.memory_free for a in sample.vram)
         )
 
     if not rows:

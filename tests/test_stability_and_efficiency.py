@@ -13,7 +13,6 @@ from songe.config import Config
 from songe.memory import GuardPolicy, Memory, Snapshot, guard
 from songe.sleep.sizing import choose_size, relax_peak
 
-
 GB = 10**9
 
 
@@ -140,6 +139,7 @@ def test_guard_on_rss_callback_records_peak():
 def test_compat_gated_delta_patches_new_mlx_lm_recurrent_layout(monkeypatch):
     import sys
     from types import ModuleType
+
     from songe.sleep import compat
 
     fake_rec = ModuleType("mlx_lm.layers.recurrent")
@@ -188,6 +188,7 @@ def test_mlx_hidden_forward_and_head_support_nested_language_model_wrapper():
 
 def test_sfd_attach_uses_direct_cloud_answer_and_supports_right_action_scenes(tmp_path, monkeypatch):
     import asyncio
+
     from songe.practice import sfd
 
     seen_step_due = []
@@ -239,6 +240,7 @@ def test_cloud_client_timeout_env_override(monkeypatch):
 def test_dual_engine_unload_idle_serving_releases_after_10_minutes():
     import asyncio
     import time
+
     from songe.dual_engine import DualEngine
 
     stopped = []
@@ -445,6 +447,99 @@ def test_quick_words_and_similar_cached_semantics():
     assert quick.words("Running tests quickly") == {"runn", "test", "quick"}
     assert quick.similar("Fix the bug now", "Fix the bug immediately") is True
     assert quick.similar("Fix the bug", "Completely unrelated sentence") is False
+
+
+def test_default_ram_reserve_caps_on_high_memory_hosts():
+    from songe.platform import Memory
+    from songe.sleep.sizing import (
+        RAM_RESERVE_MAX_BYTES,
+        PressureHistory,
+        default_reserve,
+    )
+
+    assert default_reserve(24 * GB) == int(24 * GB * 0.10)
+    assert default_reserve(68 * GB) == RAM_RESERVE_MAX_BYTES
+    assert default_reserve(192 * GB) == RAM_RESERVE_MAX_BYTES
+    # Critical boundary above the cap still takes precedence.
+    history = PressureHistory(
+        {"critical_boundary": {"warning_available": 6 * GB, "transition_width": 1 * GB}}
+    )
+    assert history.margin_for(Memory(68 * GB, 40 * GB, "normal")) == 7 * GB
+
+
+def test_judged_guide_filters_harness_and_empty_hindsight_and_interleaves_practice():
+    from songe.sleep import judged
+
+    # Pure harness XML notifications and tool-only hindsight produce empty guide.
+    bg_step = {
+        "id": "r-bg",
+        "conversation": "c-bg",
+        "context": [
+            {"role": "user", "content": "Run the tests"},
+            {"role": "user", "content": "<system-update>Today is Wed</system-update>"},
+        ],
+        "hindsight": [
+            {
+                "role": "user",
+                "content": '<background-result kind="shell" id="sh_1" status="completed">ok</background-result>',
+            }
+        ],
+    }
+    tool_only = {
+        "id": "r-tool",
+        "conversation": "c-tool",
+        "context": [{"role": "user", "content": "Check git status"}],
+        "hindsight": [{"role": "tool", "content": '{"exit_code": 0}'}],
+    }
+    mixed_real = {
+        "id": "r-mixed",
+        "conversation": "c-mixed",
+        "context": [{"role": "user", "content": "Install deps"}],
+        "hindsight": [
+            {
+                "role": "user",
+                "content": "<system-reminder>hook</system-reminder>\nPlease use uv instead of pip.",
+            }
+        ],
+    }
+    html_user = {
+        "id": "r-html",
+        "conversation": "c-html",
+        "context": [{"role": "user", "content": "Fix <div> layout"}],
+        "hindsight": [{"role": "user", "content": "Keep the <div> semantic."}],
+    }
+    assert judged.guide_of(bg_step) == ""
+    assert judged.request_of(bg_step) == "Run the tests"
+    assert judged.guide_of(tool_only) == ""
+    assert judged.guide_of(mixed_real) == "Please use uv instead of pip."
+    assert judged.guide_of(html_user) == "Keep the <div> semantic."
+
+    # 30 real units + 6 practice units: practice units are interleaved, never starved.
+    many_real = [
+        {
+            "id": f"real-{i}",
+            "conversation": f"rc-{i}",
+            "hindsight": [{"role": "user", "content": f"real feedback {i}"}],
+        }
+        for i in range(30)
+    ]
+    practice_units = [
+        {
+            "id": f"prac-{i}",
+            "conversation": f"signal:s{i}",
+            "practice": True,
+            "lesson": f"lesson {i}",
+            "hindsight": [{"role": "user", "content": f"teacher note {i}"}],
+        }
+        for i in range(6)
+    ]
+    picked = judged.moments([bg_step, tool_only] + many_real + practice_units)
+    picked_ids = {s["id"] for s in picked}
+    assert "r-bg" not in picked_ids
+    assert "r-tool" not in picked_ids
+    assert len(picked) == judged.MOMENTS
+    assert {f"prac-{i}" for i in range(6)} <= picked_ids
+
 
 
 

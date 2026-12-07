@@ -222,7 +222,9 @@ def test_a_boundary_the_history_dropped_does_not_stop_a_measurement(monkeypatch)
     assert read_at_start > 177.6 * GB
     for _ in range(5):  # the scheduler's sample and the baseline's four
         history.observe(before)
-    assert history.margin_for(before) == int(total * 0.10)
+    from songe.sleep.sizing import default_reserve
+
+    assert history.margin_for(before) == default_reserve(total)
     loaded = replace(before, available=int(177.6 * GB))
     run = dict(baseline=before, rss=[int(4.5 * GB)])
     assert run_guard(monkeypatch, [loaded], margin=read_at_start, **run) == ["kill"]

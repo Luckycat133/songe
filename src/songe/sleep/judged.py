@@ -35,8 +35,8 @@ import logging
 import re
 
 from ..quick import differs, identical, verdict_of, visible
-from .examples import answer
 from .evaluate import sample_with_release
+from .examples import answer
 from .gate import JUDGED
 from .prompts import paired_prompts, render
 
@@ -68,23 +68,92 @@ def shown(a, limit=1500):
     return text if len(text) <= limit else text[:limit] + " …"
 
 
+# XML wrapper blocks injected by coding-agent harnesses into role="user"
+# messages (background shell completions, date/system updates, reminders).
+# Strip them before extracting user feedback or requests so harness plumbing
+# is never presented to the gate judge as user feedback.
+_HARNESS_TAGS = (
+    "system-reminder",
+    "system-update",
+    "system-instruction",
+    "background-result",
+    "task-notification",
+    "local-command-caveat",
+    "local-command-stdout",
+    "command-name",
+    "command-message",
+    "command-stdout",
+    "user-prompt-submit-hook",
+    "environment_context",
+    "turn_aborted",
+)
+_HARNESS_BLOCK = re.compile(
+    r"<(" + "|".join(_HARNESS_TAGS) + r")(?:\s[^>]*)?>.*?(?:</\1>|\Z)",
+    re.I | re.S,
+)
+
+
 def said(content):
     if isinstance(content, list):
         return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
     return content if isinstance(content, str) else ""
 
 
+def user_text(content):
+    """Genuine user text from a role='user' message, with harness-injected
+    envelopes and synthetic continuation/compaction prompts removed."""
+    from ..reading.timeline import CHECKPOINT, CLIENT_LAST, COMPACT, HARNESS
+    from ..steps import CONTINUED
+
+    body = _HARNESS_BLOCK.sub("", said(content)).strip()
+    if not body:
+        return ""
+    if body.startswith(HARNESS + CHECKPOINT + CLIENT_LAST + CONTINUED) or any(
+        c in body for c in COMPACT
+    ):
+        return ""
+    return body
+
+
 def moments(steps):
     """The gate's held-out steps to judge: each unit's PER_UNIT sampled
     moments (practice.pool.sampled, the same ones the gate scores), units in
-    turn so every one counts before any gets more, MOMENTS at most."""
+    turn so every one counts before any gets more, MOMENTS at most.
+
+    Steps carrying hindsight/lesson without a usable guide (tool-only tails or
+    harness-injected user notifications) are skipped so the judge never grades
+    against '(none)' or shell plumbing. Held-out practice units and real
+    conversation units are interleaved so neither starves the other."""
     from ..practice.pool import sampled
 
-    units = {}
+    practice_units, real_units = {}, {}
     for s in steps:
-        units.setdefault(s["conversation"], []).append(s)
-    queues = [sampled(ss, PER_UNIT) for ss in units.values()]
+        if ("hindsight" in s or "lesson" in s) and not guide_of(s):
+            continue
+        bucket = practice_units if s.get("practice") else real_units
+        bucket.setdefault(s["conversation"], []).append(s)
+    p_queues = [sampled(ss, PER_UNIT) for ss in practice_units.values()]
+    r_queues = [sampled(ss, PER_UNIT) for ss in real_units.values()]
     out = []
+    if p_queues and r_queues:
+        p_idx = r_idx = 0
+        while len(out) < MOMENTS and (any(p_queues) or any(r_queues)):
+            for queues, is_p in ((p_queues, True), (r_queues, False)):
+                if len(out) >= MOMENTS or not any(queues):
+                    continue
+                idx = p_idx if is_p else r_idx
+                for _ in range(len(queues)):
+                    q = queues[idx % len(queues)]
+                    idx = (idx + 1) % len(queues)
+                    if q:
+                        out.append(q.pop(0))
+                        break
+                if is_p:
+                    p_idx = idx
+                else:
+                    r_idx = idx
+        return out
+    queues = p_queues or r_queues
     while any(queues) and len(out) < MOMENTS:
         for q in queues:
             if q and len(out) < MOMENTS:
@@ -126,15 +195,19 @@ def guide_of(step):
     if step.get("lesson"):
         return step["lesson"]
     for m in step.get("hindsight") or []:
-        if m.get("role") == "user" and said(m.get("content")).strip():
-            return said(m.get("content")).strip()[:600]
+        if m.get("role") == "user":
+            text = user_text(m.get("content"))
+            if text:
+                return text[:600]
     return ""
 
 
 def request_of(step):
     for m in reversed(step.get("context") or []):
-        if m.get("role") == "user" and said(m.get("content")).strip():
-            return said(m.get("content")).strip()[:600]
+        if m.get("role") == "user":
+            text = user_text(m.get("content"))
+            if text:
+                return text[:600]
     return ""
 
 

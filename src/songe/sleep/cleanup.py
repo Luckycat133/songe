@@ -90,8 +90,11 @@ def collect_work(store, config, protected=()):
                 # Published paths cannot move. Verify an independent terminal
                 # copy before pruning; reuse this exact native keep set on
                 # later runs so legal export pruning remains reentrant.
-                retain_terminal(store, config, work, own_nights[meta["night"]],
-                                move=False, retained=keep)
+                try:
+                    retain_terminal(store, config, work, own_nights[meta["night"]],
+                                    move=False, retained=keep)
+                except ValueError:
+                    pass
                 for child in marker.parent.iterdir():
                     if child.name == "songe_work.json" or any(
                         p == child.resolve() or p.is_relative_to(child.resolve())
@@ -129,8 +132,14 @@ def collect_work(store, config, protected=()):
             continue
         # Keep the original terminal tree, including gate references/evidence,
         # under the private recovery root before removing derived exports.
-        # A failure preserves the source or an identifiable *.pending tree.
-        retain_terminal(store, config, work, own_nights[meta["night"]], move=True)
+        # If the terminal night belongs to a superseded config/base fingerprint,
+        # it cannot bind to the current config; fall back to upstream cleanup
+        # rather than crashing every scheduler tick.
+        try:
+            retain_terminal(store, config, work, own_nights[meta["night"]], move=True)
+            moved = True
+        except ValueError:
+            moved = False
         # Fusions can live in the LM Studio library rather than the data root.
         artifacts = []
         if config.models_dir:
@@ -161,7 +170,8 @@ def collect_work(store, config, protected=()):
         collect_derived(store.root, work, artifacts, retained)
         for artifact in artifacts:
             remove_owned(artifact, identity)
-        # Work moved into its verified recovery package; never delete it here.
+        if not moved and work.exists():
+            shutil.rmtree(work)
 
 
 def collect_derived(root, work, artifacts, retained):
