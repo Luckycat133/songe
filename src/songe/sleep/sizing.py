@@ -4,8 +4,16 @@ import itertools
 import math
 from dataclasses import asdict
 
-# Always leave this share of RAM free (product decision: 10-15%).
+# Always leave this share of RAM free, up to RAM_RESERVE_MAX_BYTES so
+# high-memory machines (64-192 GB) do not hold back 7-19 GB statically;
+# the learned critical-pressure boundary can still raise the margin above this.
 RAM_RESERVE_FRACTION = 0.10
+RAM_RESERVE_MAX_BYTES = 4 * 10**9
+
+
+def default_reserve(total):
+    reserve = int(total * RAM_RESERVE_FRACTION)
+    return min(reserve, RAM_RESERVE_MAX_BYTES) if RAM_RESERVE_MAX_BYTES else reserve
 
 
 class PressureHistory:
@@ -77,7 +85,7 @@ class PressureHistory:
         # Warn is the OS making room, not harm: the margin is learned only
         # from the boundary where critical pressure began.
         critical = PressureHistory(self.data.get("critical_boundary")).margin
-        return max(int(sample.total * RAM_RESERVE_FRACTION), critical)
+        return max(default_reserve(sample.total), critical)
 
 
 def dimensions(row):

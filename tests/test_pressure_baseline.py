@@ -222,7 +222,9 @@ def test_a_boundary_the_history_dropped_does_not_stop_a_measurement(monkeypatch)
     assert read_at_start > 177.6 * GB
     for _ in range(5):  # the scheduler's sample and the baseline's four
         history.observe(before)
-    assert history.margin_for(before) == int(total * 0.10)
+    from songe.sleep.sizing import default_reserve
+
+    assert history.margin_for(before) == default_reserve(total)
     loaded = replace(before, available=int(177.6 * GB))
     run = dict(baseline=before, rss=[int(4.5 * GB)])
     assert run_guard(monkeypatch, [loaded], margin=read_at_start, **run) == ["kill"]
@@ -265,6 +267,20 @@ def test_scheduler_allows_fitting_warning_baseline():
     assert (
         reason(config, probes, enough=True, traffic_idle=1800) == "Will sleep when idle"
     )
+
+
+def test_default_ram_reserve_caps_on_high_memory_hosts():
+    from songe.sleep.sizing import RAM_RESERVE_MAX_BYTES, default_reserve
+
+    GB = 10**9
+    assert default_reserve(24 * GB) == int(24 * GB * 0.10)
+    assert default_reserve(68 * GB) == RAM_RESERVE_MAX_BYTES
+    assert default_reserve(192 * GB) == RAM_RESERVE_MAX_BYTES
+    # Critical boundary above the cap still takes precedence.
+    history = PressureHistory(
+        {"critical_boundary": {"warning_available": 6 * GB, "transition_width": 1 * GB}}
+    )
+    assert history.margin_for(Memory(68 * GB, 40 * GB, "normal")) == 7 * GB
 
 
 def test_warning_baseline_still_requires_selected_vram():
