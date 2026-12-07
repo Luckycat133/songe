@@ -30,6 +30,12 @@ What changed in each release of Songe, from the pull requests merged into
 
 ### Machines and model servers
 - Owned MLX model switches release the previous model before checking memory for the incoming model.
+
+### Performance
+- `quick.words` / `quick.similar` cache tokenization and stemming per lesson
+  text in a bounded LRU; long inputs (for example whole written files read
+  back through `reacted_action`) are computed directly, so the cache cannot
+  bloat memory (#422).
 - When a new MLX model fails to warm up, Songe goes back to the previous
   version instead of serving nothing until a restart.
 - Deep Dream disk space for NF4/FP4 checkpoints is budgeted from the original

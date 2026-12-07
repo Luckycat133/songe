@@ -1137,3 +1137,18 @@ def test_words_and_similar_reuse_cached_normalization():
     assert quick.similar(a, b) is True
     assert quick._words_frozen.cache_info().hits >= 3
 
+
+def test_long_text_is_normalized_without_cache():
+    """Whole documents (for example written files passed through words() from
+    reacted_action) must not bloat or pollute the token cache."""
+    quick._tokens_cached.cache_clear()
+    quick._words_frozen.cache_clear()
+    token_misses = quick._tokens_cached.cache_info().misses
+    word_misses = quick._words_frozen.cache_info().misses
+    long_text = "word " * 400  # well over _MAX_CACHED_CHARS
+    assert quick.words(long_text) == quick.words(long_text)
+    assert quick.normal(long_text) == quick.normal(long_text)
+    assert quick.similar(long_text, long_text) is True
+    assert quick._tokens_cached.cache_info().misses == token_misses
+    assert quick._words_frozen.cache_info().misses == word_misses
+
