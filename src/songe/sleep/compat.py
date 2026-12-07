@@ -145,6 +145,74 @@ def _inkling():
 
         attention_reference.__songe_query_blocks__ = True
         module._attention_reference = attention_reference
+
+    model_mod = sys.modules.get("mlx_lm.models.inkling2.model")
+    text_cls = getattr(model_mod, "TextModel", None)
+    orig_run_loop = getattr(text_cls, "_run_loop", None)
+    if orig_run_loop is not None and not getattr(orig_run_loop, "__songe_folded_msg__", False):
+        orig_decoder_call = module.DecoderLayer.__call__
+
+        def _folded_run_loop(self, hidden_states, cache, conv_mask):
+            if not self.training:
+                return orig_run_loop(self, hidden_states, cache, conv_mask)
+            core = self.args.loop_core
+            caches = iter(cache)
+
+            def run(layers, hidden_states, block_states, bank=None):
+                for i, layer in enumerate(layers):
+                    c = next(caches)
+                    if bank is None:
+                        hidden_states, block_states = layer(
+                            hidden_states,
+                            block_states,
+                            cache=c,
+                            conv_mask=conv_mask,
+                            messages=None,
+                        )
+                    else:
+                        # Fold message_input(bank, i) inside each looped layer's
+                        # checkpoint boundary so the (B, L, 4, D) float32 messages
+                        # tensor is recomputed instead of retained 24x across backward.
+                        b0, b1 = bank
+
+                        def inner(params, h, bs, rb0, rb1, _layer=layer, _i=i, _c=c):
+                            _layer.update(params)
+                            msgs = self.message_input((rb0, rb1), _i)
+                            return orig_decoder_call(
+                                _layer,
+                                h,
+                                bs,
+                                cache=_c,
+                                conv_mask=conv_mask,
+                                messages=msgs,
+                            )
+
+                        hidden_states, block_states = mx.checkpoint(inner)(
+                            layer.trainable_parameters(),
+                            hidden_states,
+                            block_states,
+                            b0,
+                            b1,
+                        )
+                return hidden_states, block_states
+
+            prelude = run(self.layers[: core.start], hidden_states, None)
+            hidden_states, block_states = prelude
+            for loop_pass in range(self.args.loop_config["num_passes"]):
+                bank = None
+                if loop_pass > 0:
+                    bank = (
+                        block_states[prelude[1].shape[0] + 1 :],
+                        module.unweighted_rms_norm(hidden_states.astype(mx.float32)),
+                    )
+                    hidden_states, block_states = prelude
+                hidden_states, block_states = run(
+                    self.layers[core.start : core.stop], hidden_states, block_states, bank
+                )
+            return run(self.layers[core.stop :], hidden_states, block_states)
+
+        _folded_run_loop.__songe_folded_msg__ = True
+        text_cls._run_loop = _folded_run_loop
     return True
 
 

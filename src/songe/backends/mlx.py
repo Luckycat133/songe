@@ -167,6 +167,20 @@ class Backend:
         from ..inkling_protocol import configure_tokenizer
 
         configure_tokenizer(self.model, self.tokenizer)
+        if share_from is None:
+            # Songe MLX training/evaluation operates strictly on text token ids
+            # and exports LoRA adapters only; drop unused VLM vision encoders
+            # (0.6-0.9 GB on Inkling/Qwen3.6/Qwen4) before validating the head.
+            dropped_vision = False
+            for container in (self.model, getattr(self.model, "model", None)):
+                if container is None:
+                    continue
+                for attr in ("vision_tower", "visual", "vision_model"):
+                    if getattr(container, attr, None) is not None:
+                        setattr(container, attr, None)
+                        dropped_vision = True
+            if dropped_vision:
+                mx.clear_cache()
         from ..sleep.compat import apply as make_trainable
 
         # Replace forward-only kernels the loaded architecture uses with

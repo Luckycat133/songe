@@ -541,6 +541,97 @@ def test_judged_guide_filters_harness_and_empty_hindsight_and_interleaves_practi
     assert {f"prac-{i}" for i in range(6)} <= picked_ids
 
 
+def test_compat_inkling_folds_message_input_inside_checkpoint(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from songe.sleep import compat
+
+    calls = []
+
+    class FakeDecoderLayer:
+        def __call__(self, h, bs, *, cache=None, conv_mask=None, messages=None):
+            calls.append(("decoder", messages))
+            return h, bs
+
+        def trainable_parameters(self):
+            return {}
+
+        def update(self, _params):
+            pass
+
+    class FakeTextModel:
+        def __init__(self, training=True):
+            self.training = training
+            self.args = SimpleNamespace(
+                loop_core=slice(1, 2),
+                loop_config={"num_passes": 2},
+            )
+            self.layers = [FakeDecoderLayer(), FakeDecoderLayer(), FakeDecoderLayer()]
+
+        def message_input(self, bank, idx):
+            calls.append(("msg", idx))
+            return ("msgs", idx)
+
+        def _run_loop(self, h, cache, conv_mask):
+            calls.append(("orig", None))
+            return h, None
+
+    layers_mod = ModuleType("mlx_lm.models.inkling2.layers")
+    layers_mod._use_kernels = lambda: True
+    layers_mod._attention_reference = lambda *a, **k: a[0]
+    layers_mod.DecoderLayer = FakeDecoderLayer
+    layers_mod.unweighted_rms_norm = lambda x: x
+
+    model_mod = ModuleType("mlx_lm.models.inkling2.model")
+    model_mod.TextModel = FakeTextModel
+
+    fake_mx = SimpleNamespace(
+        float32="f32",
+        checkpoint=lambda fn: fn,
+        stop_gradient=lambda x: x,
+        concatenate=lambda xs, axis=0: xs[0],
+    )
+    monkeypatch.setattr(compat, "mx", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.inkling2.layers", layers_mod)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.inkling2.model", model_mod)
+
+    assert compat._inkling() is True
+
+    # Eval mode preserves original uncheckpointed loop.
+    eval_m = FakeTextModel(training=False)
+    eval_m._run_loop("h", [None] * 4, None)
+    assert calls == [("orig", None)]
+
+    # Training mode folds message_input inside checkpointed DecoderLayer call on loop_pass > 0.
+    calls.clear()
+
+    class FakeArr:
+        shape = (1,)
+
+        def astype(self, _):
+            return self
+
+        def __getitem__(self, _):
+            return self
+
+    train_m = FakeTextModel(training=True)
+    # Give prelude a non-None block_states via a stub first layer
+    orig_call = FakeDecoderLayer.__call__
+
+    def with_bs(self, h, bs, *, cache=None, conv_mask=None, messages=None):
+        orig_call(self, h, bs, cache=cache, conv_mask=conv_mask, messages=messages)
+        return FakeArr(), FakeArr()
+
+    FakeDecoderLayer.__call__ = with_bs
+    # Re-apply shouldn't double-wrap, and folded loop calls captured orig_decoder_call.
+    train_m.layers[0] = FakeDecoderLayer()
+    # Direct smoke on pass 0 + pass 1 via FakeArr:
+    train_m._run_loop(FakeArr(), [None] * 4, None)
+    assert any(kind == "msg" for kind, _ in calls)
+
+
+
 
 
 
