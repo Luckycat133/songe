@@ -103,11 +103,15 @@ def preview(config, store):
         if config.learning == "dreams":
             ensure_note_heldout(store)
         train = practice_steps(store)
+        from . import judged
+
         per = {}
         for s in heldout:
-            per[s["conversation"]] = per.get(s["conversation"], 0) + 1
+            if judged.guide_of(s):
+                per[s["conversation"]] = per.get(s["conversation"], 0) + 1
         real = sum(min(n, MOMENTS_PER_CONVERSATION) for n in per.values())
-        heldout = heldout + heldout_fill(store, config.min_heldout - real)
+        fill = max(config.min_heldout - real, judged.MOMENTS // 2)
+        heldout = heldout + heldout_fill(store, fill)
     else:
         train = [s for s in store.active_steps("train") if s["hindsight"]]
     info = {
