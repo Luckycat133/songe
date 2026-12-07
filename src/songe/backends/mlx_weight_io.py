@@ -167,11 +167,44 @@ def _mmap_ngram_embeddings(mx, model, model_path):
             )
             replaced += 1
         mod.ngram_embedding = new_tables
+        mod._songe_mmapped = True
+        cls = type(mod)
+        orig_call = getattr(cls, "__call__", None)
+        if callable(orig_call) and not getattr(orig_call, "__songe_precompute__", False):
+            def _wrapped_ngram_call(self, ids, cache=None, _orig=orig_call):
+                pre = getattr(self, "_songe_precomputed", None)
+                if pre is not None:
+                    return pre
+                return _orig(self, ids, cache)
+
+            _wrapped_ngram_call.__songe_precompute__ = True
+            cls.__call__ = _wrapped_ngram_call
     if replaced:
         weakref.finalize(model, _close_handles, keepalive)
     else:
         _close_handles(keepalive)
     return replaced
+
+
+@contextmanager
+def precompute_ngram_embeddings(mx, model, ids, cache=None):
+    """Evaluate mmap-offloaded NGramEmbedding tables ONCE outside value_and_grad
+    so np.asarray never triggers a host sync inside mx.checkpoint."""
+    active = []
+    for idx, layer in enumerate(getattr(model, "layers", ()) or ()):
+        ple = getattr(layer, "ple", None)
+        emb_mod = getattr(ple, "ple_embedding", None)
+        if emb_mod is not None and getattr(emb_mod, "_songe_mmapped", False):
+            layer_cache = cache[idx] if cache is not None and idx < len(cache) else None
+            emb = mx.stop_gradient(emb_mod(ids, layer_cache))
+            mx.eval(emb)
+            emb_mod._songe_precomputed = emb
+            active.append(emb_mod)
+    try:
+        yield
+    finally:
+        for emb_mod in active:
+            emb_mod._songe_precomputed = None
 
 
 def prepare_text_only_model(mx, model, model_path):

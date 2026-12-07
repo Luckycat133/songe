@@ -705,6 +705,32 @@ def test_prepare_text_only_model_drops_vision_and_mmaps_ngram(tmp_path, monkeypa
     mx.eval(got, ref)
     assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32)))) == 0.0
 
+    # Verify precompute_ngram_embeddings caches emb outside value_and_grad
+    calls = []
+
+    class FakeNGram(nn.Module):
+        def __init__(self, emb):
+            super().__init__()
+            self.ngram_embedding = [emb]
+            self._songe_mmapped = True
+
+        def __call__(self, ids, cache=None):
+            pre = getattr(self, "_songe_precomputed", None)
+            if pre is not None:
+                return pre
+            calls.append(1)
+            return self.ngram_embedding[0](ids)
+
+    ng = FakeNGram(model.ple.ngram_embedding[0])
+    host = SimpleNamespace(layers=[SimpleNamespace(ple=SimpleNamespace(ple_embedding=ng))])
+    with mlx_weight_io.precompute_ngram_embeddings(mx, host, idx):
+        out1 = ng(idx)
+        out2 = ng(idx)
+    assert len(calls) == 1
+    assert out1 is out2
+    assert getattr(ng, "_songe_precomputed", None) is None
+
+
 
 
 
