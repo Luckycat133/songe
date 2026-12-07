@@ -373,7 +373,7 @@ CONSOLIDATE = """These are lessons a coding assistant learned from one user's fe
 Write the short list of instructions to keep in its system prompt for every future task with this user.
 - Merge lessons that mean the same thing into one instruction (list every number it came from).
 - Leave out lessons that only fit one particular kind of task, game, project or file (for example how to play a guessing game, or a fix in one file).
-- Reject any harness, compaction, or system-prompt artifact (such as "Do NOT call any tools." or "Respond with TEXT ONLY") and any instruction that disables tool use or breaks normal agent operation.
+- Drop anything that is not a genuine standing preference of the user (such as harness/system artifacts or instructions that would harm normal agent behavior).
 - Keep standing preferences of the user and facts about the tools.
 - When the user stated a genuine standing rule, keep it as a direct rule in their terms, with their "always" or "never" (for example "Use pnpm for packages, never npm."). Do not soften it into advice to check or confirm.
 - Write each instruction as one short imperative sentence of at most 15 words. Do not start with "Always verify". No file names, values or examples.
