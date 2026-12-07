@@ -114,12 +114,12 @@ def checkpoint_policy(config):
 
 
 def weight_io_policy(config):
-    """Bind eligible Darwin MLX safetensors measurements to loader IO code.
+    """Bind eligible Darwin MLX safetensors measurements to loader IO policy.
 
-    The helper imports only stdlib; inspecting its source never loads MLX or
-    opens weight data. Other platforms, backends and formats retain old keys.
+    Uses an explicit version token from mlx_weight_io (bumped only when memory
+    behavior changes) rather than hashing raw source bytes of mlx.py /
+    mlx_weight_io.py, so routine code fixes never force full recalibrations.
     """
-    import hashlib
     import platform
     import sys
     from pathlib import Path
@@ -138,12 +138,7 @@ def weight_io_policy(config):
         if not model.is_dir() or not any(p.is_file() for p in model.glob("model*.safetensors")):
             return None
         from ..backends import mlx_weight_io
-        source = Path(mlx_weight_io.__file__)
-        return {"name": "darwin-owned-fd-nocache-v1",
-                "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-                # A caller rollback can stop using the helper while leaving
-                # its file installed. Bind both sides of the IO contract.
-                "caller_sha256": hashlib.sha256((source.parent / "mlx.py").read_bytes()).hexdigest()}
+        return {"name": getattr(mlx_weight_io, "WEIGHT_IO_POLICY", "darwin-owned-fd-nocache-v1")}
     except (ImportError, OSError):
         return None
 

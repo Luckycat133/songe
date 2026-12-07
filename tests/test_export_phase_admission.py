@@ -12,7 +12,7 @@ from songe import memory
 from songe.config import Config
 from songe.log import Store
 from songe.platform import Memory
-from songe.sleep import calibration_state, fuse
+from songe.sleep import calibration_state, fuse, sizing
 from tests.test_memory import Platform
 
 MODEL = "cpu-fixture/export-model"
@@ -102,7 +102,7 @@ def test_completed_phase_can_be_reused_while_global_calibration_partial(phase_ca
     result = fuse._export_admission(c.config, c.platform)
     host = math.ceil(30_000_000_000 * 1.346)
     assert result["admission_required_bytes"] == host + host // 20 - c.owned["bytes"]
-    assert result["margin_bytes"] == TOTAL // 10
+    assert result["margin_bytes"] == min(TOTAL // 10, sizing.RAM_RESERVE_MAX_BYTES)
     assert result["platform"] is c.platform
     assert "required_bytes" not in result and "child_bytes" not in result
     assert c.store.get("calibration") == before  # No record/profile writes.
@@ -370,7 +370,7 @@ def test_actual_fuse_call_receives_only_positive_admission_override(
     monkeypatch.setattr(fuse, "guarded_run", guarded)
     assert fuse.fuse(c.config, adapter, destination, platform=c.platform) == destination
     assert captured["admission_required_bytes"] > 0
-    assert captured["margin_bytes"] == TOTAL // 10
+    assert captured["margin_bytes"] == min(TOTAL // 10, sizing.RAM_RESERVE_MAX_BYTES)
     assert captured["platform"] is c.platform
     assert (
         not {

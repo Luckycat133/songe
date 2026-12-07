@@ -20,6 +20,9 @@ _F_NOCACHE = 48
 _FNOCACHE = 0x00040000  # Darwin kernel fileglob flag, observable via F_GETFL.
 _EAGER_BATCH_BYTES = 256 * 1024 * 1024
 _NGRAM_MMAP_MIN_BYTES = 256 * 1024 * 1024
+# Explicit memory-contract version for calibration policy_key; bump only when
+# loader memory footprint actually changes instead of hashing raw source bytes.
+WEIGHT_IO_POLICY = "darwin-owned-fd-nocache-v2"
 
 
 def _drop_unused_vision(model):

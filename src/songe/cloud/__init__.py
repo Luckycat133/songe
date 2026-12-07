@@ -92,6 +92,9 @@ class CloudSettings:
     # {night, provider, reason}: stopped for the rest of that night (the
     # plan's usage limit, the CLI missing, two timeouts in a row).
     limited: dict = field(default_factory=dict)
+    fallback_provider: str = ""  # optional secondary provider on primary failure
+    fallback_base_url: str = ""
+    fallback_model: str = ""
 
     @property
     def agent(self):
@@ -130,6 +133,10 @@ class CloudSettings:
         calls = self.budget_calls
         if isinstance(calls, bool) or not isinstance(calls, int) or not 0 < calls <= MAX_CALLS:
             raise ValueError(f"Calls per night: a whole number from 1 to {MAX_CALLS}")
+        if self.fallback_provider and self.fallback_provider not in catalog.PROVIDERS:
+            raise ValueError("fallback_provider: " + " | ".join(catalog.PROVIDERS))
+        if not isinstance(self.fallback_model, str) or len(self.fallback_model) > 200:
+            raise ValueError("fallback_model: a model id")
 
 
 def load(store) -> CloudSettings:
@@ -363,6 +370,25 @@ def _client():
     return client
 
 
+def _is_local_custom(settings: CloudSettings) -> bool:
+    if settings.provider != "custom" or not settings.base_url:
+        return False
+    return urlparse(settings.base_url).hostname in {"localhost", "127.0.0.1", "::1"}
+
+
+def _fallback_settings(settings: CloudSettings) -> CloudSettings | None:
+    if not settings.fallback_provider or not settings.fallback_model:
+        return None
+    pricing = {"prompt": 0.0, "completion": 0.0} if settings.fallback_model.endswith(":free") else {}
+    return replace(
+        settings,
+        provider=settings.fallback_provider,
+        base_url=settings.fallback_base_url if settings.fallback_provider == "custom" else "",
+        model=settings.fallback_model,
+        pricing=pricing,
+    )
+
+
 def complete(store, messages, *, purpose, max_tokens=1024, temperature=0.0, dream=None) -> Reply:
     """Ask the cloud model. Redacted, budgeted and logged; raises
     Unavailable(reason) whenever the caller should use the local model."""
@@ -377,6 +403,17 @@ def complete(store, messages, *, purpose, max_tokens=1024, temperature=0.0, drea
         return _send(store, settings, key, messages, purpose=purpose, max_tokens=max_tokens,
                      temperature=temperature, dream=dream)
     except CloudError as exc:
+        fb = _fallback_settings(settings)
+        if fb is not None:
+            fb_key = None if fb.agent else keys.load_fallback(store.root)[0]
+            if fb.agent or fb_key:
+                try:
+                    return _send(
+                        store, fb, fb_key, messages, purpose=purpose,
+                        max_tokens=max_tokens, temperature=temperature, dream=dream,
+                    )
+                except CloudError:
+                    pass
         if exc.limit:
             # The plan's limit: no more asking tonight; tomorrow night it runs again.
             _stop_tonight(store, exc.reason)
@@ -387,7 +424,7 @@ def complete(store, messages, *, purpose, max_tokens=1024, temperature=0.0, drea
         elif settings.agent and exc.timeout and ledger.timed_out_twice(store, settings.provider_label):
             # 180 s each: a Dream must not wait on it call after call.
             _stop_tonight(store, f"{settings.provider_label} timed out twice · stopped for tonight")
-        elif exc.auth:
+        elif exc.auth and not _is_local_custom(settings):
             _turn_off(store, f"{exc.reason} · Frontier distillation turned off · songe distill on to fix")
         raise Unavailable(exc.reason) from exc
 
@@ -511,7 +548,8 @@ def _probe_agent(store, settings):
 # ---- changing settings (CLI and dashboard) ----
 
 EDITABLE = {"enabled", "provider", "base_url", "model", "budget_usd", "budget_calls", "api_key",
-            "accept_disclaimer", "accept_codex_file_access"}
+            "accept_disclaimer", "accept_codex_file_access",
+            "fallback_provider", "fallback_base_url", "fallback_model", "fallback_api_key"}
 CONNECTION = ("provider", "base_url", "model")
 
 
@@ -531,14 +569,15 @@ def update(store, changes: dict) -> tuple[CloudSettings, ProbeResult | None]:
             raise ValueError("accept_disclaimer: the current disclaimer version")
         candidate.disclaimer_version = CLOUD_DISCLAIMER_VERSION
         candidate.disclaimer_accepted_at = time.time()
-    for name in ("enabled", "provider", "base_url", "model", "budget_usd", "budget_calls"):
+    for name in ("enabled", "provider", "base_url", "model", "budget_usd", "budget_calls",
+                 "fallback_provider", "fallback_base_url", "fallback_model"):
         if name in changes:
             value = changes[name]
-            if name in {"provider", "base_url", "model"}:
+            if name in {"provider", "base_url", "model", "fallback_provider", "fallback_base_url", "fallback_model"}:
                 if not isinstance(value, str):
                     raise ValueError(f"{name}: text")
                 value = value.strip()
-                if name == "base_url":
+                if name in {"base_url", "fallback_base_url"}:
                     value = value.rstrip("/")
             setattr(candidate, name, value)
     if candidate.provider == "openrouter" or candidate.agent:
@@ -596,6 +635,14 @@ def update(store, changes: dict) -> tuple[CloudSettings, ProbeResult | None]:
     if new_key is not None:
         candidate.key_store = keys.save(store.root, new_key)
         candidate.key_tail = keys.masked(new_key)
+    new_fb_key = changes.get("fallback_api_key")
+    if new_fb_key is not None:
+        if not isinstance(new_fb_key, str):
+            raise ValueError("fallback_api_key: the key, as text")
+        if new_fb_key.strip():
+            keys.save_fallback(store.root, new_fb_key.strip())
+        else:
+            keys.delete_fallback(store.root)
     save(store, candidate)
     return candidate, result
 

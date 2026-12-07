@@ -18,8 +18,10 @@ from pathlib import Path
 from ..storage import atomic_write, private_acl
 
 ENV = "SONGE_CLOUD_API_KEY"
+FALLBACK_ENV = "SONGE_CLOUD_FALLBACK_API_KEY"
 SERVICE = "songe"
 FILE = "cloud-key"
+FALLBACK_FILE = "cloud-fallback-key"
 
 logger = logging.getLogger("songe")
 
@@ -113,6 +115,67 @@ def delete(root: Path) -> None:
         except Exception:  # noqa: BLE001 - nothing stored there
             pass
     _file(root).unlink(missing_ok=True)
+
+
+def _fallback_account(root: Path) -> str:
+    digest = hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:12]
+    return f"cloud-fallback-api-key:{digest}"
+
+
+def _fallback_file(root: Path) -> Path:
+    return Path(root) / FALLBACK_FILE
+
+
+def save_fallback(root: Path, key: str) -> str:
+    """Store optional fallback provider key in keychain or user-only file."""
+    key = (key or "").strip()
+    if not key:
+        raise ValueError("The fallback API key is empty")
+    chain = keychain()
+    if chain is not None:
+        try:
+            chain.set_password(SERVICE, _fallback_account(root), key)
+            _fallback_file(root).unlink(missing_ok=True)
+            return "keychain"
+        except Exception as exc:  # noqa: BLE001
+            logger.info("cloud_fallback_keychain_refused %s", exc)
+    path = _fallback_file(root)
+    atomic_write(path, key.encode())
+    path.chmod(0o600)
+    if os.name == "nt":
+        private_acl(path)
+    return "file"
+
+
+def load_fallback(root: Path) -> tuple[str, str]:
+    """(key, source) for optional fallback provider, or ('', '')."""
+    env = os.environ.get(FALLBACK_ENV, "").strip()
+    if env:
+        return env, "environment"
+    chain = keychain()
+    if chain is not None:
+        try:
+            key = chain.get_password(SERVICE, _fallback_account(root))
+        except Exception as exc:  # noqa: BLE001
+            logger.info("cloud_fallback_keychain_unreadable %s", exc)
+            key = None
+        if key:
+            return key, "keychain"
+    try:
+        key = _fallback_file(root).read_text(encoding="utf-8").strip()
+    except OSError:
+        key = ""
+    return (key, "file") if key else ("", "")
+
+
+def delete_fallback(root: Path) -> None:
+    chain = keychain()
+    if chain is not None:
+        try:
+            chain.delete_password(SERVICE, _fallback_account(root))
+        except Exception:  # noqa: BLE001
+            pass
+    _fallback_file(root).unlink(missing_ok=True)
 
 
 def masked(key: str) -> str:

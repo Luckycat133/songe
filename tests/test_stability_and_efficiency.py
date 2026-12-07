@@ -731,6 +731,83 @@ def test_prepare_text_only_model_drops_vision_and_mmaps_ngram(tmp_path, monkeypa
     assert getattr(ng, "_songe_precomputed", None) is None
 
 
+def test_weight_io_policy_uses_explicit_version_not_source_bytes(tmp_path):
+    from songe.backends import mlx_weight_io
+    from songe.config import Config
+    from songe.sleep import calibration_state
+
+    model = tmp_path / "m"
+    model.mkdir()
+    (model / "model.safetensors").write_bytes(b"stub")
+    cfg = Config(model=str(model), backend="mlx")
+    policy = calibration_state.weight_io_policy(cfg)
+    assert policy == {"name": mlx_weight_io.WEIGHT_IO_POLICY}
+    assert "sha256" not in policy
+    assert "caller_sha256" not in policy
+
+
+def test_cloud_fallback_and_local_401_stays_enabled(tmp_path, monkeypatch):
+    import httpx
+    import pytest
+
+    from songe import cloud
+    from songe.cloud import client, keys, ledger
+    from songe.log import Store
+
+    store = Store(tmp_path / "inst")
+    monkeypatch.setattr(keys, "BACKEND", False)
+    keys.save(store.root, "local-key")
+    keys.save_fallback(store.root, "sk-or-test-free")
+    cloud.save(
+        store,
+        cloud.CloudSettings(
+            enabled=True,
+            provider="custom",
+            base_url="http://127.0.0.1:18090/v1",
+            model="gemini-4-carbon",
+            disclaimer_version=99,
+            fallback_provider="openrouter",
+            fallback_model="nvidia/nemotron-3.5-super-vl:free",
+        ),
+    )
+
+    seen_urls = []
+
+    def handler(request):
+        seen_urls.append(str(request.url))
+        if "127.0.0.1:18090" in str(request.url):
+            return httpx.Response(401, json={"error": {"message": "cookie expired"}})
+        return httpx.Response(
+            200,
+            json={
+                "model": "nvidia/nemotron-3.5-super-vl:free",
+                "choices": [{"message": {"content": "YES"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.0},
+            },
+        )
+
+    monkeypatch.setattr(client, "TRANSPORT", httpx.MockTransport(handler))
+    reply = cloud.complete(store, [{"role": "user", "content": "hi"}], purpose="judge")
+    assert reply.text == "YES"
+    assert reply.model == "nvidia/nemotron-3.5-super-vl:free"
+    assert cloud.load(store).enabled is True
+    assert any("127.0.0.1:18090" in u for u in seen_urls)
+    assert any("openrouter.ai" in u for u in seen_urls)
+
+    # Even when both primary (local 401) and fallback (429) fail, local gateway stays enabled.
+    def both_fail(request):
+        if "127.0.0.1:18090" in str(request.url):
+            return httpx.Response(401, json={"error": {"message": "cookie expired"}})
+        return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+    monkeypatch.setattr(client, "TRANSPORT", httpx.MockTransport(both_fail))
+    with pytest.raises(cloud.Unavailable):
+        cloud.complete(store, [{"role": "user", "content": "hi"}], purpose="judge")
+    assert cloud.load(store).enabled is True
+    assert len(ledger.calls(store)) >= 3
+
+
+
 
 
 
