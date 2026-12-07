@@ -141,13 +141,17 @@ def judged_reason(judged, change, margin):
     notes: the candidate must be clearly better."""
     wins = sum(a["outcome"] == "win" for a in judged)
     losses = sum(a["outcome"] == "loss" for a in judged)
+    learned = max((int(a.get("learned") or 0) for a in judged), default=0)
     if any(a.get("served") for a in judged):
         # Worse only beyond what a judge that is right four times in five
         # gives by chance: an equally good version got 3 against 8 before
         # (WORSE_Z, a one-sided 5% on the moments that got a verdict).
         if losses - wins > WORSE_Z * math.sqrt(losses + wins):
             return f"Worse than what you have now: better on {wins}, worse on {losses}"
-        if wins <= losses:
+        # If Quick Dream notes graduated out of the prompt (learned > 0),
+        # matching the full-prompt incumbent without degradation (wins >= losses)
+        # is a strict improvement (shorter prompt + internalized habit).
+        if wins < losses or (wins == losses and learned <= 0):
             return f"Not better than what you have now: better on {wins}, worse on {losses}"
         return None
     if wins <= losses or change <= margin:

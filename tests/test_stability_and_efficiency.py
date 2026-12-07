@@ -631,6 +631,82 @@ def test_compat_inkling_folds_message_input_inside_checkpoint(monkeypatch):
     assert any(kind == "msg" for kind, _ in calls)
 
 
+def test_prepare_text_only_model_drops_vision_and_mmaps_ngram(tmp_path, monkeypatch):
+    import json
+    import struct
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    import numpy as np
+    from mlx.utils import tree_flatten
+
+    from songe.backends import mlx_weight_io
+
+    # Build a tiny safetensors file with 1 quantized ngram table (4 rows, dim=64).
+    w = np.arange(4 * 8, dtype=np.uint32).reshape(4, 8)
+    s = np.ones((4, 1), dtype=np.uint16) * 0x3F80  # bf16 1.0
+    b = np.zeros((4, 1), dtype=np.uint16)
+    prefix = "ple.ngram_embedding.0"
+    raw_chunks = [
+        (f"{prefix}.weight", "U32", list(w.shape), w.tobytes()),
+        (f"{prefix}.scales", "BF16", list(s.shape), s.tobytes()),
+        (f"{prefix}.biases", "BF16", list(b.shape), b.tobytes()),
+    ]
+    header, offset, blobs = {}, 0, []
+    for k, dt, shape, data in raw_chunks:
+        header[k] = {"dtype": dt, "shape": shape, "data_offsets": [offset, offset + len(data)]}
+        offset += len(data)
+        blobs.append(data)
+    hbytes = json.dumps(header).encode("utf-8")
+    (tmp_path / "model-00001.safetensors").write_bytes(
+        struct.pack("<Q", len(hbytes)) + hbytes + b"".join(blobs)
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: "model-00001.safetensors" for k, *_ in raw_chunks}}),
+        encoding="utf-8",
+    )
+
+    class FakeQuantEmb(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.group_size, self.bits, self.mode = 64, 4, "affine"
+            self.weight = mx.array(w)
+            self.scales = mx.array(s).view(mx.bfloat16)
+            self.biases = mx.array(b).view(mx.bfloat16)
+
+    class FakePLE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.ngram_embedding = [FakeQuantEmb()]
+
+    class FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vision_tower = nn.Linear(4, 4)
+            self.ple = FakePLE()
+
+    model = FakeModel()
+    monkeypatch.setattr(mlx_weight_io, "_NGRAM_MMAP_MIN_BYTES", 1)
+    info = mlx_weight_io.prepare_text_only_model(mx, model, tmp_path)
+    assert info == {"dropped_vision": True, "mmapped_ngram_tables": 1}
+    assert model.vision_tower is None
+    assert tree_flatten(model.parameters()) == []
+
+    idx = mx.array([[0, 2]])
+    got = model.ple.ngram_embedding[0](idx)
+    ref = mx.dequantize(
+        mx.array(w[[0, 2]]),
+        mx.array(s[[0, 2]]).view(mx.bfloat16),
+        mx.array(b[[0, 2]]).view(mx.bfloat16),
+        group_size=64,
+        bits=4,
+        mode="affine",
+    )
+    mx.eval(got, ref)
+    assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32)))) == 0.0
+
+
+
 
 
 

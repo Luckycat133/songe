@@ -1255,9 +1255,12 @@ def run(
 
         moments = judged.moments(heldout) if config.learning == "dreams" else []
         before_answers = {}
+        before_raw = {}
         # The user is served the version in use with the Quick Dream notes in
         # the prompt, so that is what it answers with here. The candidate
         # answers with the notes that would stay beside it (judged_outcomes).
+        # When no note leaves yet (gone == 0), comparing against raw incumbent
+        # (notes="") prevents the Quick Dream prompt from masking weight gains.
         from .. import quick
 
         notes_now = quick.block(quick.active(store)) if moments else ""
@@ -1265,6 +1268,13 @@ def run(
             try:
                 before_answers = judged.answers(
                     backend, journal, moments, "before", check, kept_as=kept_incumbent, notes=notes_now
+                )
+                before_raw = (
+                    before_answers
+                    if not notes_now
+                    else judged.answers(
+                        backend, journal, moments, "before-raw", check, kept_as=kept_incumbent, notes=""
+                    )
                 )
             except (Interrupted, MemoryError):
                 raise
@@ -1336,18 +1346,22 @@ def run(
                 name = f"scale-{scale}"
                 while True:
                     staying, gone = notes_beside(scale)
+                    if gone > 0 or not notes_now:
+                        base_answers, eval_notes, eval_name = before_answers, staying, name
+                    else:
+                        base_answers, eval_notes, eval_name = before_raw, "", f"{name}-raw"
                     after_answers = judged.answers(
-                        backend, journal, moments, name, check, notes=staying
+                        backend, journal, moments, eval_name, check, notes=eval_notes
                     )
                     rows = judged.judge(
-                        backend, journal, moments, before_answers, after_answers, name, check,
+                        backend, journal, moments, base_answers, after_answers, eval_name, check,
                         store=store)
-                    back = judged.kept_back(learned_now(scale), rows, session)
+                    back = judged.kept_back(learned_now(scale), rows, session) if gone > 0 else set()
                     if not back:
                         break
                     kept_back.setdefault(scale, set()).update(back)
                     name = f"scale-{scale}-kept-{len(kept_back[scale])}"
-                judged_as[scale] = name
+                judged_as[scale] = eval_name
                 return {r["id"]: r | {"served": True, "learned": gone} for r in rows}
             except (Interrupted, MemoryError):
                 raise

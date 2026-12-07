@@ -3,18 +3,182 @@
 No MLX import at module import, global vnode flag, guard changes or model writes. The caller
 must keep this synchronous context until all lazy model parameters are evaluated.
 """
-from contextlib import contextmanager
 import inspect
+import json
+import mmap
 import os
-from pathlib import Path
 import stat
+import struct
 import sys
 import threading
+import weakref
+from contextlib import contextmanager
+from pathlib import Path
 
 _LOCK = threading.RLock()
 _F_NOCACHE = 48
 _FNOCACHE = 0x00040000  # Darwin kernel fileglob flag, observable via F_GETFL.
 _EAGER_BATCH_BYTES = 256 * 1024 * 1024
+_NGRAM_MMAP_MIN_BYTES = 256 * 1024 * 1024
+
+
+def _drop_unused_vision(model):
+    """Drop VLM vision encoders before parameter realization: Songe MLX
+    training/evaluation runs strictly on text tokens and exports LoRA only."""
+    dropped = False
+    for container in (model, getattr(model, "model", None)):
+        if container is None:
+            continue
+        for attr in ("vision_tower", "visual", "vision_model"):
+            if getattr(container, attr, None) is not None:
+                setattr(container, attr, None)
+                dropped = True
+    return dropped
+
+
+def _make_mmap_quantized_embedding(mx, nn, np, w_view, s_view, b_view, *, group_size, bits, mode, keepalive):
+    class MmapQuantizedEmbedding(nn.Module):
+        """Read-only mmap lookup for frozen multi-GB N-gram embedding tables.
+
+        Holds zero MLX parameter arrays so model realization never pulls 10M-row
+        hash tables into wired/GPU memory; gathers only the active tokens' rows.
+        """
+
+        def __init__(self):
+            super().__init__()
+            self._w = w_view
+            self._s = s_view
+            self._b = b_view
+            self._group_size = group_size
+            self._bits = bits
+            self._mode = mode
+            self._keepalive = keepalive
+
+        def __call__(self, x):
+            idx = np.asarray(mx.stop_gradient(x), dtype=np.int64)
+            w = mx.array(self._w[idx])
+            s = mx.array(self._s[idx]).view(mx.bfloat16)
+            b = mx.array(self._b[idx]).view(mx.bfloat16)
+            return mx.dequantize(
+                w, s, b, group_size=self._group_size, bits=self._bits, mode=self._mode
+            )
+
+    return MmapQuantizedEmbedding()
+
+
+def _mmap_ngram_embeddings(mx, model, model_path):
+    """Replace huge frozen quantized NGramEmbedding tables (e.g. Qwen4's 11.5 GB
+    10M-row PLE tables) with read-only mmap gatherers before lazy eval."""
+    root = Path(model_path).expanduser()
+    if not root.is_dir():
+        return 0
+    index_path = root / "model.safetensors.index.json"
+    if not index_path.is_file():
+        return 0
+    import mlx.nn as nn
+    import numpy as np
+
+    candidates = [
+        (prefix, mod)
+        for prefix, mod in model.named_modules()
+        if isinstance(getattr(mod, "ngram_embedding", None), list)
+        and mod.ngram_embedding
+        and all(
+            hasattr(t, "weight") and hasattr(t, "scales") and hasattr(t, "biases")
+            for t in mod.ngram_embedding
+        )
+    ]
+    if not candidates:
+        return 0
+    total_bytes = sum(
+        t.weight.nbytes + t.scales.nbytes + t.biases.nbytes
+        for _, mod in candidates
+        for t in mod.ngram_embedding
+    )
+    if total_bytes < _NGRAM_MMAP_MIN_BYTES:
+        return 0
+    weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map") or {}
+    needed_files = set()
+    for prefix, mod in candidates:
+        for h in range(len(mod.ngram_embedding)):
+            for suf in ("weight", "scales", "biases"):
+                fname = weight_map.get(f"{prefix}.ngram_embedding.{h}.{suf}")
+                if not fname:
+                    return 0
+                needed_files.add(fname)
+
+    handles = {}
+
+    def _close_handles(items):
+        for fp, mm in items:
+            try:
+                mm.close()
+            except Exception:
+                pass
+            try:
+                fp.close()
+            except Exception:
+                pass
+
+    headers, data_starts = {}, {}
+    try:
+        for fname in sorted(needed_files):
+            fp = (root / fname).open("rb")
+            mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+            hlen = struct.unpack("<Q", mm[:8])[0]
+            headers[fname] = json.loads(mm[8 : 8 + hlen])
+            data_starts[fname] = 8 + hlen
+            handles[fname] = (fp, mm)
+    except Exception:
+        _close_handles(handles.values())
+        return 0
+
+    keepalive = list(handles.values())
+    replaced = 0
+    for prefix, mod in candidates:
+        new_tables = []
+        for h, table in enumerate(mod.ngram_embedding):
+            views = {}
+            for suf, np_dt in (("weight", np.uint32), ("scales", np.uint16), ("biases", np.uint16)):
+                key = f"{prefix}.ngram_embedding.{h}.{suf}"
+                fname = weight_map[key]
+                meta = headers[fname][key]
+                s, e = meta["data_offsets"]
+                off = data_starts[fname] + s
+                views[suf] = np.frombuffer(
+                    handles[fname][1],
+                    dtype=np_dt,
+                    count=(e - s) // np.dtype(np_dt).itemsize,
+                    offset=off,
+                ).reshape(meta["shape"])
+            new_tables.append(
+                _make_mmap_quantized_embedding(
+                    mx,
+                    nn,
+                    np,
+                    views["weight"],
+                    views["scales"],
+                    views["biases"],
+                    group_size=getattr(table, "group_size", 64),
+                    bits=getattr(table, "bits", 4),
+                    mode=getattr(table, "mode", "affine"),
+                    keepalive=keepalive,
+                )
+            )
+            replaced += 1
+        mod.ngram_embedding = new_tables
+    if replaced:
+        weakref.finalize(model, _close_handles, keepalive)
+    else:
+        _close_handles(keepalive)
+    return replaced
+
+
+def prepare_text_only_model(mx, model, model_path):
+    """Trim unused vision encoders and mmap-offload frozen multi-GB N-gram tables."""
+    dropped = _drop_unused_vision(model)
+    mmapped = _mmap_ngram_embeddings(mx, model, model_path)
+    return {"dropped_vision": dropped, "mmapped_ngram_tables": mmapped}
 
 
 def load_eager_bounded(mx, load, model):
@@ -39,6 +203,7 @@ def load_eager_bounded(mx, load, model):
     from mlx.utils import tree_flatten
 
     loaded = load(model, lazy=True)
+    prepare_text_only_model(mx, loaded[0], model)
     batch, size = [], 0
 
     def realize():

@@ -131,13 +131,17 @@ def test_rows_judged_as_served_must_not_be_clearly_worse_and_must_win_more():
     # Without notes: ties and one win against one loss are not clearly better.
     assert decide(before, rows(ties), **kw).reason.startswith("Not clearly better")
     assert decide(before, rows(mixed), **kw).reason.startswith("Not clearly better")
-    # As served: one moment won is enough ...
+    # As served: one moment won is enough; when notes graduate (learned > 0),
+    # non-degradation (wins >= losses) also passes, while net losses still fail.
     assert decide(before, rows(["win"] + ["tie"] * 5, served=True, learned=0), **kw).accepted
     assert judged_check(rows(["win"] + ["tie"] * 5, served=True, learned=0)) is None
-    # ... a draw or one moment more lost is not, whatever was learned ...
     for outcomes in (ties, mixed, worse):
-        d = decide(before, rows(outcomes, served=True, learned=3), **kw)
+        d = decide(before, rows(outcomes, served=True, learned=0), **kw)
         assert not d.accepted and d.reason.startswith("Not better than what you have now")
+    for outcomes in (ties, mixed):
+        assert decide(before, rows(outcomes, served=True, learned=3), **kw).accepted
+    d = decide(before, rows(worse, served=True, learned=3), **kw)
+    assert not d.accepted and d.reason.startswith("Not better than what you have now")
     # ... and clearly more lost than won is called worse.
     lost = ["loss"] * 3 + ["tie"] * 3
     d = decide(before, rows(lost, served=True, learned=3), **kw)
@@ -162,9 +166,10 @@ def served_rows(better, worse, same, **extra):
     "better,worse,same,learned,accepted,reason",
     [
         (2, 0, 22, 0, True, None),
+        (0, 0, 24, 0, False, "Not better than what you have now: better on 0, worse on 0"),
         (0, 2, 22, 2, False, "Not better than what you have now: better on 0, worse on 2"),
-        (1, 1, 22, 2, False, "Not better than what you have now: better on 1, worse on 1"),
-        (0, 0, 24, 3, False, "Not better than what you have now: better on 0, worse on 0"),
+        (1, 1, 22, 2, True, None),
+        (0, 0, 24, 3, True, None),
         (1, 6, 17, 3, False, "Worse than what you have now: better on 1, worse on 6"),
     ],
 )
