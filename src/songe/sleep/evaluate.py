@@ -557,6 +557,8 @@ def evaluate(
     )
     if not rows:
         return drift
+    if callable(refs):
+        refs = refs()  # computed only when held-out KL rows are actually needed
     rows = checkpoint.setdefault("rows", [])
     decode = getattr(candidate, "sample_text", None) if identical else None
     for r in refs[len(rows) :]:

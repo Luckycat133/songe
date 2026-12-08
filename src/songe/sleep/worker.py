@@ -1129,7 +1129,19 @@ def run(
                 gate_progress("refs:" + name, len(rows))
             return rows
 
-        refs = reference_set("references", heldout)
+        # Held-out references are only needed if a candidate survives drift and
+        # judged_check and reaches held-out KL rows; compute lazily on original
+        # base weights so early-rejected candidates never pay hours of upfront
+        # long-context reference sampling.
+        refs_memo = []
+
+        def heldout_refs():
+            if not refs_memo:
+                backend.scale_delta(baseline, trained, 0)
+                refs_memo.append(reference_set("references", heldout))
+                load_incumbent()
+            return refs_memo[0]
+
         drift_refs = reference_set("drift-references", drift_set)
         # The bundled prompts' references only when the drift set cannot
         # decide (evaluate asks for them then), once per cycle.
@@ -1175,7 +1187,7 @@ def run(
             result = evaluate(
                 backend,
                 candidate,
-                refs,
+                heldout_refs,
                 general_refs,
                 drift_refs=drift_refs,
                 checkpoint=cache,

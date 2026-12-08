@@ -898,6 +898,35 @@ def test_calibrate_skips_model_load_when_tokenizer_shows_pool_covered(tmp_path, 
     assert updated["progress"]["complete"] is True
 
 
+def test_evaluate_skips_lazy_heldout_refs_when_rows_false():
+    from songe.sleep.evaluate import evaluate
+
+    called = []
+
+    def lazy_refs():
+        called.append("refs")
+        return []
+
+    class FakeCandidate:
+        config = SimpleNamespace(min_drift=10, general_drift_limit=0.05)
+
+        def check(self):
+            pass
+
+    drift = evaluate(
+        None,
+        FakeCandidate(),
+        lazy_refs,
+        lambda: [],
+        drift_refs=[],
+        identical=True,
+        rows=False,
+    )
+    assert drift is None
+    assert called == []
+
+
+
 
 
 
