@@ -89,8 +89,12 @@ def read_bindings(filename, native_url):
         if type(port) is not int or not 1024 <= port <= 65535 or port == native_port or port in ports:
             raise ValueError("Splash requires a distinct private loopback port per binding")
         ports.add(port)
-        artifact = _directory(row.get("artifact"))
-        draft = _directory(row.get("draft"))
+        try:
+            artifact = _directory(row.get("artifact"))
+            draft = _directory(row.get("draft"))
+        except FileNotFoundError:
+            # Skip bindings whose external model volume is temporarily offline.
+            continue
         model = _identifier(row.get("model", raw))
         fused = row.get("fused_manifest")
         if fused is not None and (not isinstance(fused, str) or not Path(fused).is_absolute()):
