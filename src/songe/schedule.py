@@ -2114,12 +2114,19 @@ class ModelScheduler(Scheduler):
                 )
             )
 
+        def model_present(m):
+            path = (m.get("config") or {}).get("model") or self.config_for(m["id"]).model
+            if isinstance(path, str) and path and Path(path).is_absolute():
+                return Path(path).exists()
+            return True
+
         return [
             m
             for m in summaries(self.installation_config, self.installation_store)
             if m["id"] not in excluded
             and m["enabled"]
             and m["support"] != "unsupported"
+            and model_present(m)
             and may_start(m)
             and (
                 m["pending"]

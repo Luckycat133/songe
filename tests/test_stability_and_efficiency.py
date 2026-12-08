@@ -420,22 +420,15 @@ def test_compat_qwen4_exp_patches_stop_gradient(monkeypatch):
     monkeypatch.setattr(compat, "mx", fake_mx)
 
     class FakeNGram:
-        def __call__(self, ids, cache=None):
-            return ("ngram", ids, cache)
-
-    class FakeQSA:
-        def __call__(self, x, cache=None, positions=None):
-            return ("tok", "valid") if x is not None else None
+        def __call__(self, ids, cache=None, *, extra=None):
+            return ("ngram", ids, cache, extra)
 
     fake_mod = ModuleType("mlx_lm.models.qwen4_exp.layers")
     fake_mod.NGramEmbedding = FakeNGram
-    fake_mod.QSAIndexer = FakeQSA
     monkeypatch.setitem(sys.modules, "mlx_lm.models.qwen4_exp.layers", fake_mod)
 
     assert compat._qwen4_exp() is True
-    assert FakeNGram()("ids-val", "c") == ("ngram", ("stopped", "ids-val"), "c")
-    assert FakeQSA()("x") == (("stopped", "tok"), ("stopped", "valid"))
-    assert FakeQSA()(None) is None
+    assert FakeNGram()("ids-val", "c", extra=1) == ("ngram", ("stopped", "ids-val"), "c", 1)
     # Idempotent on second call
     assert compat._qwen4_exp() is False
 

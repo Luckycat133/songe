@@ -66,7 +66,10 @@ def fusion_policy(config):
     if not getattr(config, "splash_bindings_file", ""):
         return None
     from .fusion_profile import profile
-    row = profile(config)
+    try:
+        row = profile(config)
+    except OSError:
+        return None
     if row is None:
         return None
     import hashlib
