@@ -228,7 +228,9 @@ def test_qwen4_exp_real_model_grad_checkpoint_parity():
         assert abs(float(loss) - float(ref_loss)) < 1e-5
         max_diff = max(
             float(mx.max(mx.abs(a - b)))
-            for (_, a), (_, b) in zip(tree_flatten(ref_grads), tree_flatten(grads))
+            for (_, a), (_, b) in zip(
+                tree_flatten(ref_grads), tree_flatten(grads), strict=True
+            )
         )
         assert max_diff < 1e-5
     finally:
