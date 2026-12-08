@@ -103,48 +103,29 @@ def _sinkhorn():
 
 
 def _qwen4_exp():
-    """Stop gradients on integer indices inside Qwen4 layers under mx.checkpoint.
+    """Stop gradients on integer token ids passed into Qwen4 NGramEmbedding under mx.checkpoint.
 
-    mlx_lm's Qwen4 DecoderLayer passes integer token `ids` into NGramEmbedding
-    (gather) and returns non-stopped `tok` from QSAIndexer. Under MLX's
-    grad_checkpoint wrapper, tracing those integer arrays as checkpoint inputs
-    raises `ValueError: [gather] Cannot calculate VJP with respect to indices`.
+    When a Qwen4 DecoderLayer with PLE (`ple_layer_ids`) is wrapped by MLX's
+    `grad_checkpoint`, the integer token `ids` passed into `NGramEmbedding` are
+    traced as checkpoint inputs and trigger `ValueError: [gather] Cannot
+    calculate VJP with respect to indices` during backward.
     """
     module = sys.modules.get("mlx_lm.models.qwen4_exp.layers")
     if module is None:
         return False
-    patched = False
     ngram_cls = getattr(module, "NGramEmbedding", None)
-    if ngram_cls is not None:
-        original_ngram = ngram_cls.__dict__.get("__call__")
-        if original_ngram is not None and not getattr(
-            original_ngram, "__songe__", False
-        ):
+    if ngram_cls is None:
+        return False
+    original = ngram_cls.__dict__.get("__call__")
+    if original is None or getattr(original, "__songe__", False):
+        return False
 
-            def ngram_call(self, ids, cache=None, _original=original_ngram):
-                return _original(self, mx.stop_gradient(ids), cache)
+    def ngram_call(self, ids, *args, _original=original, **kwargs):
+        return _original(self, mx.stop_gradient(ids), *args, **kwargs)
 
-            ngram_call.__songe__ = True
-            ngram_cls.__call__ = ngram_call
-            patched = True
-    qsa_cls = getattr(module, "QSAIndexer", None)
-    if qsa_cls is not None:
-        original_qsa = qsa_cls.__dict__.get("__call__")
-        if original_qsa is not None and not getattr(original_qsa, "__songe__", False):
-
-            def qsa_call(
-                self, x, cache=None, positions=None, _original=original_qsa
-            ):
-                result = _original(self, x, cache, positions)
-                if result is None:
-                    return None
-                tok, valid = result
-                return mx.stop_gradient(tok), mx.stop_gradient(valid)
-
-            qsa_call.__songe__ = True
-            qsa_cls.__call__ = qsa_call
-            patched = True
-    return patched
+    ngram_call.__songe__ = True
+    ngram_cls.__call__ = ngram_call
+    return True
 
 
 def apply():
