@@ -43,6 +43,66 @@ from ..storage import private_dir, write_json
 
 # Tokens per no-gradient pass in the gate (see TorchBackend.read_chunk).
 GATE_READ_CHUNK = 4096
+# In Dreams mode when judged moments decide the gate (gate.py: KL is diagnostic
+# only), keep every judged moment and cap short unjudged held-out steps so a
+# large history (e.g. 1,500+ held-out steps) cannot turn a gate into a 10+ hour
+# stall. Non-Dreams / non-judged KL gates keep the full heldout set.
+UNJUDGED_HELDOUT_MAX_TOKENS = 32768
+JUDGED_HELDOUT_TARGET = 16
+
+
+def bound_judged_heldout(
+    heldout,
+    moment_ids,
+    *,
+    tokenizer=None,
+    config=None,
+    max_unjudged_tokens=UNJUDGED_HELDOUT_MAX_TOKENS,
+    target_steps=JUDGED_HELDOUT_TARGET,
+):
+    """Bound held-out steps for a judged Dreams gate before reference sampling.
+
+    - Empty `moment_ids` (non-Dreams or non-judged KL gate): returns `heldout`
+      unchanged so KL bootstrap retains every conversation.
+    - Non-empty `moment_ids`: keeps every judged moment (in `heldout` order)
+      and tops up with deterministic short unjudged steps
+      (`teacher_sequence <= max_unjudged_tokens`) only up to `target_steps`
+      (zero unjudged steps when judged moments already cover >= `target_steps`).
+    """
+    if not moment_ids:
+        return heldout
+    judged_ids = {s["id"] for s in heldout if s["id"] in moment_ids}
+    if not judged_ids:
+        return heldout
+    need = max(0, target_steps - len(judged_ids))
+    extra_ids = set()
+    if need > 0:
+        from .prompts import UnusableStep, paired_prompts
+
+        for step in heldout:
+            sid = step["id"]
+            if sid in judged_ids:
+                continue
+            seq = step.get("teacher_sequence")
+            if seq is None:
+                if tokenizer is not None and config is not None:
+                    try:
+                        student, teacher = paired_prompts(
+                            tokenizer, step, config, check_length=False
+                        )
+                    except UnusableStep:
+                        continue
+                    seq = max(len(student), len(teacher)) + config.response_tokens
+                elif step.get("teacher") is not None:
+                    seq = len(step["teacher"])
+                else:
+                    seq = 0
+            if seq <= max_unjudged_tokens:
+                extra_ids.add(sid)
+                if len(extra_ids) >= need:
+                    break
+    keep = judged_ids | extra_ids
+    return [s for s in heldout if s["id"] in keep]
 
 
 def files_fingerprint(path):
@@ -1064,6 +1124,31 @@ def run(
                 }
             )
 
+        # Under Dreams the gate judges what each version writes (judged.py).
+        # Determine judged moments up front so progress totals, pass keys, and
+        # lazy held-out reference sampling all agree on the bounded held-out set
+        # without ever sampling 1,500+ unjudged steps.
+        from . import judged
+
+        moments = judged.moments(heldout) if config.learning == "dreams" else []
+        moment_ids_box = [{m["id"] for m in moments}]
+        bounded_heldout_memo = []
+
+        def active_heldout():
+            mids = moment_ids_box[0]
+            if not mids:
+                return heldout
+            if not bounded_heldout_memo:
+                bounded_heldout_memo.append(
+                    bound_judged_heldout(
+                        heldout,
+                        mids,
+                        tokenizer=backend.tokenizer,
+                        config=backend.config,
+                    )
+                )
+            return bounded_heldout_memo[0]
+
         # Progress through the gate, in conversations measured: references
         # for the whole set, then the incumbent, then each strength tried.
         # A measured pass skips the bundled prompts when the drift set can
@@ -1080,7 +1165,7 @@ def run(
             groups = [{"conversation": s.get("conversation")} for s in drift_set]
             _, decided = drift_choice(None, values, groups, backend.config)
             bundled = (cache or {}).get("drifts") or decided["source"] != "drift"
-            return len(heldout) + len(drift_set) + (len(anchors) if bundled else 0)
+            return len(active_heldout()) + len(drift_set) + (len(anchors) if bundled else 0)
 
         def gate_progress(name, count, cache=None):
             if measured_counts.get(name) == count and name in pass_sizes:
@@ -1092,7 +1177,7 @@ def run(
             # bundled prompts' references count once they are requested.
             bundled = any(k.startswith("refs:general-references") for k in measured_counts)
             total = (
-                len(heldout) + len(drift_set) + len(anchors) if bundled else pass_size()
+                len(active_heldout()) + len(drift_set) + len(anchors) if bundled else pass_size()
             )
             total += sum(pass_sizes.values())
             total += pass_size() * max(0, 2 - len(pass_sizes))
@@ -1133,28 +1218,14 @@ def run(
         # judged_check and reaches held-out KL rows; compute lazily on original
         # base weights so early-rejected candidates never pay hours of upfront
         # long-context reference sampling.
-        # In Dreams mode when judged moments decide the gate (gate.py: KL is
-        # diagnostic only), skip unjudged >32K-token monster contexts so one
-        # giant tool-dump session cannot turn a 15-minute gate into a 20-hour
-        # stall; every judged moment and every <=32K held-out step still runs.
-        UNJUDGED_HELDOUT_MAX_TOKENS = 32768
         refs_memo = []
-        moment_ids_box = [set()]
 
         def heldout_refs():
             if not refs_memo:
+                steps = active_heldout()
                 backend.scale_delta(baseline, trained, 0)
-                all_refs = reference_set("references", heldout)
+                all_refs = reference_set("references", steps)
                 load_incumbent()
-                mids = moment_ids_box[0]
-                if mids:
-                    filtered = [
-                        r for r in all_refs
-                        if r["id"] in mids
-                        or len(r.get("teacher") or ()) <= UNJUDGED_HELDOUT_MAX_TOKENS
-                    ]
-                    if filtered:
-                        all_refs = filtered
                 refs_memo.append(all_refs)
             return refs_memo[0]
 
@@ -1185,7 +1256,7 @@ def run(
         def pass_name(name):
             # r2: how contexts are read (one layout, 4096-token chunks); rows
             # read another way are not comparable, so they are not resumed.
-            return name + "-r2-" + gate_key(heldout + anchors + drift_set)
+            return name + "-r2-" + gate_key(active_heldout() + anchors + drift_set)
 
         def measured(name, candidate, identical=False, kept_as=None, rows=True):
             name = pass_name(name)
@@ -1279,10 +1350,6 @@ def run(
 
         # Under Dreams the gate judges what each version writes (judged.py):
         # the version in use answers each moment now, while it is loaded.
-        from . import judged
-
-        moments = judged.moments(heldout) if config.learning == "dreams" else []
-        moment_ids_box[0] = {m["id"] for m in moments}
         before_answers = {}
         before_raw = {}
         # The user is served the version in use with the Quick Dream notes in
@@ -1313,6 +1380,7 @@ def run(
                 logging.getLogger("songe").warning("judged_unavailable %s: %s", type(exc).__name__, exc)
                 record["judged_error"] = type(exc).__name__
                 moments = []
+                moment_ids_box[0] = set()
 
         # Moments the lessons are not about (the drift set: the base was
         # right there and nothing was trained on them). Each version answers

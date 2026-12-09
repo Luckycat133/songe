@@ -926,6 +926,120 @@ def test_evaluate_skips_lazy_heldout_refs_when_rows_false():
     assert called == []
 
 
+def test_bound_judged_heldout_caps_unjudged_and_preserves_kl_only():
+    from songe.sleep import worker
+
+    judged_4 = [
+        {"id": f"j-{i}", "conversation": f"cj-{i}", "teacher_sequence": 60000}
+        for i in range(4)
+    ]
+    judged_24 = [
+        {"id": f"j-{i}", "conversation": f"cj-{i}", "teacher_sequence": 4096}
+        for i in range(24)
+    ]
+    huge_unjudged = [
+        {"id": f"huge-{i}", "conversation": f"ch-{i}", "teacher_sequence": 40000}
+        for i in range(10)
+    ]
+    short_unjudged = [
+        {"id": f"short-{i}", "conversation": f"cs-{i}", "teacher_sequence": 2048}
+        for i in range(110)
+    ]
+
+    # Non-judged / KL-only gate (empty moment_ids): keeps full heldout unchanged.
+    full = judged_4 + huge_unjudged + short_unjudged
+    assert worker.bound_judged_heldout(full, set()) == full
+
+    # Judged gate with 4 moments (even >32K) + 120 unjudged: keeps all 4 judged
+    # moments + 12 short unjudged steps (target=16), skipping >32K unjudged.
+    bounded_small = worker.bound_judged_heldout(full, {s["id"] for s in judged_4})
+    assert len(bounded_small) == worker.JUDGED_HELDOUT_TARGET
+    ids_small = [s["id"] for s in bounded_small]
+    assert ids_small[:4] == [f"j-{i}" for i in range(4)]
+    assert not any(sid.startswith("huge-") for sid in ids_small)
+    assert ids_small[4:] == [f"short-{i}" for i in range(worker.JUDGED_HELDOUT_TARGET - 4)]
+
+    # Judged gate with 24 moments >= target (16) + 120 unjudged: keeps all 24
+    # judged moments and 0 unjudged steps.
+    full_24 = judged_24 + huge_unjudged + short_unjudged
+    bounded_24 = worker.bound_judged_heldout(full_24, {s["id"] for s in judged_24})
+    assert [s["id"] for s in bounded_24] == [f"j-{i}" for i in range(24)]
+
+
+def test_dreams_gate_heldout_refs_bounds_unjudged_steps_and_progress(config, store, monkeypatch):
+    from songe.platform import Accel
+    from songe.sleep import evaluate as evaluate_mod
+    from songe.sleep import gate, judged, worker
+    from songe.sleep.gate import Decision
+    from tests.test_dreams_cycle import Model, add_practice
+    from tests.test_schedule import good
+
+    Model.pools, Model.trained_units = [], []
+    config.learning = "dreams"
+    config.upstream, config.calibration_available = "mlx", True
+    config.min_train = config.min_heldout = config.min_new = 1
+    config.slice_limit = 100
+    config.example_limit = 0
+
+    # 120 held-out real steps across 120 conversations: judged.moments() picks 24,
+    # leaving 96+ unjudged steps that must NOT all be sampled in heldout_refs().
+    steps = [
+        {
+            "id": f"held-{i}",
+            "source_id": 10 + i,
+            "conversation": f"conv-{i}",
+            "split": "heldout",
+            "context": [{"role": "user", "content": f"Fix issue {i}"}],
+            "hindsight": [{"role": "user", "content": f"Use fix {i}"}],
+            "tools": [],
+        }
+        for i in range(120)
+    ]
+    store.sync_steps(steps)
+    add_practice(store, 3)
+    monkeypatch.setattr(worker, "probe", lambda: good())
+    monkeypatch.setattr(
+        worker,
+        "current",
+        lambda: SimpleNamespace(name="darwin", accelerators=lambda: [Accel("metal", "stand-in")]),
+    )
+    class JudgedModel(Model):
+        def sample(self, prompt, seed=0, **kwargs):
+            return super().sample(prompt, seed=seed)
+
+    monkeypatch.setattr(worker, "choose", lambda *a: JudgedModel)
+    monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
+    anchors = worker.general_steps()[:1]
+    monkeypatch.setattr(worker, "general_steps", lambda: anchors)
+
+    sampled_heldout_ids = []
+    real_references = evaluate_mod.references
+
+    def spy_references(base, ref_steps, *, cache=None):
+        for s in ref_steps:
+            if s.get("split") == "heldout":
+                sampled_heldout_ids.append(s["id"])
+        return real_references(base, ref_steps, cache=cache)
+
+    monkeypatch.setattr(evaluate_mod, "references", spy_references)
+
+    def reject(scaled, before, *a, **kw):
+        before()  # triggers heldout_refs() and incumbent rows
+        return None, Decision(False, "Test rejection"), {}
+
+    monkeypatch.setattr(gate, "choose_scale", reject)
+
+    worker.run(config, store)
+    assert len(sampled_heldout_ids) == judged.MOMENTS
+    assert len(sampled_heldout_ids) < 120
+    # Every judged moment is preserved in sampled heldout references.
+    progress = store.nights()[-1]["record"]["data_progress"]
+    assert progress["phase"] == "check" and progress["unit"] == "measured"
+    assert progress["completed"] * 3 == progress["total"] * 2 > 0
+    # Total reflects bounded 24 heldout + 1 anchor = 25 per pass * 3 passes = 75.
+    assert progress["total"] == (judged.MOMENTS + len(anchors)) * 3
+
+
 
 
 
