@@ -515,6 +515,123 @@ def read(response, schema=None):
     return {"error": f"no JSON (finish: {choice.get('finish_reason')})"}
 
 
+def _parse_cloud_json(text, schema=None):
+    """Parse JSON from a frontier cloud model's reply (plain or fenced)."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    name = only_list(schema)
+    try:
+        value = json.loads(cleaned)
+    except ValueError:
+        value = parse(cleaned)
+    if isinstance(value, list) and name:
+        value = {name: value}
+    return value if isinstance(value, dict) else None
+
+
+class CloudReader:
+    """Ask the configured frontier cloud model (songe.cloud) to read sessions.
+
+    Zero local GPU usage: only implements the structured JSON `ask()` contract
+    used by `reading.read()` (extract/retire/fold), sharing `reading_cache`
+    across all local learners by cloud provider + model identity.
+    """
+
+    def __init__(self, store, *, still_idle=None, max_tokens=4096):
+        from .. import cloud
+
+        self.store = store
+        self.still_idle = still_idle
+        self.max_tokens = max_tokens
+        settings = cloud.load(store)
+        self.model = settings.model
+        self.cache_identity = f"cloud:{settings.provider}:{settings.model}"
+        self.calls = self.cached = 0
+        self.forced = self.cut_off = self.tokens_out = 0
+        self.errors = 0
+        self.seconds = 0.0
+        self.unavailable = ""
+        self.failed_sessions = []
+
+    def log_stats(self, stage):
+        if self.calls == getattr(self, "_logged_calls", 0):
+            return
+        self._logged_calls = self.calls
+        logger.info(
+            "cloud_reader_stats stage=%s model=%s calls=%s cached=%s seconds=%.0f tokens_out=%s errors=%s",
+            stage, self.model, self.calls, self.cached, self.seconds, self.tokens_out, self.errors,
+        )
+
+    async def close(self):
+        self.log_stats("close")
+
+    def key(self, prompt, schema, name, temperature=0):
+        parts = [self.cache_identity, name, prompt, schema]
+        parts += [temperature] if temperature else []
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    async def ask(self, prompt, schema, name, *, temperature=0, max_tokens=None):
+        from .. import cloud
+
+        key = self.key(prompt, schema, name, temperature)
+        cached = await asyncio.to_thread(cache_get, self.store, key)
+        if cached is not None:
+            self.cached += 1
+            return cached
+        if self.still_idle is not None and not self.still_idle():
+            raise Stopped()
+        budget = max(max_tokens or self.max_tokens, 2048)
+        schema_json = json.dumps(schema)
+        user_prompt = (
+            prompt
+            + BRIEF
+            + "\nThe JSON must match this schema: "
+            + schema_json
+        )
+        started = time.monotonic()
+        answer = None
+        for attempt in range(2):
+            if attempt > 0 and self.still_idle is not None and not self.still_idle():
+                raise Stopped()
+            messages = [{"role": "user", "content": user_prompt}]
+            try:
+                reply = await asyncio.to_thread(
+                    cloud.complete,
+                    self.store,
+                    messages,
+                    purpose=f"read_{name}",
+                    max_tokens=budget,
+                    temperature=temperature,
+                )
+            except cloud.Unavailable as exc:
+                self.unavailable = exc.reason
+                logger.warning("cloud_reader_unavailable %s: %s", name, exc.reason)
+                raise Stopped() from exc
+            self.calls += 1
+            self.tokens_out += int(reply.completion_tokens or 0)
+            parsed = _parse_cloud_json(reply.text, schema)
+            if matches_schema(parsed, schema):
+                answer = parsed
+                break
+            user_prompt = (
+                prompt
+                + "\n\nYour previous reply did not match the required JSON schema. "
+                + "Return ONLY one valid JSON object matching this schema:\n"
+                + schema_json
+            )
+            answer = parsed if isinstance(parsed, dict) else None
+        self.seconds += time.monotonic() - started
+        if not matches_schema(answer, schema):
+            self.errors += 1
+            return {"error": "unreadable cloud JSON"}
+        await asyncio.to_thread(cache_put, self.store, key, name, answer)
+        return answer
+
+
 def cache_get(store, key):
     with store.connect() as db:
         row = db.execute("SELECT answer FROM reading_cache WHERE key=?", (key,)).fetchone()

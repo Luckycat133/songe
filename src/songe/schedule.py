@@ -3524,16 +3524,18 @@ class ModelScheduler(Scheduler):
             # nobody uses the agent, so there is nothing new to read then, and
             # it has the chip), nor while an answer streams.
             return 0
+        from . import cloud
         from .cycle import SIGNAL_TYPES as reading_signal_types
         from .models import registry
         from .practice import store as practice_store
         from .reading import store as reading
-        from .reading.client import Reader
+        from .reading.client import CloudReader, Reader
 
         try:
             sample = await asyncio.to_thread(self.platform.memory)
             if sample.pressure != "normal":
                 return 0
+            use_cloud_read = bool(await asyncio.to_thread(cloud.available, self.installation_store))
             loaded = await self.loaded_identifiers()
             done = 0
             learner = None
@@ -3558,7 +3560,7 @@ class ModelScheduler(Scheduler):
 
                 version = await asyncio.to_thread(learner.version)
                 identifier = (version or {}).get("identifier") or row["id"]
-                if loaded is not None and identifier not in loaded:
+                if not (use_cloud_read and not practice) and loaded is not None and identifier not in loaded:
                     continue  # Waits for its own model (code model_server).
                 per_signal = self.config_for(row["id"]).practice_per_signal
                 waiting = await asyncio.to_thread(reading.pending, learner)
@@ -3592,25 +3594,34 @@ class ModelScheduler(Scheduler):
                         await self.quick_dream(row["id"])
                     continue
                 dual = getattr(self, "dual_engine", None)
-                if dual:
-                    if not await dual.prepare_reader(row["id"], version, quick=quick and not practice):
-                        continue
                 traffic = self.last_traffic
-                url, served = await self.own_calls_endpoint(version, identifier)
-                reader = Reader(
-                    learner,
-                    url,
-                    served,
-                    server=self.installation_config.upstream,
-                    still_idle=lambda traffic=traffic: (
-                        self.last_traffic == traffic
-                        and not self.process
-                        and not any(self.in_flight.values())
-                        and not self.installation_store.get("paused", False)
-                    ),
+                still_idle = lambda traffic=traffic: (
+                    self.last_traffic == traffic
+                    and not self.process
+                    and not any(self.in_flight.values())
+                    and not self.installation_store.get("paused", False)
                 )
-                if dual:
-                    dual.configure_reader(reader, version, identifier)
+                needs_local_reader = (practice and not untrainable) or not use_cloud_read
+                local_reader = None
+                if needs_local_reader:
+                    if dual:
+                        if not await dual.prepare_reader(row["id"], version, quick=quick and not practice):
+                            continue
+                    url, served = await self.own_calls_endpoint(version, identifier)
+                    local_reader = Reader(
+                        learner,
+                        url,
+                        served,
+                        server=self.installation_config.upstream,
+                        still_idle=still_idle,
+                    )
+                    if dual:
+                        dual.configure_reader(local_reader, version, identifier)
+                read_reader = (
+                    CloudReader(self.installation_store, still_idle=still_idle)
+                    if use_cloud_read
+                    else local_reader
+                )
                 # What the cycle record shows while there is no night yet.
                 activity = {
                     "stage": "read",
@@ -3630,9 +3641,10 @@ class ModelScheduler(Scheduler):
                 self.reading_activity = {row["id"]: activity}
 
                 async def read_then_write(
-                    learner=learner, reader=reader, per_signal=per_signal,
-                    activity=activity, model=row["id"], untrainable=untrainable,
-                    identifier=identifier, waiting=waiting, unreadable=unreadable,
+                    learner=learner, read_reader=read_reader, local_reader=local_reader,
+                    per_signal=per_signal, activity=activity, model=row["id"],
+                    untrainable=untrainable, identifier=identifier, waiting=waiting,
+                    unreadable=unreadable,
                 ):
                     last = [time.monotonic()]
 
@@ -3656,24 +3668,24 @@ class ModelScheduler(Scheduler):
                         activity["reading"] = reading.opening_request(items)
 
                     read = await reading.read(
-                        learner, reader, newest=True, seconds=seconds,
+                        learner, read_reader, newest=True, seconds=seconds,
                         on_session=counted, on_start=starting,
                     )
-                    failed = set(getattr(reader, "failed_sessions", None) or [])
+                    failed = set(getattr(read_reader, "failed_sessions", None) or [])
                     still = {(s, max(ids)) for s, ids in await asyncio.to_thread(reading.pending, learner)}
                     self.unreadable[model] = (identifier, still & (
                         unreadable | {(s, max(ids)) for s, ids in waiting if s in failed}))
                     activity["stage"] = "prompt"
-                    reader.log_stats("read")
+                    read_reader.log_stats("read")
                     if read:
                         learner.event("read", f"{read} sessions")
                     if quick:
                         from . import quick as quick_lessons
 
                         before = len(learner.get(quick_lessons.HISTORY) or [])
-                        await self.quick_dream(model, reader=reader)
+                        await self.quick_dream(model, reader=local_reader)
                         history = learner.get(quick_lessons.HISTORY) or []
-                        failed = getattr(reader, "failed_sessions", None)
+                        failed = getattr(read_reader, "failed_sessions", None)
                         run = {"read": read, "found": activity.get("found_count", 0),
                                "error": "unreadable" if failed else None}
                         if len(history) > before:
@@ -3702,24 +3714,24 @@ class ModelScheduler(Scheduler):
                         # four of the eight habits; the other notes arrived
                         # with the next Quick Dream, after the gate. Nothing
                         # new since the last Quick Dream: nothing happens.
-                        await self.quick_dream(model, reader=reader)
-                    failed = getattr(reader, "failed_sessions", None)
+                        await self.quick_dream(model, reader=local_reader)
+                    failed = getattr(read_reader, "failed_sessions", None)
                     if failed:
                         # The model's answers could not be read: said on the
                         # page (never "nothing new"); those stay unread.
                         learner.set("quick_checked", {"at": time.time(), "nothing_new": False,
                                                       "error": "unreadable", "failed": len(failed)})
                     written = 0
-                    if practice and not untrainable:
+                    if practice and not untrainable and local_reader is not None:
                         # Imported lessons this model already follows are
                         # found first, so no practice is written for them.
                         from .inherit import check_imported
 
                         activity["stage"] = "practice"
-                        await check_imported(learner, reader)
-                        written = await practice_store.write(learner, reader, per_signal)
+                        await check_imported(learner, local_reader)
+                        written = await practice_store.write(learner, local_reader, per_signal)
                         self.practice_failures, self.practice_failing_since = 0, None
-                        reader.log_stats("practice")
+                        local_reader.log_stats("practice")
                         if written:
                             learner.event("practice", f"{written} scenes")
                         learner.set("dream_preparing", None)
@@ -3747,7 +3759,9 @@ class ModelScheduler(Scheduler):
                     if self.reading_task is child:
                         self.reading_task = asyncio.current_task()
                     self.reading_activity = {}
-                    await reader.close()
+                    await read_reader.close()
+                    if local_reader is not None and local_reader is not read_reader:
+                        await local_reader.close()
                 if read:
                     logger.info("read_and_practice %s with %s", read, identifier)
                 done += read

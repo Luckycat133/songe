@@ -2934,3 +2934,103 @@ async def test_an_unreadable_conversation_is_not_read_again_until_something_chan
     record_session(store, ask="and a third one")
     await scheduler.read_sessions()
     assert reading.pending(learner) == []
+
+
+def test_cloud_reader_parses_caches_retries_and_stops_on_unavailable(store, monkeypatch):
+    from songe import cloud
+    from songe.reading.client import CloudReader, Stopped
+
+    cloud.save(
+        store,
+        cloud.CloudSettings(
+            enabled=True,
+            provider="custom",
+            base_url="http://127.0.0.1:18090/v1",
+            model="gemini-4-carbon",
+            disclaimer_version=2,
+            disclaimer_accepted_at=1.0,
+        ),
+    )
+    schema = {
+        "type": "object",
+        "properties": {"parts": {"type": "array", "items": {"type": "string"}}},
+        "required": ["parts"],
+    }
+    replies = [
+        cloud.Reply(text="not json at all", model="gemini-4-carbon", prompt_tokens=10, completion_tokens=4, cost_usd=0.0, cost_source="provider"),
+        cloud.Reply(text='```json\n["a", "b"]\n```', model="gemini-4-carbon", prompt_tokens=10, completion_tokens=8, cost_usd=0.0, cost_source="provider"),
+    ]
+    calls = []
+
+    def fake_complete(s, messages, **kwargs):
+        calls.append(kwargs["purpose"])
+        return replies.pop(0)
+
+    monkeypatch.setattr(cloud, "complete", fake_complete)
+    reader = CloudReader(store)
+
+    async def run():
+        first = await reader.ask("split this", schema, "classify")
+        second = await reader.ask("split this", schema, "classify")
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert first == second == {"parts": ["a", "b"]}
+    assert calls == ["read_classify", "read_classify"]  # retried once, then cached
+    assert reader.calls == 2 and reader.cached == 1 and reader.errors == 0
+
+    def fail_unavailable(*a, **k):
+        raise cloud.Unavailable("budget spent")
+
+    monkeypatch.setattr(cloud, "complete", fail_unavailable)
+    with pytest.raises(Stopped):
+        asyncio.run(reader.ask("another prompt", schema, "classify"))
+    assert reader.unavailable == "budget spent"
+
+
+@pytest.mark.asyncio
+async def test_schedule_reads_via_cloud_without_loading_local_model(config, store, monkeypatch):
+    from songe import cloud
+
+    config.learning = "dreams"
+    registry.migrate(config, store)
+    registry.observe(config, store, "unloaded-model")
+    registry.set_learning(store, "unloaded-model", "all")
+    record_session(store)
+    learner = store.scoped("unloaded-model")
+    cloud.save(
+        store,
+        cloud.CloudSettings(
+            enabled=True,
+            provider="custom",
+            base_url="http://127.0.0.1:18090/v1",
+            model="gemini-4-carbon",
+            disclaimer_version=2,
+            disclaimer_accepted_at=1.0,
+        ),
+    )
+    monkeypatch.setattr(cloud, "available", lambda s: cloud.Availability(True))
+    cloud_purposes = []
+
+    def fake_complete(s, messages, *, purpose, **kwargs):
+        cloud_purposes.append(purpose)
+        name = purpose.removeprefix("read_")
+        return cloud.Reply(
+            text=json.dumps(ANSWERS[name]),
+            model="gemini-4-carbon",
+            prompt_tokens=10,
+            completion_tokens=10,
+            cost_usd=0.0,
+            cost_source="provider",
+        )
+
+    monkeypatch.setattr(cloud, "complete", fake_complete)
+    # Local models are NOT loaded (loaded=[]), yet cloud reading should still read
+    # both learners while sharing the reading_cache across them.
+    scheduler, asked = scheduler_for(config, store, monkeypatch, loaded=[])
+    assert await scheduler.read_sessions() == 2
+    assert reading.pending(learner) == []
+    assert asked == []  # zero local model HTTP calls
+    assert cloud_purposes  # read through cloud.complete
+    # Verify second learner hit shared cloud cache (each question asked once, not twice).
+    assert len(cloud_purposes) == len(set(cloud_purposes))
