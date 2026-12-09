@@ -246,7 +246,20 @@ def learn_peak(store, stop):
     saved = store.get("calibration") or {}
     factor = saved.get(key) or 1.0
     # The trigger fires on the way up; allow a tenth more than was seen.
-    saved[key] = round(min(3.0, max(factor, factor * observed * 1.1 / predicted)), 3)
+    # Cap host peak_correction below a self-deadlock ceiling when hardware total
+    # is known: inflating a 35B model's envelope above ~70% of total unified RAM
+    # permanently locks out future slices (so relax_peak can never run).
+    upper = 3.0
+    if key == "peak_correction":
+        total = (saved.get("memory_baseline") or {}).get("total")
+        host_rows = [
+            r["host_peak_bytes"]
+            for r in saved.get("rows", [])
+            if isinstance(r.get("host_peak_bytes"), (int, float)) and r["host_peak_bytes"] > 0
+        ]
+        if total and host_rows:
+            upper = min(upper, max(1.15, (total * 0.65) / max(host_rows)))
+    saved[key] = round(min(upper, max(factor, factor * observed * 1.1 / predicted)), 3)
     store.set("calibration", saved)
     return saved[key]
 
