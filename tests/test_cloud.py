@@ -974,3 +974,72 @@ def test_an_api_judge_asks_one_answer_per_call(store, provider, plain_prompts):
                         dict.fromkeys(("m0", "m1", "m2"), NEW), "scale-1.0", lambda: None, store=store)
     assert len(provider.chats) == 6 and all(r["judge"] == "cloud" for r in rows)
     assert all("### Item" not in json.loads(r.content)["messages"][0]["content"] for r in provider.chats)
+
+
+def test_rate_limit_429_retries_primary_without_falling_back(store, monkeypatch):
+    from songe.cloud import CloudError, CloudSettings, Reply, keys
+
+    keys.save(store.root, "local")
+    keys.save_fallback(store.root, "fb-key")
+    cloud.save(
+        store,
+        CloudSettings(
+            enabled=True,
+            provider="custom",
+            base_url="http://127.0.0.1:18090/v1",
+            model="gemini-4-carbon",
+            disclaimer_version=2,
+            disclaimer_accepted_at=1.0,
+            fallback_provider="openrouter",
+            fallback_model="nvidia/nemotron-3.5-super-vl:free",
+        ),
+    )
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    seen_models = []
+
+    def fake_send(s, settings, key, messages, **kwargs):
+        seen_models.append(settings.model)
+        if len(seen_models) <= 2:
+            raise CloudError("rate limited", status=429, retry_after=3.0 if len(seen_models) == 1 else None)
+        return Reply("ok", 5, 2, 0.0, "provider", model=settings.model)
+
+    monkeypatch.setattr(cloud, "_send", fake_send)
+    reply = cloud.complete(store, [{"role": "user", "content": "hi"}], purpose="read_classify")
+    assert reply.text == "ok"
+    assert seen_models == ["gemini-4-carbon", "gemini-4-carbon", "gemini-4-carbon"]
+    assert sleeps == [3.0, float(cloud.RATE_LIMIT_DELAYS[1])]
+
+
+def test_rate_limit_429_exhausted_never_uses_fallback(store, monkeypatch):
+    from songe.cloud import CloudError, CloudSettings, Unavailable, keys
+
+    keys.save(store.root, "local")
+    keys.save_fallback(store.root, "fb-key")
+    cloud.save(
+        store,
+        CloudSettings(
+            enabled=True,
+            provider="custom",
+            base_url="http://127.0.0.1:18090/v1",
+            model="gemini-4-carbon",
+            disclaimer_version=2,
+            disclaimer_accepted_at=1.0,
+            fallback_provider="openrouter",
+            fallback_model="nvidia/nemotron-3.5-super-vl:free",
+        ),
+    )
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    seen_models = []
+
+    def always_429(s, settings, key, messages, **kwargs):
+        seen_models.append(settings.model)
+        raise CloudError("rate limited", status=429)
+
+    monkeypatch.setattr(cloud, "_send", always_429)
+    with pytest.raises(Unavailable):
+        cloud.complete(store, [{"role": "user", "content": "hi"}], purpose="read_classify")
+    assert all(m == "gemini-4-carbon" for m in seen_models)
+    assert len(seen_models) == len(cloud.RATE_LIMIT_DELAYS) + 1
+    assert len(sleeps) == len(cloud.RATE_LIMIT_DELAYS)

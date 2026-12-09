@@ -31,12 +31,13 @@ def _timeout():
 
 
 class CloudError(Exception):
-    def __init__(self, reason, *, auth=False, status=None, limit=False):
+    def __init__(self, reason, *, auth=False, status=None, limit=False, retry_after=None):
         super().__init__(reason)
         self.reason = reason
         self.auth = auth
         self.status = status
         self.limit = limit  # a plan's usage limit (agent CLIs): stop for the night
+        self.retry_after = retry_after
         self.sent = True  # False: it failed before anything left the machine
         self.timeout = False
 
@@ -80,7 +81,12 @@ def _reason(response, provider_name, model):
     if code == 404:
         return CloudError(f"{provider_name} has no model {model}", status=code)
     if code == 429:
-        return CloudError(f"{provider_name} is rate limiting requests", status=code)
+        retry_after = _number((response.headers or {}).get("retry-after"))
+        return CloudError(
+            f"{provider_name} is rate limiting requests",
+            status=code,
+            retry_after=retry_after,
+        )
     if code >= 500:
         return CloudError(f"{provider_name} had an error ({code})", status=code)
     return CloudError(

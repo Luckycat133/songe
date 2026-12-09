@@ -389,6 +389,9 @@ def _fallback_settings(settings: CloudSettings) -> CloudSettings | None:
     )
 
 
+RATE_LIMIT_DELAYS = (10, 20, 40, 60, 120)
+
+
 def complete(store, messages, *, purpose, max_tokens=1024, temperature=0.0, dream=None) -> Reply:
     """Ask the cloud model. Redacted, budgeted and logged; raises
     Unavailable(reason) whenever the caller should use the local model."""
@@ -399,34 +402,43 @@ def complete(store, messages, *, purpose, max_tokens=1024, temperature=0.0, drea
         raise Unavailable(state.reason)
     settings = load(store)
     key, _ = keys.load(store.root)
-    try:
-        return _send(store, settings, key, messages, purpose=purpose, max_tokens=max_tokens,
-                     temperature=temperature, dream=dream)
-    except CloudError as exc:
-        fb = _fallback_settings(settings)
-        if fb is not None:
-            fb_key = None if fb.agent else keys.load_fallback(store.root)[0]
-            if fb.agent or fb_key:
-                try:
-                    return _send(
-                        store, fb, fb_key, messages, purpose=purpose,
-                        max_tokens=max_tokens, temperature=temperature, dream=dream,
-                    )
-                except CloudError:
-                    pass
-        if exc.limit:
-            # The plan's limit: no more asking tonight; tomorrow night it runs again.
-            _stop_tonight(store, exc.reason)
-        elif settings.agent and not exc.sent:
-            # Gone since it was set up (uninstalled, moved): not something a
-            # new night fixes.
-            _turn_off(store, f"{exc.reason} · Frontier distillation turned off · songe distill on to fix")
-        elif settings.agent and exc.timeout and ledger.timed_out_twice(store, settings.provider_label):
-            # 180 s each: a Dream must not wait on it call after call.
-            _stop_tonight(store, f"{settings.provider_label} timed out twice · stopped for tonight")
-        elif exc.auth and not _is_local_custom(settings):
-            _turn_off(store, f"{exc.reason} · Frontier distillation turned off · songe distill on to fix")
-        raise Unavailable(exc.reason) from exc
+    for attempt in range(len(RATE_LIMIT_DELAYS) + 1):
+        try:
+            return _send(store, settings, key, messages, purpose=purpose, max_tokens=max_tokens,
+                         temperature=temperature, dream=dream)
+        except CloudError as exc:
+            if exc.status == 429:
+                # Never downgrade to a weaker fallback model on transient 429:
+                # wait and retry the primary model directly to preserve quality.
+                if attempt < len(RATE_LIMIT_DELAYS):
+                    delay = exc.retry_after if exc.retry_after is not None else RATE_LIMIT_DELAYS[attempt]
+                    time.sleep(min(max(float(delay), 1.0), 180.0))
+                    continue
+                raise Unavailable(exc.reason) from exc
+            fb = _fallback_settings(settings)
+            if fb is not None:
+                fb_key = None if fb.agent else keys.load_fallback(store.root)[0]
+                if fb.agent or fb_key:
+                    try:
+                        return _send(
+                            store, fb, fb_key, messages, purpose=purpose,
+                            max_tokens=max_tokens, temperature=temperature, dream=dream,
+                        )
+                    except CloudError:
+                        pass
+            if exc.limit:
+                # The plan's limit: no more asking tonight; tomorrow night it runs again.
+                _stop_tonight(store, exc.reason)
+            elif settings.agent and not exc.sent:
+                # Gone since it was set up (uninstalled, moved): not something a
+                # new night fixes.
+                _turn_off(store, f"{exc.reason} · Frontier distillation turned off · songe distill on to fix")
+            elif settings.agent and exc.timeout and ledger.timed_out_twice(store, settings.provider_label):
+                # 180 s each: a Dream must not wait on it call after call.
+                _stop_tonight(store, f"{settings.provider_label} timed out twice · stopped for tonight")
+            elif exc.auth and not _is_local_custom(settings):
+                _turn_off(store, f"{exc.reason} · Frontier distillation turned off · songe distill on to fix")
+            raise Unavailable(exc.reason) from exc
 
 
 # ---- the probe ----
