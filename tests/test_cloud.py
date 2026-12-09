@@ -1043,3 +1043,126 @@ def test_rate_limit_429_exhausted_never_uses_fallback(store, monkeypatch):
     assert all(m == "gemini-4-carbon" for m in seen_models)
     assert len(seen_models) == len(cloud.RATE_LIMIT_DELAYS) + 1
     assert len(sleeps) == len(cloud.RATE_LIMIT_DELAYS)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_transient_5xx_retries_primary_without_falling_back(store, monkeypatch, status):
+    from songe.cloud import CloudError, CloudSettings, Reply, keys
+
+    keys.save(store.root, "local")
+    keys.save_fallback(store.root, "fb-key")
+    cloud.save(
+        store,
+        CloudSettings(
+            enabled=True,
+            provider="custom",
+            base_url="http://127.0.0.1:18090/v1",
+            model="gemini-4-carbon",
+            disclaimer_version=2,
+            disclaimer_accepted_at=1.0,
+            fallback_provider="openrouter",
+            fallback_model="nvidia/nemotron-3.5-super-vl:free",
+        ),
+    )
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    seen_models = []
+
+    def flaky_5xx(s, settings, key, messages, **kwargs):
+        seen_models.append(settings.model)
+        if len(seen_models) <= 2:
+            raise CloudError(f"gateway error ({status})", status=status, transient=True)
+        return Reply("ok", 5, 2, 0.0, "provider", model=settings.model)
+
+    monkeypatch.setattr(cloud, "_send", flaky_5xx)
+    reply = cloud.complete(store, [{"role": "user", "content": "hi"}], purpose="read_classify")
+    assert reply.text == "ok"
+    assert seen_models == ["gemini-4-carbon", "gemini-4-carbon", "gemini-4-carbon"]
+    assert sleeps == [float(cloud.TRANSIENT_DELAYS[0]), float(cloud.TRANSIENT_DELAYS[1])]
+
+
+def test_transient_5xx_exhausted_never_uses_fallback(store, monkeypatch):
+    from songe.cloud import CloudError, CloudSettings, Unavailable, keys
+
+    keys.save(store.root, "local")
+    keys.save_fallback(store.root, "fb-key")
+    cloud.save(
+        store,
+        CloudSettings(
+            enabled=True,
+            provider="custom",
+            base_url="http://127.0.0.1:18090/v1",
+            model="gemini-4-carbon",
+            disclaimer_version=2,
+            disclaimer_accepted_at=1.0,
+            fallback_provider="openrouter",
+            fallback_model="nvidia/nemotron-3.5-super-vl:free",
+        ),
+    )
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    seen_models = []
+
+    def always_502(s, settings, key, messages, **kwargs):
+        seen_models.append(settings.model)
+        raise CloudError("127.0.0.1 had an error (502)", status=502, transient=True)
+
+    monkeypatch.setattr(cloud, "_send", always_502)
+    with pytest.raises(Unavailable):
+        cloud.complete(store, [{"role": "user", "content": "hi"}], purpose="read_responsible")
+    assert all(m == "gemini-4-carbon" for m in seen_models)
+    assert len(seen_models) == len(cloud.TRANSIENT_DELAYS) + 1
+    assert len(sleeps) == len(cloud.TRANSIENT_DELAYS)
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: httpx.ReadTimeout("timed out"),
+        lambda: httpx.ConnectError("connection refused"),
+    ],
+)
+def test_transient_timeout_and_connect_error_retry_primary_without_falling_back(
+    store, monkeypatch, exc_factory
+):
+    from songe.cloud import CloudSettings, Unavailable, client as cloud_client, keys
+
+    keys.save(store.root, "local")
+    keys.save_fallback(store.root, "fb-key")
+    cloud.save(
+        store,
+        CloudSettings(
+            enabled=True,
+            provider="custom",
+            base_url="http://127.0.0.1:18090/v1",
+            model="gemini-4-carbon",
+            disclaimer_version=2,
+            disclaimer_accepted_at=1.0,
+            fallback_provider="openrouter",
+            fallback_model="nvidia/nemotron-3.5-super-vl:free",
+        ),
+    )
+    sleeps = []
+    monkeypatch.setattr(cloud.time, "sleep", sleeps.append)
+    seen_urls = []
+
+    def handler(request):
+        seen_urls.append(str(request.url))
+        if len(seen_urls) == 1:
+            raise exc_factory()
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemini-4-carbon",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+
+    monkeypatch.setattr(cloud_client, "TRANSPORT", httpx.MockTransport(handler))
+    reply = cloud.complete(store, [{"role": "user", "content": "hi"}], purpose="read_lesson")
+    assert reply.text == "ok"
+    assert len(seen_urls) == 2
+    assert all(u.startswith("http://127.0.0.1:18090/v1") for u in seen_urls)
+    assert sleeps == [float(cloud.TRANSIENT_DELAYS[0])]
+

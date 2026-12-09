@@ -390,6 +390,18 @@ def _fallback_settings(settings: CloudSettings) -> CloudSettings | None:
 
 
 RATE_LIMIT_DELAYS = (10, 20, 40, 60, 120)
+TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+TRANSIENT_DELAYS = (5, 10, 20, 40, 60)
+
+
+def _is_transient(settings: CloudSettings, exc: CloudError) -> bool:
+    if exc.status == 429 or exc.status in TRANSIENT_STATUSES:
+        return True
+    if settings.agent:
+        return False
+    if exc.timeout:
+        return True
+    return exc.transient and _is_local_custom(settings)
 
 
 def complete(store, messages, *, purpose, max_tokens=1024, temperature=0.0, dream=None) -> Reply:
@@ -402,16 +414,19 @@ def complete(store, messages, *, purpose, max_tokens=1024, temperature=0.0, drea
         raise Unavailable(state.reason)
     settings = load(store)
     key, _ = keys.load(store.root)
-    for attempt in range(len(RATE_LIMIT_DELAYS) + 1):
+    max_retries = max(len(RATE_LIMIT_DELAYS), len(TRANSIENT_DELAYS))
+    for attempt in range(max_retries + 1):
         try:
             return _send(store, settings, key, messages, purpose=purpose, max_tokens=max_tokens,
                          temperature=temperature, dream=dream)
         except CloudError as exc:
-            if exc.status == 429:
-                # Never downgrade to a weaker fallback model on transient 429:
-                # wait and retry the primary model directly to preserve quality.
-                if attempt < len(RATE_LIMIT_DELAYS):
-                    delay = exc.retry_after if exc.retry_after is not None else RATE_LIMIT_DELAYS[attempt]
+            if _is_transient(settings, exc):
+                # Never downgrade to a weaker fallback model on transient 429,
+                # 5xx, or timeout/connection errors: wait and retry the primary
+                # model directly to preserve data quality.
+                delays = RATE_LIMIT_DELAYS if exc.status == 429 else TRANSIENT_DELAYS
+                if attempt < len(delays):
+                    delay = exc.retry_after if exc.retry_after is not None else delays[attempt]
                     time.sleep(min(max(float(delay), 1.0), 180.0))
                     continue
                 raise Unavailable(exc.reason) from exc

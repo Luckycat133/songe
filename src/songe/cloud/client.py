@@ -31,7 +31,17 @@ def _timeout():
 
 
 class CloudError(Exception):
-    def __init__(self, reason, *, auth=False, status=None, limit=False, retry_after=None):
+    def __init__(
+        self,
+        reason,
+        *,
+        auth=False,
+        status=None,
+        limit=False,
+        retry_after=None,
+        timeout=False,
+        transient=False,
+    ):
         super().__init__(reason)
         self.reason = reason
         self.auth = auth
@@ -39,7 +49,8 @@ class CloudError(Exception):
         self.limit = limit  # a plan's usage limit (agent CLIs): stop for the night
         self.retry_after = retry_after
         self.sent = True  # False: it failed before anything left the machine
-        self.timeout = False
+        self.timeout = timeout
+        self.transient = transient
 
 
 @dataclass
@@ -88,7 +99,11 @@ def _reason(response, provider_name, model):
             retry_after=retry_after,
         )
     if code >= 500:
-        return CloudError(f"{provider_name} had an error ({code})", status=code)
+        return CloudError(
+            f"{provider_name} had an error ({code})",
+            status=code,
+            transient=code in {500, 502, 503, 504},
+        )
     return CloudError(
         f"{provider_name} answered {code}" + (f": {detail}" if detail else ""), status=code
     )
@@ -152,9 +167,16 @@ def chat(*, provider, provider_name, url, key, model, messages, max_tokens,
                 if not adjusted(body, response):
                     break
     except httpx.TimeoutException as exc:
-        raise CloudError(f"{provider_name} did not answer in time") from exc
+        raise CloudError(
+            f"{provider_name} did not answer in time",
+            timeout=True,
+            transient=True,
+        ) from exc
     except httpx.HTTPError as exc:
-        raise CloudError(f"can't reach {provider_name} (offline?)") from exc
+        raise CloudError(
+            f"can't reach {provider_name} (offline?)",
+            transient=True,
+        ) from exc
     if not response.is_success:
         raise _reason(response, provider_name, model)
     try:

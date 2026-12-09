@@ -2017,3 +2017,60 @@ async def test_requests_for_the_edited_model_reach_its_weights(learners):
     assert response.status_code == 200
     assert ensured == [("smaller", str(path))]
     assert seen == [(53937, str(path))]
+
+
+def test_per_model_learning_rate_override_and_fingerprint(config, store):
+    from dataclasses import replace
+
+    from songe.config import training_setting_sources
+
+    base = replace(config, learning_rate=5e-5)
+    registry.register(base, store, "dense-model")
+    registry.register(base, store, "moe-model")
+
+    # Newly registered models inherit the global learning_rate without snapshotting it.
+    resolved_dense, model_keys, ignored = registry.model_config_with_keys(base, store, "dense-model")
+    assert resolved_dense.learning_rate == pytest.approx(5e-5)
+    assert "learning_rate" not in model_keys
+    assert not ignored
+    assert training_setting_sources({"learning_rate"}, model_keys)["learning_rate"] == "installation"
+
+    # save_config() must not snapshot the global learning_rate onto models without an override.
+    registry.save_config(resolved_dense, store)
+    assert "learning_rate" not in registry.find(store, "dense-model")["config"]
+    updated_global = replace(base, learning_rate=3e-5)
+    assert registry.model_config(updated_global, store, "dense-model").learning_rate == pytest.approx(3e-5)
+
+    # Per-model override takes precedence, updates training_fingerprint, and survives save_config().
+    base_fp = training_fingerprint(resolved_dense)
+    registry.set_override(store, "dense-model", "learning_rate", 1e-4)
+    registry.set_override(store, "moe-model", "learning_rate", 2.5e-5)
+
+    dense_cfg, dense_keys, dense_ignored = registry.model_config_with_keys(base, store, "dense-model")
+    moe_cfg, moe_keys, moe_ignored = registry.model_config_with_keys(base, store, "moe-model")
+    assert dense_cfg.learning_rate == pytest.approx(1e-4)
+    assert moe_cfg.learning_rate == pytest.approx(2.5e-5)
+    assert "learning_rate" in dense_keys and "learning_rate" in moe_keys
+    assert not dense_ignored and not moe_ignored
+    assert training_setting_sources({"learning_rate"}, dense_keys)["learning_rate"] == "per-model"
+    assert training_fingerprint(dense_cfg) != base_fp
+    assert training_fingerprint(dense_cfg) != training_fingerprint(moe_cfg)
+
+    # Calibration/metadata saves preserve the explicit per-model override.
+    registry.save_config(dense_cfg, store)
+    assert registry.model_config(base, store, "dense-model").learning_rate == pytest.approx(1e-4)
+
+    # Clearing the override restores inheritance of global learning_rate.
+    registry.set_override(store, "dense-model", "learning_rate", None)
+    cleared_cfg, cleared_keys, _ = registry.model_config_with_keys(base, store, "dense-model")
+    assert cleared_cfg.learning_rate == pytest.approx(5e-5)
+    assert "learning_rate" not in cleared_keys
+
+    # Invalid values are rejected.
+    with pytest.raises(ValueError):
+        registry.set_override(store, "dense-model", "learning_rate", 0)
+    with pytest.raises(ValueError):
+        registry.set_override(store, "dense-model", "learning_rate", -1e-5)
+    with pytest.raises(ValueError):
+        registry.set_override(store, "dense-model", "rank", 32)
+

@@ -37,6 +37,12 @@ MODEL_FIELDS = {
     "calibration_available",
 }
 
+# Optional per-model training overrides: inherited from installation config
+# unless explicitly stored for a model.
+OPTIONAL_MODEL_FIELDS = frozenset({
+    "learning_rate",
+})
+
 LEARNING_LEVELS = ("off", "new", "all")
 
 logger = logging.getLogger(__name__)
@@ -89,7 +95,12 @@ def model_config_with_keys(config, store, model):
     if row is None:
         raise ValueError(f"Unknown model: {model}")
     saved = row["config"]
-    overrides = {key: value for key, value in saved.items() if key in MODEL_FIELDS}
+    allowed = MODEL_FIELDS | OPTIONAL_MODEL_FIELDS
+    overrides = {
+        key: value
+        for key, value in saved.items()
+        if key in allowed and (key not in OPTIONAL_MODEL_FIELDS or value is not None)
+    }
     resolved = replace(config, **overrides, model_key=row["id"])
     # The GPUs the user chose for this model's Deep Dreams (set_gpus).
     chosen = store.scoped(row["id"]).get("gpus")
@@ -97,16 +108,52 @@ def model_config_with_keys(config, store, model):
         resolved = replace(
             resolved, torch_options={**resolved.torch_options, "gpus": chosen}
         )
-    return (resolved, frozenset(overrides), saved.keys() - MODEL_FIELDS)
+    return (resolved, frozenset(overrides), saved.keys() - allowed)
 
 
 def save_config(config, store):
-    values = {k: v for k, v in asdict(config).items() if k in MODEL_FIELDS}
+    raw = asdict(config)
+    values = {k: v for k, v in raw.items() if k in MODEL_FIELDS}
     with store.connect() as db:
+        row = db.execute(
+            "SELECT config FROM models WHERE id=?", (config.model_key,)
+        ).fetchone()
+        existing = json.loads(row["config"]) if row else {}
+        for key in OPTIONAL_MODEL_FIELDS:
+            if key in existing and raw.get(key) is not None:
+                values[key] = raw[key]
         db.execute(
             "UPDATE models SET config=? WHERE id=?",
             (json.dumps(values), config.model_key),
         )
+
+
+def set_override(store, model, key, value):
+    """Set or clear (value=None) an optional per-model training override."""
+    import math
+
+    if key not in OPTIONAL_MODEL_FIELDS:
+        raise ValueError(f"Unsupported per-model override: {key}")
+    row = find(store, model)
+    if row is None:
+        raise ValueError(f"Unknown model: {model}")
+    saved = dict(row["config"])
+    if value is None:
+        saved.pop(key, None)
+    else:
+        if key == "learning_rate":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("learning_rate must be a positive number")
+            value = float(value)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("learning_rate must be a positive finite number")
+        saved[key] = value
+    with store.connect() as db:
+        db.execute(
+            "UPDATE models SET config=? WHERE id=?",
+            (json.dumps(saved), row["id"]),
+        )
+    return find(store, row["id"])
 
 
 def support(store, model, status, reason=""):

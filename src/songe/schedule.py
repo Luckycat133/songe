@@ -2102,6 +2102,12 @@ class ModelScheduler(Scheduler):
             and store.feedback_counts()[0] >= config.min_train
         )
 
+    def _model_present(self, row):
+        path = (row.get("config") or {}).get("model") or self.config_for(row["id"]).model
+        if isinstance(path, str) and path and Path(path).is_absolute():
+            return Path(path).exists()
+        return True
+
     def candidates(self, excluded=(), asking=None):
         """Enabled models with work to do now. asking: a model Dream was just
         pressed for (counts as requested even with auto-dream off)."""
@@ -2122,19 +2128,13 @@ class ModelScheduler(Scheduler):
                 )
             )
 
-        def model_present(m):
-            path = (m.get("config") or {}).get("model") or self.config_for(m["id"]).model
-            if isinstance(path, str) and path and Path(path).is_absolute():
-                return Path(path).exists()
-            return True
-
         return [
             m
             for m in summaries(self.installation_config, self.installation_store)
             if m["id"] not in excluded
             and m["enabled"]
             and m["support"] != "unsupported"
-            and model_present(m)
+            and self._model_present(m)
             and may_start(m)
             and (
                 m["pending"]
@@ -3547,7 +3547,16 @@ class ModelScheduler(Scheduler):
             loaded = await self.loaded_identifiers()
             done = 0
             learner = None
-            for row in registry.entries(self.installation_store):
+            order = self.installation_store.get(registry.ORDER_KEY) or []
+            order_rank = {mid: idx for idx, mid in enumerate(order)}
+            rows = sorted(
+                registry.entries(self.installation_store),
+                key=lambda r: (
+                    0 if self._model_present(r) else 1,
+                    order_rank.get(r["id"], len(order_rank)),
+                ),
+            )
+            for row in rows:
                 if self.installation_store.get("paused", False):
                     return done
                 if not row["enabled"] or (only and row["id"] != only):

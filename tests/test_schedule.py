@@ -771,3 +771,84 @@ async def test_a_wait_for_memory_stays_open_across_ticks(config, store, monkeypa
         await scheduler.tick()
     lines = [r.getMessage() for r in caplog.records if "memory_wait" in r.getMessage()]
     assert len(lines) == 2 and lines[1].startswith("memory_wait_over")
+
+
+async def test_read_sessions_skips_offline_models_when_cloud_reading(
+    config, store, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from songe import cloud
+    from songe.models import registry
+    from songe.practice import store as practice_store
+    from songe.reading import client as reading_client
+    from songe.reading import store as reading
+    from songe.schedule import ModelScheduler
+
+    config.learning = "dreams"
+    store.set("learning_mode", "dreams")
+    online_dir = tmp_path / "online-model"
+    online_dir.mkdir()
+    offline_path = str(tmp_path / "unmounted-volume" / "offline-model")
+
+    read_models = []
+
+    class FakeCloudReader:
+        def __init__(self, inst_store, still_idle=None):
+            self.failed_sessions = []
+
+        def log_stats(self, stage):
+            pass
+
+        async def close(self):
+            pass
+
+    async def fake_read(learner, reader, **kw):
+        read_models.append(learner.model_key)
+        return 1
+
+    monkeypatch.setattr(cloud, "available", lambda _s: True)
+    monkeypatch.setattr(reading_client, "CloudReader", FakeCloudReader)
+    monkeypatch.setattr(reading, "pending", lambda _l: [("s1", [1, 2])])
+    monkeypatch.setattr(reading, "reread_without_short", lambda _l: 0)
+    monkeypatch.setattr(reading, "read", fake_read)
+    monkeypatch.setattr(practice_store, "wanted", lambda _l, _n: [])
+    monkeypatch.setattr(
+        registry,
+        "entries",
+        lambda _s: [
+            {
+                "id": "offline/model",
+                "enabled": True,
+                "support": "trainable",
+                "config": {"model": offline_path},
+            },
+            {
+                "id": "online/model",
+                "enabled": True,
+                "support": "trainable",
+                "config": {"model": str(online_dir)},
+            },
+        ],
+    )
+    monkeypatch.setattr(registry, "auto_dream", lambda _s, _r: True)
+
+    scheduler = ModelScheduler(
+        config,
+        store,
+        None,
+        SimpleNamespace(memory=lambda: SimpleNamespace(pressure="normal")),
+    )
+    monkeypatch.setattr(scheduler, "config_for", lambda _m: config)
+    monkeypatch.setattr(scheduler, "loaded_identifiers", lambda: _async_val(None))
+    monkeypatch.setattr(scheduler, "missing_packages", lambda _m: [])
+    monkeypatch.setattr(scheduler, "quick_dream", lambda _m, reader=None: _async_val(None))
+
+    await scheduler._read_sessions(seconds=60.0, force=True)
+    assert read_models == ["online/model", "offline/model"]
+
+    # Explicit `only` still allows reading a specifically requested model.
+    read_models.clear()
+    await scheduler._read_sessions(seconds=60.0, only="offline/model", force=True)
+    assert read_models == ["offline/model"]
+
