@@ -65,12 +65,20 @@ async def install(
             return False
         store.add_version(version)
         store.swap(version["id"], expected, generation)
-    except BaseException:
+    except BaseException as error:
         # llama.cpp switches adapters globally; restore it as well as the
         # SQLite pointer on failed health checks or cancelled publication.
         current = store.version() or incumbent
         if current:
-            await upstream.load(current)
+            try:
+                await upstream.load(current)
+            except Exception as rollback_error:
+                logging.getLogger(__name__).warning(
+                    "Swap rollback failed while restoring %s",
+                    current.get("id") if isinstance(current, dict) else current,
+                    exc_info=True,
+                )
+                error.add_note(f"Swap rollback failed: {rollback_error}")
         raise
     if ticket and consent():
         try:
