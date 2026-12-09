@@ -1133,13 +1133,29 @@ def run(
         # judged_check and reaches held-out KL rows; compute lazily on original
         # base weights so early-rejected candidates never pay hours of upfront
         # long-context reference sampling.
+        # In Dreams mode when judged moments decide the gate (gate.py: KL is
+        # diagnostic only), skip unjudged >32K-token monster contexts so one
+        # giant tool-dump session cannot turn a 15-minute gate into a 20-hour
+        # stall; every judged moment and every <=32K held-out step still runs.
+        UNJUDGED_HELDOUT_MAX_TOKENS = 32768
         refs_memo = []
+        moment_ids_box = [set()]
 
         def heldout_refs():
             if not refs_memo:
                 backend.scale_delta(baseline, trained, 0)
-                refs_memo.append(reference_set("references", heldout))
+                all_refs = reference_set("references", heldout)
                 load_incumbent()
+                mids = moment_ids_box[0]
+                if mids:
+                    filtered = [
+                        r for r in all_refs
+                        if r["id"] in mids
+                        or len(r.get("teacher") or ()) <= UNJUDGED_HELDOUT_MAX_TOKENS
+                    ]
+                    if filtered:
+                        all_refs = filtered
+                refs_memo.append(all_refs)
             return refs_memo[0]
 
         drift_refs = reference_set("drift-references", drift_set)
@@ -1266,6 +1282,7 @@ def run(
         from . import judged
 
         moments = judged.moments(heldout) if config.learning == "dreams" else []
+        moment_ids_box[0] = {m["id"] for m in moments}
         before_answers = {}
         before_raw = {}
         # The user is served the version in use with the Quick Dream notes in
