@@ -79,6 +79,7 @@ async def install(
                     exc_info=True,
                 )
                 error.add_note(f"Swap rollback failed: {rollback_error}")
+                setattr(error, "_songe_rollback_failed", True)
         raise
     if ticket and consent():
         try:

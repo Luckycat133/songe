@@ -303,7 +303,31 @@ class MLX:
                             if isinstance(detail, dict) and detail.get("code") == "model_loading":
                                 await asyncio.sleep(self.config.guard_min_interval)
                                 continue
-                        response.raise_for_status()
+                        if response.is_error:
+                            detail = ""
+                            try:
+                                payload = response.json()
+                            except ValueError:
+                                payload = None
+                            if isinstance(payload, dict):
+                                raw_detail = payload.get("detail")
+                                if raw_detail is None and isinstance(payload.get("error"), dict):
+                                    raw_detail = payload["error"].get("message")
+                                if raw_detail is not None:
+                                    detail = str(raw_detail)
+                            if not detail:
+                                detail = response.text.strip()
+                            detail = " ".join(detail.split())[:300]
+                            try:
+                                response.raise_for_status()
+                            except httpx.HTTPStatusError as exc:
+                                if detail:
+                                    raise httpx.HTTPStatusError(
+                                        f"{exc} — {detail}",
+                                        request=exc.request,
+                                        response=exc.response,
+                                    ) from None
+                                raise
                         if self.process.returncode is not None:
                             raise RuntimeError(
                                 await self._child_exit_error(

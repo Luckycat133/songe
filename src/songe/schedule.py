@@ -1788,7 +1788,15 @@ class Scheduler:
                     # again. Only a version the server refuses three times,
                     # spaced apart, is rejected, and its data counts as used.
                     logger.exception("swap_failed")
-                    waiting = isinstance(exc, waits)
+                    waiting = (
+                        isinstance(exc, waits)
+                        or bool(getattr(exc, "_songe_rollback_failed", False))
+                        or (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response is not None
+                            and exc.response.status_code >= 500
+                        )
+                    )
                     key = "swap_waits" if waiting else "swap_failures"
                     record[key] = record.get(key, 0) + 1
                     record["swap_retry_at"] = time.time() + retry_wait(record[key])
@@ -3560,7 +3568,8 @@ class ModelScheduler(Scheduler):
 
                 version = await asyncio.to_thread(learner.version)
                 identifier = (version or {}).get("identifier") or row["id"]
-                if not (use_cloud_read and not practice) and loaded is not None and identifier not in loaded:
+                model_loaded = loaded is None or identifier in loaded
+                if not use_cloud_read and not model_loaded:
                     continue  # Waits for its own model (code model_server).
                 per_signal = self.config_for(row["id"]).practice_per_signal
                 waiting = await asyncio.to_thread(reading.pending, learner)
@@ -3585,7 +3594,8 @@ class ModelScheduler(Scheduler):
                 # (inherit.check_imported, below) must run before they train.
                 from .inherit import to_check
 
-                wants_practice = practice and not untrainable and bool(
+                can_local_practice = practice and not untrainable and model_loaded
+                wants_practice = can_local_practice and bool(
                     await asyncio.to_thread(practice_store.wanted, learner, per_signal)
                     or await asyncio.to_thread(to_check, learner)
                 )
@@ -3601,14 +3611,16 @@ class ModelScheduler(Scheduler):
                     and not any(self.in_flight.values())
                     and not self.installation_store.get("paused", False)
                 )
-                needs_local_reader = (practice and not untrainable) or not use_cloud_read
-                local_reader = None
-                if needs_local_reader:
+
+                async def make_local_reader(
+                    model=row["id"], version=version, identifier=identifier,
+                    learner=learner, dual=dual, still_idle=still_idle,
+                ):
                     if dual:
-                        if not await dual.prepare_reader(row["id"], version, quick=quick and not practice):
-                            continue
+                        if not await dual.prepare_reader(model, version, quick=quick and not practice):
+                            return None
                     url, served = await self.own_calls_endpoint(version, identifier)
-                    local_reader = Reader(
+                    reader = Reader(
                         learner,
                         url,
                         served,
@@ -3616,11 +3628,18 @@ class ModelScheduler(Scheduler):
                         still_idle=still_idle,
                     )
                     if dual:
-                        dual.configure_reader(local_reader, version, identifier)
+                        dual.configure_reader(reader, version, identifier)
+                    return reader
+
+                local_holder = [None]
+                if not use_cloud_read:
+                    local_holder[0] = await make_local_reader()
+                    if local_holder[0] is None:
+                        continue
                 read_reader = (
                     CloudReader(self.installation_store, still_idle=still_idle)
                     if use_cloud_read
-                    else local_reader
+                    else local_holder[0]
                 )
                 # What the cycle record shows while there is no night yet.
                 activity = {
@@ -3641,9 +3660,10 @@ class ModelScheduler(Scheduler):
                 self.reading_activity = {row["id"]: activity}
 
                 async def read_then_write(
-                    learner=learner, read_reader=read_reader, local_reader=local_reader,
-                    per_signal=per_signal, activity=activity, model=row["id"],
-                    untrainable=untrainable, identifier=identifier, waiting=waiting,
+                    learner=learner, read_reader=read_reader, local_holder=local_holder,
+                    make_local_reader=make_local_reader, can_local_practice=can_local_practice,
+                    wants_practice=wants_practice, per_signal=per_signal, activity=activity,
+                    model=row["id"], identifier=identifier, waiting=waiting,
                     unreadable=unreadable,
                 ):
                     last = [time.monotonic()]
@@ -3683,7 +3703,7 @@ class ModelScheduler(Scheduler):
                         from . import quick as quick_lessons
 
                         before = len(learner.get(quick_lessons.HISTORY) or [])
-                        await self.quick_dream(model, reader=local_reader)
+                        await self.quick_dream(model, reader=local_holder[0])
                         history = learner.get(quick_lessons.HISTORY) or []
                         failed = getattr(read_reader, "failed_sessions", None)
                         run = {"read": read, "found": activity.get("found_count", 0),
@@ -3714,7 +3734,7 @@ class ModelScheduler(Scheduler):
                         # four of the eight habits; the other notes arrived
                         # with the next Quick Dream, after the gate. Nothing
                         # new since the last Quick Dream: nothing happens.
-                        await self.quick_dream(model, reader=local_reader)
+                        await self.quick_dream(model, reader=local_holder[0])
                     failed = getattr(read_reader, "failed_sessions", None)
                     if failed:
                         # The model's answers could not be read: said on the
@@ -3722,26 +3742,34 @@ class ModelScheduler(Scheduler):
                         learner.set("quick_checked", {"at": time.time(), "nothing_new": False,
                                                       "error": "unreadable", "failed": len(failed)})
                     written = 0
-                    if practice and not untrainable and local_reader is not None:
-                        # Imported lessons this model already follows are
-                        # found first, so no practice is written for them.
-                        from .inherit import check_imported
+                    if can_local_practice:
+                        wants_now = wants_practice or bool(
+                            await asyncio.to_thread(practice_store.wanted, learner, per_signal)
+                            or await asyncio.to_thread(to_check, learner)
+                        )
+                        if wants_now and local_holder[0] is None:
+                            local_holder[0] = await make_local_reader()
+                        local_reader = local_holder[0]
+                        if wants_now and local_reader is not None:
+                            # Imported lessons this model already follows are
+                            # found first, so no practice is written for them.
+                            from .inherit import check_imported
 
-                        activity["stage"] = "practice"
-                        await check_imported(learner, local_reader)
-                        written = await practice_store.write(learner, local_reader, per_signal)
-                        self.practice_failures, self.practice_failing_since = 0, None
-                        local_reader.log_stats("practice")
-                        if written:
-                            learner.event("practice", f"{written} scenes")
-                        learner.set("dream_preparing", None)
-                        wait = learner.get("dream_pending_wait")
-                        if wait:
-                            learner.set("dream_pending_wait", None)
-                            learner.set("dream_stopped", {
-                                "kind": "deep", "at": time.time(), "reason": "training",
-                                "detail": wait, "kept": practice_store.counts(learner)["kept"],
-                            })
+                            activity["stage"] = "practice"
+                            await check_imported(learner, local_reader)
+                            written = await practice_store.write(learner, local_reader, per_signal)
+                            self.practice_failures, self.practice_failing_since = 0, None
+                            local_reader.log_stats("practice")
+                            if written:
+                                learner.event("practice", f"{written} scenes")
+                            learner.set("dream_preparing", None)
+                            wait = learner.get("dream_pending_wait")
+                            if wait:
+                                learner.set("dream_pending_wait", None)
+                                learner.set("dream_stopped", {
+                                    "kind": "deep", "at": time.time(), "reason": "training",
+                                    "detail": wait, "kept": practice_store.counts(learner)["kept"],
+                                })
                     return read + written
 
                 child = asyncio.create_task(read_then_write())
@@ -3760,8 +3788,8 @@ class ModelScheduler(Scheduler):
                         self.reading_task = asyncio.current_task()
                     self.reading_activity = {}
                     await read_reader.close()
-                    if local_reader is not None and local_reader is not read_reader:
-                        await local_reader.close()
+                    if local_holder[0] is not None and local_holder[0] is not read_reader:
+                        await local_holder[0].close()
                 if read:
                     logger.info("read_and_practice %s with %s", read, identifier)
                 done += read

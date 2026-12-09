@@ -488,6 +488,114 @@ async def test_update_the_server_refuses_is_rejected_after_three_spaced_tries(
     assert len(calls) == 3 and store.nights()[0]["status"] == "rejected"
 
 
+async def test_swap_waits_without_rejecting_when_rollback_also_fails(
+    config, store, monkeypatch
+):
+    import time
+
+    import httpx
+
+    from songe.sleep import swap
+
+    calls = []
+
+    async def install(*args, **kw):
+        calls.append(True)
+        if len(calls) <= 2:
+            err = RuntimeError("model loader broken")
+            setattr(err, "_songe_rollback_failed", True)
+            raise err
+        req = httpx.Request("POST", "http" + "://127.0.0.1:17613/v1/chat/completions")
+        resp = httpx.Response(502, request=req, text="bad gateway")
+        raise httpx.HTTPStatusError("502 Bad Gateway", request=req, response=resp)
+
+    monkeypatch.setattr(swap, "install", install)
+    ready_night(config, store)
+    scheduler = Scheduler(config, store, None)
+    scheduler.last_traffic = time.monotonic() - 1000
+    for _ in range(4):
+        await scheduler.accept(store.nights()[0])
+        night = store.nights()[0]
+        store.night(night["id"], record=night["record"] | {"swap_retry_at": 0})
+    assert len(calls) == 4
+    night = store.nights()[0]
+    assert night["status"] == "ready"
+    assert "swap_failures" not in night["record"]
+    assert night["record"]["swap_waits"] == 4
+
+
+async def test_read_sessions_uses_cloud_reader_without_booting_local_reader_first(
+    config, store, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from songe import cloud, schedule
+    from songe.models import registry
+    from songe.practice import store as practice_store
+    from songe.reading import store as reading
+    from songe.reading import client as reading_client
+
+    config.learning = "dreams"
+    store.set("learning_mode", "dreams")
+    events = []
+
+    class FakeDual:
+        async def prepare_reader(self, model, version, *, quick=False):
+            events.append(("prepare_reader", model, quick))
+            raise RuntimeError("local MLX server returned 400")
+
+        def configure_reader(self, reader, version, identifier):
+            events.append(("configure_reader", identifier))
+
+    class FakeCloudReader:
+        def __init__(self, inst_store, still_idle=None):
+            self.failed_sessions = []
+            events.append(("cloud_reader_init",))
+
+        def log_stats(self, stage):
+            events.append(("cloud_log_stats", stage))
+
+        async def close(self):
+            events.append(("cloud_close",))
+
+    async def fake_read(learner, reader, **kw):
+        events.append(("reading_read", type(reader).__name__))
+        return 3
+
+    monkeypatch.setattr(cloud, "available", lambda _s: True)
+    monkeypatch.setattr(reading_client, "CloudReader", FakeCloudReader)
+    monkeypatch.setattr(reading, "pending", lambda _l: [("s1", [1, 2, 3])])
+    monkeypatch.setattr(reading, "reread_without_short", lambda _l: 0)
+    monkeypatch.setattr(reading, "read", fake_read)
+    monkeypatch.setattr(practice_store, "wanted", lambda _l, _n: [{"id": "p1"}])
+    monkeypatch.setattr(
+        registry,
+        "entries",
+        lambda _s: [{"id": "qwen/qwen4-35b-a3b", "enabled": True, "support": "trainable", "config": {}}],
+    )
+    monkeypatch.setattr(registry, "auto_dream", lambda _s, _r: True)
+
+    from songe.schedule import ModelScheduler
+
+    scheduler = ModelScheduler(config, store, None, SimpleNamespace(memory=lambda: SimpleNamespace(pressure="normal")))
+    scheduler.dual_engine = FakeDual()
+    monkeypatch.setattr(scheduler, "config_for", lambda _m: config)
+    monkeypatch.setattr(scheduler, "loaded_identifiers", lambda: _async_val(None))
+    monkeypatch.setattr(scheduler, "missing_packages", lambda _m: [])
+    monkeypatch.setattr(scheduler, "quick_dream", lambda _m, reader=None: _async_val(None))
+
+    await scheduler._read_sessions(seconds=60.0, practice=True, force=True)
+
+    assert ("reading_read", "FakeCloudReader") in events
+    read_idx = events.index(("reading_read", "FakeCloudReader"))
+    prep_indices = [i for i, e in enumerate(events) if e[0] == "prepare_reader"]
+    assert prep_indices and all(i > read_idx for i in prep_indices)
+
+
+async def _async_val(value):
+    return value
+
+
 async def test_a_dream_the_server_never_loaded_practised_nothing(config, store, monkeypatch):
     """An update refused three times is rejected. Under Dreams the watermark
     counts practice scenes: moved past them, the scenes of a Dream nobody

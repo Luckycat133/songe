@@ -136,7 +136,51 @@ async def test_rollback_failure_does_not_mask_original_install_error(
         for note in getattr(exc_info.value, "__notes__", ())
     )
     assert any("Swap rollback failed" in rec.message for rec in caplog.records)
+    assert getattr(exc_info.value, "_songe_rollback_failed", False) is True
     assert store.get("current") == "base"
+
+
+async def test_mlx_load_http_error_surfaces_response_detail(tmp_path, monkeypatch):
+    from songe import memory, platform
+    from songe.config import Config
+    from songe.upstream import mlx, protection, supervisor
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    cfg = Config(
+        upstream="mlx",
+        model=str(model_dir),
+        upstream_url="http" + "://127.0.0.1:1235/v1",
+        server_command=[sys.executable, "-c", "import time; time.sleep(5)"],
+    )
+    upstream = mlx.MLX(cfg, tmp_path)
+    monkeypatch.setattr(memory, "owned_command", lambda args: args)
+    monkeypatch.setattr(memory, "process_options", lambda: {})
+    monkeypatch.setattr(memory, "guard", lambda *args, **kwargs: None)
+    monkeypatch.setattr(protection, "weight_bytes", lambda _path: 1024)
+    monkeypatch.setattr(protection, "admit", lambda _platform, _req: None)
+    monkeypatch.setattr(protection, "load_seconds", lambda _cfg, _path: 5.0)
+    monkeypatch.setattr(supervisor, "provision_endpoint", lambda _cfg: None)
+    monkeypatch.setattr(supervisor, "owns_endpoint", lambda _cfg, _proc: True)
+    monkeypatch.setattr(
+        platform, "current", lambda: type("P", (), {"name": "darwin"})()
+    )
+    real = httpx.AsyncClient
+
+    async def handler(request):
+        return httpx.Response(
+            400,
+            json={"detail": "Failed to load model: Model type qwen4_moe not supported"},
+            request=request,
+        )
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler))
+    )
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        await upstream.load({"identifier": "ours", "artifact": str(model_dir)})
+    assert "Model type qwen4_moe not supported" in str(exc_info.value)
+    assert exc_info.value.response.status_code == 400
 
 
 async def test_mlx_child_exit_surfaces_exit_code_and_bounded_stderr_tail(
