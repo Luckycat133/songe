@@ -216,6 +216,17 @@ UNCLOSURE_REMINDER_AT_START = re.compile(r"^<system-reminder\b[^>]*>[^\n]*", re.
 CLAUDE_SUMMARY = "This session is being continued from a previous conversation"
 CLAUDE_COMPACT_PREFIX = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
 CLAUDE_COMPACT_TASK = "Your task is to create a detailed summary of the conversation so far"
+COMPACT_SUMMARIES = (
+    CLAUDE_SUMMARY,
+    CLAUDE_COMPACT_TASK,
+    "<CONTEXT_SUMMARY>",
+    "# Resuming from a compaction",
+    "Another language model started to solve this problem",
+)
+COMPACT_COMMAND = re.compile(
+    r"^(?:/compact\s*$|<command-name>\s*/compact\s*</command-name>)",
+    re.I,
+)
 
 
 def user_text(text):
@@ -228,8 +239,10 @@ def user_text(text):
 
 def summary_context(text):
     body = user_text(text)
-    return body.startswith(CLAUDE_SUMMARY) or (
-        body.startswith(CLAUDE_COMPACT_PREFIX) and CLAUDE_COMPACT_TASK in body[:1024]
+    return (
+        body.startswith(COMPACT_SUMMARIES)
+        or (body.startswith(CLAUDE_COMPACT_PREFIX) and CLAUDE_COMPACT_TASK in body[:1024])
+        or bool(COMPACT_COMMAND.match(body))
     )
 
 
@@ -346,7 +359,9 @@ def preference_sentences(text, limit=3):
     "I avoid dairy, what can I cook tonight?" is a statement and then a
     question: the statement is the candidate. Chinese runs clauses together
     with commas ("我对花生过敏，推荐点别的"), so there the clause is."""
-    out, whole, pos = [], unquoted(str(text or "").strip()), 0
+    if summary_context(text):
+        return []
+    out, whole, pos = [], unquoted(user_text(text)), 0
     for part in PARTS.split(whole):
         at = whole.find(part, pos)
         pos = at + len(part) if at >= 0 else pos

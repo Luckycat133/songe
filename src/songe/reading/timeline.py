@@ -13,10 +13,11 @@ correction arrives later in the same session as the work it corrects.
 """
 
 import json
+import re
 
 from .. import parts
 from ..steps import CONTINUED
-from .rules import summary_context, user_text
+from .rules import CLAUDE_COMPACT_TASK, summary_context, user_text
 
 # opencode before 1.19, and 1.19.
 TITLE = ("You name conversations", "You are a title generator")
@@ -33,6 +34,8 @@ COMPACT = (
     # opencode 1.19: a first summary, and one that folds in the previous one.
     "Create a new anchored summary from the conversation history",
     "The <prior-summary> summarizes everything that happened before",
+    # Claude Code: compaction request (often preceded by CRITICAL: Respond with TEXT ONLY).
+    CLAUDE_COMPACT_TASK,
 )
 # Messages the agent harness adds in the user's place: feedback from the
 # harness, not from the user.
@@ -204,6 +207,20 @@ def _flat(text_):
     return " ".join((text_ or "").split())
 
 
+_SUMMARY_TAG = re.compile(r"<summary\b[^>]*>(.*?)(?:</summary\s*>|\Z)", re.I | re.S)
+
+
+def _summary_snippet(response):
+    """Leading 200 flattened chars of a compaction response's summary.
+
+    Claude Code wraps scratchpad reasoning in <analysis>...</analysis> before
+    <summary>...</summary> and only carries the <summary> body into the
+    continued session; matching on the <summary> body joins it reliably."""
+    raw = text((response_message(response) or {}).get("content"))
+    match = _SUMMARY_TAG.search(raw)
+    return _flat(match.group(1) if match else raw)[:200]
+
+
 def sessions(db, cutoff=None):
     """{session: [exchange ids]} for every linked session, oldest first.
 
@@ -313,7 +330,7 @@ def _linked(db):
                 if said and said in transcript:
                     parent = root
                     break
-        summary = _flat(text((response_message(resp) or {}).get("content")))[:200]
+        summary = _summary_snippet(resp)
         # Without a parent (e.g. an empty conversation summarised) it is
         # still agent-internal: never a conversation of its own.
         compactions.append((i, parent, summary))

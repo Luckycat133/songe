@@ -875,10 +875,20 @@ def moment(store, lesson):
             request = request_of(db, exchange)
         if not isinstance(request, dict) or not request.get("messages"):
             continue
+        from .reading.rules import summary_context, user_text
         from .steps import CONTINUED
 
         said = (timeline.text(m.get("content")) for m in reversed(request["messages"]) if m.get("role") == "user")
-        asked = next((t for t in said if t.strip() and not t.lstrip().startswith(CONTINUED)), "")
+        asked = next(
+            (
+                clean
+                for t in said
+                if not summary_context(t)
+                and (clean := user_text(t))
+                and not clean.startswith(CONTINUED + timeline.CHECKPOINT + timeline.HARNESS)
+            ),
+            "",
+        )
         return {
             "request": request,
             "asked": " ".join(str(asked).split())[:300],

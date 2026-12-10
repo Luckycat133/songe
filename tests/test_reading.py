@@ -2937,3 +2937,126 @@ async def test_an_unreadable_conversation_is_not_read_again_until_something_chan
     record_session(store, ask="and a third one")
     await scheduler.read_sessions()
     assert reading.pending(learner) == []
+
+
+def test_multi_compaction_chain_links_all_segments_and_skips_summaries_as_user_feedback(store):
+    from songe import lessons
+    from songe.reading import timeline
+    from songe.reading.rules import CLAUDE_COMPACT_PREFIX, CLAUDE_COMPACT_TASK, CLAUDE_SUMMARY
+
+    sys_msg = {"role": "system", "content": "You are a helpful coding agent."}
+    u1 = {"role": "user", "content": "Fix the login timeout bug in auth.py."}
+    a1 = {"role": "assistant", "content": "Checking auth.py timeout handling."}
+    seg1 = [sys_msg, u1]
+    store.record("/v1/chat/completions", {"messages": seg1}, reply(a1))
+
+    compact_prompt = {
+        "role": "user",
+        "content": f"{CLAUDE_COMPACT_PREFIX}\n{CLAUDE_COMPACT_TASK} in detail.",
+    }
+    summary1_body = "1. Primary Request: Fix login timeout bug in auth.py. 2. Completed: Inspected auth.py."
+    store.record(
+        "/v1/chat/completions",
+        {"messages": seg1 + [a1, compact_prompt]},
+        reply({"role": "assistant", "content": f"<analysis>internal notes</analysis>\n<summary>{summary1_body}</summary>"}),
+    )
+
+    cont1_summary = {
+        "role": "user",
+        "content": f"<system-reminder>hook context</system-reminder>\n{CLAUDE_SUMMARY} that ran out of context.\n\n{summary1_body}",
+    }
+    a2 = {"role": "assistant", "content": "Continuing timeout fix in auth.py."}
+    u2 = {"role": "user", "content": "Also add a regression test for 30s timeouts."}
+    a3 = {"role": "assistant", "content": "Added regression test for 30s timeouts."}
+    store.record("/v1/chat/completions", {"messages": [sys_msg, cont1_summary]}, reply(a2))
+    store.record("/v1/chat/completions", {"messages": [sys_msg, cont1_summary, a2, u2]}, reply(a3))
+
+    summary2_body = "1. Primary Request: Fix login timeout bug and add 30s timeout test. 2. Completed: Added test."
+    store.record(
+        "/v1/chat/completions",
+        {"messages": [sys_msg, cont1_summary, a2, u2, a3, compact_prompt]},
+        reply({"role": "assistant", "content": f"<analysis>second pass</analysis>\n<summary>{summary2_body}</summary>"}),
+    )
+
+    cont2_summary = {
+        "role": "user",
+        "content": f"{CLAUDE_SUMMARY} that ran out of context.\n\n{summary2_body}",
+    }
+    u3 = {"role": "user", "content": "Always run pytest before committing."}
+    a4 = {"role": "assistant", "content": "Running pytest now."}
+    store.record("/v1/chat/completions", {"messages": [sys_msg, cont2_summary, u3]}, reply(a4))
+
+    store.reconstruct()
+    with store.connect() as db:
+        found = timeline.sessions(db)
+        assert len(found) == 1
+        (root, ids) = next(iter(found.items()))
+        assert len(ids) == 6
+        items = timeline.build(timeline.load(db, ids))
+        first_req = lessons.first_request(store, db, root, ids)
+
+    user_items = [i["content"] for i in items if i["kind"] == "user"]
+    checkpoints = [i["content"] for i in items if i["kind"] == "checkpoint"]
+    assert user_items == [
+        "Fix the login timeout bug in auth.py.",
+        "Also add a regression test for 30s timeouts.",
+        "Always run pytest before committing.",
+    ]
+    assert len(checkpoints) == 2
+    assert summary1_body in checkpoints[0] and summary2_body in checkpoints[1]
+    assert first_req == "Fix the login timeout bug in auth.py."
+
+
+def test_compaction_summaries_and_slash_compact_filtered_across_consumers(store):
+    from songe import lessons, quick
+    from songe.practice import store as practice_store
+    from songe.reading.rules import CLAUDE_COMPACT_PREFIX, CLAUDE_COMPACT_TASK, CLAUDE_SUMMARY, preference_sentences, summary_context
+    from songe.sleep import judged
+
+    synthetic_messages = [
+        f"<system-reminder>meta</system-reminder>\n{CLAUDE_SUMMARY} that ran out of context. Always use uv.",
+        f"{CLAUDE_COMPACT_PREFIX}\n{CLAUDE_COMPACT_TASK} so we can resume.",
+        "<CONTEXT_SUMMARY>Earlier we discussed auth. I prefer strict typing.</CONTEXT_SUMMARY>",
+        "# Resuming from a compaction\n\nYou are continuing work on the task described above.",
+        "Another language model started to solve this problem and produced a summary of its thinking process.",
+        "/compact",
+        "<command-name>/compact</command-name><command-args></command-args>",
+    ]
+    for msg in synthetic_messages:
+        assert summary_context(msg), msg
+        assert preference_sentences(msg) == [], msg
+        assert judged.user_text(msg) == "", msg
+
+    real_msg = "/compact is broken in my terminal right now"
+    assert not summary_context(real_msg)
+    assert judged.user_text(real_msg) == real_msg
+
+    req = {
+        "messages": [
+            {"role": "user", "content": synthetic_messages[0]},
+            {"role": "assistant", "content": "Ready."},
+            {"role": "user", "content": "Please fix the parser bug."},
+            {"role": "assistant", "content": "Fixed."},
+            {"role": "user", "content": "/compact"},
+            {"role": "user", "content": synthetic_messages[2]},
+        ]
+    }
+    assert practice_store.asked(req) == "Please fix the parser bug."
+
+    ex_id = store.record("/v1/chat/completions", req, reply({"role": "assistant", "content": "Done."}))
+    with store.connect() as db:
+        assert lessons.first_request(store, db, "s-multi", [ex_id]) == "Please fix the parser bug."
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO signals VALUES (?,?,?,?,?,NULL)",
+            (
+                "sig-compact-1",
+                store.model_id,
+                "s-multi",
+                1,
+                json.dumps({"id": "sig-compact-1", "session": "s-multi", "exchanges": {"1": ex_id}, "text": "Always test."}),
+            ),
+        )
+        db.commit()
+    m = quick.moment(store, {"signals": ["sig-compact-1"]})
+    assert m is not None and m["asked"] == "Please fix the parser bug."

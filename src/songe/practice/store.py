@@ -261,11 +261,17 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
 def asked(request):
     """The user's last message in a logged request: what they asked for
     right before the answer their feedback is about."""
+    from ..reading.rules import summary_context, user_text
     from ..steps import CONTINUED
 
     for message in reversed(request.get("messages") or []):
-        said = timeline.text(message.get("content")).strip()
-        if message.get("role") == "user" and said and not said.startswith(CONTINUED):
+        if message.get("role") != "user":
+            continue
+        raw = timeline.text(message.get("content"))
+        if summary_context(raw):
+            continue
+        said = user_text(raw)
+        if said and not said.startswith(CONTINUED + timeline.CHECKPOINT + timeline.HARNESS):
             return said
     return ""
 

@@ -67,10 +67,57 @@ def shown(a, limit=1500):
     return text if len(text) <= limit else text[:limit] + " …"
 
 
+# XML wrapper blocks injected by coding-agent harnesses into role="user"
+# messages (background shell completions, date/system updates, reminders).
+# Strip them before extracting user feedback or requests so harness plumbing
+# is never presented to the gate judge as user feedback.
+_HARNESS_TAGS = (
+    "system-reminder",
+    "system-update",
+    "system-instruction",
+    "background-result",
+    "task-notification",
+    "local-command-caveat",
+    "local-command-stdout",
+    "command-name",
+    "command-message",
+    "command-stdout",
+    "user-prompt-submit-hook",
+    "environment_context",
+    "turn_aborted",
+)
+_HARNESS_BLOCK = re.compile(
+    r"<(" + "|".join(_HARNESS_TAGS) + r")(?:\s[^>]*)?>.*?(?:</\1>|\Z)",
+    re.I | re.S,
+)
+
+
 def said(content):
     if isinstance(content, list):
         return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
     return content if isinstance(content, str) else ""
+
+
+def user_text(content):
+    """Genuine user text from a role='user' message, with harness-injected
+    envelopes and synthetic continuation/compaction prompts removed."""
+    from ..reading.rules import summary_context
+    from ..reading.timeline import CHECKPOINT, CLIENT_LAST, COMPACT, HARNESS
+    from ..steps import CONTINUED
+
+    raw = said(content)
+    if summary_context(raw):
+        return ""
+    body = _HARNESS_BLOCK.sub("", raw).strip()
+    if not body:
+        return ""
+    if (
+        summary_context(body)
+        or body.startswith(HARNESS + CHECKPOINT + CLIENT_LAST + CONTINUED)
+        or any(c in body for c in COMPACT)
+    ):
+        return ""
+    return body
 
 
 def moments(steps):
@@ -125,15 +172,19 @@ def guide_of(step):
     if step.get("lesson"):
         return step["lesson"]
     for m in step.get("hindsight") or []:
-        if m.get("role") == "user" and said(m.get("content")).strip():
-            return said(m.get("content")).strip()[:600]
+        if m.get("role") == "user":
+            text = user_text(m.get("content"))
+            if text:
+                return text[:600]
     return ""
 
 
 def request_of(step):
     for m in reversed(step.get("context") or []):
-        if m.get("role") == "user" and said(m.get("content")).strip():
-            return said(m.get("content")).strip()[:600]
+        if m.get("role") == "user":
+            text = user_text(m.get("content"))
+            if text:
+                return text[:600]
     return ""
 
 
