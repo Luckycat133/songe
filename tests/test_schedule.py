@@ -484,6 +484,42 @@ async def test_update_the_server_refuses_is_rejected_after_three_spaced_tries(
     assert len(calls) == 3 and store.nights()[0]["status"] == "rejected"
 
 
+async def test_swap_waits_without_rejecting_when_rollback_also_fails(
+    config, store, monkeypatch
+):
+    import time
+
+    import httpx
+
+    from songe.sleep import swap
+
+    calls = []
+
+    async def install(*args, **kw):
+        calls.append(True)
+        if len(calls) <= 2:
+            err = RuntimeError("model loader broken")
+            setattr(err, "_songe_rollback_failed", True)
+            raise err
+        req = httpx.Request("POST", "http" + "://127.0.0.1:17613/v1/chat/completions")
+        resp = httpx.Response(502, request=req, text="bad gateway")
+        raise httpx.HTTPStatusError("502 Bad Gateway", request=req, response=resp)
+
+    monkeypatch.setattr(swap, "install", install)
+    ready_night(config, store)
+    scheduler = Scheduler(config, store, None)
+    scheduler.last_traffic = time.monotonic() - 1000
+    for _ in range(4):
+        await scheduler.accept(store.nights()[0])
+        night = store.nights()[0]
+        store.night(night["id"], record=night["record"] | {"swap_retry_at": 0})
+    assert len(calls) == 4
+    night = store.nights()[0]
+    assert night["status"] == "ready"
+    assert "swap_failures" not in night["record"]
+    assert night["record"]["swap_waits"] == 4
+
+
 async def test_a_dream_the_server_never_loaded_practised_nothing(config, store, monkeypatch):
     """An update refused three times is rejected. Under Dreams the watermark
     counts practice scenes: moved past them, the scenes of a Dream nobody

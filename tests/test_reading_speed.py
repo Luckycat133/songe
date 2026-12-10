@@ -317,3 +317,57 @@ async def test_older_vllm_refusing_max_tokens_is_asked_for_what_the_prompt_leave
         # A prompt longer than the window is still given up.
         assert (await reader.ask(f"a long session ({wording})", {"type": "object"}, "review")).get("gave_up")
         await reader.close()
+
+
+async def test_a_server_that_refuses_reasoning_effort_is_asked_without_it(store):
+    """Qwen4's Jinja template raises on reasoning_effort='none' (supported:
+    xhigh, high, low, off), which MLX-VLM surfaces as HTTP 500. Reader learns
+    to drop reasoning_effort for that (url, model) while keeping
+    chat_template_kwargs.enable_thinking=False."""
+    sent = []
+
+    def server(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(500, json={
+                "detail": "An unexpected error occurred: Unexpected reasoning effort none. "
+                          "Supported efforts are xhigh, high, low and off."
+            })
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"messages": ["hi"]})}}],
+            "usage": {"completion_tokens": 6},
+        })
+
+    reading_client.NO_REASONING_EFFORT.clear()
+    try:
+        transport = httpx.MockTransport(server)
+        reader = reading_client.Reader(store, "http://qwen4/v1", "qwen4", server="mlx",
+                                       client=httpx.AsyncClient(transport=transport))
+        answer = await reader.ask("write variants", {"type": "object"}, "dream")
+        assert answer == {"messages": ["hi"]}
+        assert ["reasoning_effort" in b for b in sent] == [True, False]
+        assert sent[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+        # reply(think=False) also remembers the refusal and omits reasoning_effort.
+        reply = await reader.reply([{"role": "user", "content": "hello"}], max_tokens=32, think=False)
+        assert reply["finished"] and "reasoning_effort" not in sent[-1]
+        await reader.close()
+        # A later Reader for the same (url, model) omits reasoning_effort up front.
+        again = reading_client.Reader(store, "http://qwen4/v1", "qwen4", server="mlx",
+                                      client=httpx.AsyncClient(transport=transport))
+        await again.ask("another question", {"type": "object"}, "dream")
+        assert "reasoning_effort" not in sent[-1]
+        await again.close()
+        # Unrelated HTTP 500s still raise without being swallowed.
+        import pytest
+        def broken(request):
+            return httpx.Response(500, json={"detail": "CUDA out of memory"})
+        failing = reading_client.Reader(store, "http://broken/v1", "m", server="mlx",
+                                        client=httpx.AsyncClient(transport=httpx.MockTransport(broken)))
+        with pytest.raises(httpx.HTTPStatusError):
+            await failing.ask("will fail", {"type": "object"}, "dream")
+        assert ("http://broken/v1", "m") not in reading_client.NO_REASONING_EFFORT
+        await failing.close()
+    finally:
+        reading_client.NO_REASONING_EFFORT.clear()
+

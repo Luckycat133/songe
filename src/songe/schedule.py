@@ -1611,7 +1611,15 @@ class Scheduler:
                     # again. Only a version the server refuses three times,
                     # spaced apart, is rejected, and its data counts as used.
                     logger.exception("swap_failed")
-                    waiting = isinstance(exc, waits)
+                    waiting = (
+                        isinstance(exc, waits)
+                        or bool(getattr(exc, "_songe_rollback_failed", False))
+                        or (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response is not None
+                            and exc.response.status_code >= 500
+                        )
+                    )
                     key = "swap_waits" if waiting else "swap_failures"
                     record[key] = record.get(key, 0) + 1
                     record["swap_retry_at"] = time.time() + retry_wait(record[key])

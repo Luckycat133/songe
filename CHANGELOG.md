@@ -31,6 +31,8 @@ What changed in each release of Songe, from the pull requests merged into
 
 ### Machines and model servers
 - Owned MLX model switches release the previous model before checking memory for the incoming model.
+- MLX load failures surface bounded HTTP error details, and server 5xx or swap rollback faults wait and retry instead of rejecting and discarding a Gate-accepted night.
+- Session reading drops `reasoning_effort` after an upstream server refuses it, avoiding repeated HTTP 400/500 errors.
 - When a new MLX model fails to warm up, Songe goes back to the previous
   version instead of serving nothing until a restart.
 - Deep Dream disk space for NF4/FP4 checkpoints is budgeted from the original
