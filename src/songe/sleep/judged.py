@@ -102,14 +102,20 @@ def said(content):
 def user_text(content):
     """Genuine user text from a role='user' message, with harness-injected
     envelopes and synthetic continuation/compaction prompts removed."""
+    from ..reading.rules import summary_context
     from ..reading.timeline import CHECKPOINT, CLIENT_LAST, COMPACT, HARNESS
     from ..steps import CONTINUED
 
-    body = _HARNESS_BLOCK.sub("", said(content)).strip()
+    raw = said(content)
+    if summary_context(raw):
+        return ""
+    body = _HARNESS_BLOCK.sub("", raw).strip()
     if not body:
         return ""
-    if body.startswith(HARNESS + CHECKPOINT + CLIENT_LAST + CONTINUED) or any(
-        c in body for c in COMPACT
+    if (
+        summary_context(body)
+        or body.startswith(HARNESS + CHECKPOINT + CLIENT_LAST + CONTINUED)
+        or any(c in body for c in COMPACT)
     ):
         return ""
     return body

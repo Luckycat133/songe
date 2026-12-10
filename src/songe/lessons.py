@@ -123,16 +123,26 @@ def first_request(store, db, session, exchange_ids):
     a compaction the request at a correction opens with the summary
     (CHECKPOINT); the session's earliest exchanges still hold the task."""
     from .parts import request_of
+    from .reading.rules import summary_context, user_text
     from .reading.timeline import text
+    from .steps import CONTINUED
 
     key = (str(store.root), session)
     if key not in _FIRST:
         name = ""
         for eid in exchange_ids[:20]:
             messages = (request_of(db, eid) or {}).get("messages") or []
-            said = next((text(m.get("content")) for m in messages if m.get("role") == "user"), "")
-            if said.strip() and not said.lstrip().startswith(CHECKPOINT):
-                name = clip(said, CONVERSATION)
+            for m in messages:
+                if m.get("role") != "user":
+                    continue
+                raw = text(m.get("content"))
+                if summary_context(raw):
+                    continue
+                said = user_text(raw)
+                if said and not said.startswith((CHECKPOINT, *CONTINUED)):
+                    name = clip(said, CONVERSATION)
+                    break
+            if name:
                 break
         _FIRST[key] = name
     return _FIRST[key]
