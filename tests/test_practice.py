@@ -607,3 +607,83 @@ def test_an_agent_without_file_tools_is_told_its_scenes_use_its_own():
     assert "no file or shell tools" in said and "- archive(id)" in said
     coding = [{"type": "function", "function": {"name": "bash"}}]
     assert "no file or shell tools" not in tools_section(coding, coding)
+
+
+def test_first_try_satisfied_approval_extracts_lesson_and_admits_to_practice(store):
+    import asyncio
+    from songe import quick
+    from songe.practice import store as practice_store
+    from songe.reading import store as reading_store
+    from songe.reading.extract import read_session
+
+    class PositiveModel:
+        async def ask(self, prompt, schema, kind):
+            if kind == "classify":
+                return {"parts": [{"says_something_is_wrong": False, "kind": "feedback", "type": "approval", "text": "Looks great, thanks!"}]}
+            if kind == "turn":
+                return {"standing": "no", "kind": "reaction", "wish": ""}
+            if kind == "lesson":
+                return {
+                    "lesson": "Run targeted unit tests right after editing a parser fix.",
+                    "short": "Run targeted unit tests right after editing a parser fix.",
+                    "instance": "Fixed parser and verified immediately.",
+                    "generality": "kind",
+                    "verifiable": "pytest passes",
+                }
+            return {}
+
+    ex_id = store.record(
+        "/v1/chat/completions",
+        {"messages": [{"role": "user", "content": "Fix the parser."}]},
+        {"choices": [{"message": {"role": "assistant", "content": "Fixed and verified."}}]},
+    )
+    clean_items = [
+        {"kind": "user", "content": "Fix the parser."},
+        {"kind": "action", "step": 1, "exchange": ex_id, "text": "Fixed and verified.", "tool_calls": []},
+        {"kind": "user", "content": "Looks great, thanks!"},
+    ]
+    found = asyncio.run(read_session("s-pos-1", clean_items, [], PositiveModel()))
+    approvals = [s for s in found if s["type"] == "approval"]
+    assert len(approvals) == 1
+    assert approvals[0].get("first_try_satisfied") is True
+    assert approvals[0].get("lesson") == "Run targeted unit tests right after editing a parser fix."
+    assert quick.evidenced(approvals[0]) is True
+
+    reading_store.save(store, "s-pos-1", 1, found, clean_items)
+    pool = practice_store.lesson_pool(store)
+    assert any(s["type"] == "approval" and s.get("first_try_satisfied") for s in pool)
+
+    # An approval after a prior failure in the same task is NOT first-try-satisfied.
+    dirty_items = [
+        {"kind": "user", "content": "Fix the parser."},
+        {
+            "kind": "action",
+            "step": 1,
+            "exchange": ex_id,
+            "text": "",
+            "tool_calls": [{"id": "c1", "name": "Edit", "arguments": '{"path": "p.py", "newString": "x=1"}'}],
+        },
+        {"kind": "tool_result", "call": "c1", "step": 1, "tool": "Edit", "content": "ok"},
+        {
+            "kind": "action",
+            "step": 2,
+            "exchange": ex_id,
+            "text": "",
+            "tool_calls": [{"id": "c2", "name": "Bash", "arguments": '{"command": "pytest"}'}],
+        },
+        {"kind": "tool_result", "call": "c2", "step": 2, "tool": "Bash", "content": "1 failed\nExit code: 1"},
+        {"kind": "action", "step": 3, "exchange": ex_id, "text": "Fixed now.", "tool_calls": []},
+        {"kind": "user", "content": "Looks great, thanks!"},
+    ]
+
+    class DirtyModel(PositiveModel):
+        async def ask(self, prompt, schema, kind):
+            if kind == "responsible":
+                return {"steps": [1], "reason": "bad edit"}
+            return await super().ask(prompt, schema, kind)
+
+    dirty_found = asyncio.run(read_session("s-pos-2", dirty_items, [], DirtyModel()))
+    dirty_approvals = [s for s in dirty_found if s["type"] == "approval"]
+    assert len(dirty_approvals) == 1
+    assert not dirty_approvals[0].get("first_try_satisfied")
+    assert not dirty_approvals[0].get("lesson")

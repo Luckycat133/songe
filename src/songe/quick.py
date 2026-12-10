@@ -172,6 +172,8 @@ def evidenced(signal):
     judged, has no judged turn to weigh and counts as it is."""
     if not (signal.get("lesson") or "").strip():
         return False
+    if signal.get("type") == "approval" and signal.get("first_try_satisfied"):
+        return True
     if signal.get("preference"):
         return stated_sentence(signal) is not None
     user = signal.get("source") == "user"

@@ -104,7 +104,7 @@ def events(items, rules=None):
         out.append({"kind": "review", "item": idx[-1], "turn": turn, "items": idx,
                     "steps": sorted({items[i]["step"] for i in idx if items[i].get("step")}),
                     # Only commands: the review question stays as it was checked.
-                    "commands": all(items[i].get("tool") in COMMAND_OUTPUT for i in idx)})
+                    "commands": all((items[i].get("tool") or "").lower() in COMMAND_OUTPUT for i in idx)})
     return sorted(out, key=lambda e: e["item"])
 
 
@@ -127,7 +127,7 @@ def shorten_paths(text, workdir):
 
 def call_line(c):
     args = c.get("arguments") or ""
-    if c.get("name") in ("edit", "write"):
+    if (c.get("name") or "").lower() in ("edit", "write"):
         try:
             a = json.loads(args)
             new = a.get("newString") or a.get("content") or ""

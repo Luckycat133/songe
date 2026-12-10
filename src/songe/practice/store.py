@@ -47,9 +47,10 @@ REBUILD_FROM_REVISIONS = {0, 1}
 class PracticeFailed(RuntimeError):
     """Practice writing stopped after repeated failures."""
 
-# Signals that teach something. Approvals confirm work; successes are the
+# Signals that teach something. Approvals confirm work (and when
+# first-try-satisfied, teach positive trajectories); successes are the
 # drift set (never trained on).
-LESSON_TYPES = ("correction", "retry", "tool_error", "failed_result", "outcome")
+LESSON_TYPES = ("correction", "retry", "approval", "tool_error", "failed_result", "outcome")
 
 
 def clusters(signals, have=None):
@@ -93,7 +94,9 @@ def lesson_pool(store):
     allowed = {i for cluster in admitted(store, fits=evidenced) for i in cluster["signals"]}
     return [
         s for s in signals(store, types=LESSON_TYPES)
-        if s.get("lesson") and s.get("exchanges") and s["id"] in allowed
+        if s.get("lesson") and s.get("exchanges") and (
+            s["id"] in allowed or (s.get("type") == "approval" and s.get("first_try_satisfied"))
+        )
     ]
 
 

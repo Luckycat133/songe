@@ -3157,3 +3157,131 @@ def test_compaction_summaries_and_slash_compact_filtered_across_consumers(store)
         db.commit()
     m = quick.moment(store, {"signals": ["sig-compact-1"]})
     assert m is not None and m["asked"] == "Please fix the parser bug."
+
+
+def test_case_insensitive_tool_names_in_rules_and_views():
+    from songe.reading import rules, views
+
+    assert rules.classify("Bash", "5 passed in 0.2s", {"arguments": '{"command": "pytest"}'}) == (
+        "success",
+        "5 passed",
+    )
+    items = [
+        {"kind": "user", "content": "Fix auth bug."},
+        {
+            "kind": "action",
+            "step": 1,
+            "exchange": 1,
+            "text": "",
+            "tool_calls": [{"id": "c1", "name": "Edit", "arguments": '{"path": "auth.py", "newString": "ok = True"}'}],
+        },
+        {"kind": "tool_result", "call": "c1", "step": 1, "tool": "Edit", "content": "ok"},
+        {
+            "kind": "action",
+            "step": 2,
+            "exchange": 2,
+            "text": "",
+            "tool_calls": [{"id": "c2", "name": "Bash", "arguments": '{"command": "pytest"}'}],
+        },
+        {"kind": "tool_result", "call": "c2", "step": 2, "tool": "Bash", "content": "1 failed\nExit code: 1"},
+        {
+            "kind": "action",
+            "step": 3,
+            "exchange": 3,
+            "text": "",
+            "tool_calls": [{"id": "c3", "name": "Bash", "arguments": '{"command": "pytest"}'}],
+        },
+        {"kind": "tool_result", "call": "c3", "step": 3, "tool": "Bash", "content": "3 passed in 0.1s"},
+        {
+            "kind": "action",
+            "step": 4,
+            "exchange": 4,
+            "text": "",
+            "tool_calls": [{"id": "c4", "name": "Bash", "arguments": '{"command": "./deploy.sh"}'}],
+        },
+        {"kind": "tool_result", "call": "c4", "step": 4, "tool": "Bash", "content": "deployed"},
+    ]
+    found = rules.extract(items)
+    assert [s["type"] for s in found] == ["failed_result", "success"]
+    assert found[1]["confirmed"] is True
+    evs = views.events(items, found)
+    review_ev = next(e for e in evs if e["kind"] == "review")
+    assert review_ev["commands"] is True
+    assert views.call_line({"name": "Edit", "arguments": '{"path": "auth.py", "newString": "ok = True"}'}) == "Edit auth.py: ok = True"
+
+
+def test_extract_skips_harness_wrapped_user_messages():
+    import asyncio
+    from songe.reading.extract import read_session
+
+    class RecorderModel:
+        def __init__(self):
+            self.calls = []
+
+        async def ask(self, prompt, schema, kind):
+            self.calls.append((kind, prompt))
+            if kind == "classify":
+                return {"parts": []}
+            if kind == "turn":
+                return {"standing": "no", "kind": "task", "wish": ""}
+            return {}
+
+    items = [
+        {"kind": "user", "content": "Run the build."},
+        {"kind": "action", "step": 1, "exchange": 1, "text": "Starting build.", "tool_calls": []},
+        {"kind": "user", "content": "<background-result>job 1 exited 0</background-result>\n<system-update>12:00</system-update>"},
+        {"kind": "action", "step": 2, "exchange": 2, "text": "All done.", "tool_calls": []},
+    ]
+    model = RecorderModel()
+    found = asyncio.run(read_session("s-harness", items, [], model))
+    assert [kind for kind, _ in model.calls] == []
+    assert found == []
+
+
+def test_review_success_confirmed_and_contradicted():
+    import asyncio
+    from songe.reading.extract import read_session
+
+    class ReviewModel:
+        def __init__(self, user_feedback_type=None):
+            self.user_feedback_type = user_feedback_type
+
+        async def ask(self, prompt, schema, kind):
+            if kind == "review":
+                return {"signals": [{"type": "success", "step": 1, "quote": "deploy ok", "why": "deploy succeeded"}]}
+            if kind == "classify":
+                if self.user_feedback_type:
+                    return {"parts": [{"says_something_is_wrong": True, "kind": "feedback", "type": self.user_feedback_type, "text": "That broke staging."}]}
+                return {"parts": []}
+            if kind == "turn":
+                return {"standing": "no", "kind": "once", "wish": ""}
+            if kind == "responsible":
+                return {"steps": [1], "reason": "bad deploy"}
+            if kind == "lesson":
+                return {"lesson": "Check staging health.", "short": "Check staging health.", "instance": "x", "generality": "kind", "verifiable": None}
+            return {}
+
+    base_items = [
+        {"kind": "user", "content": "Deploy the service."},
+        {
+            "kind": "action",
+            "step": 1,
+            "exchange": 1,
+            "text": "",
+            "tool_calls": [{"id": "c1", "name": "Bash", "arguments": '{"command": "./deploy.sh"}'}],
+        },
+        {"kind": "tool_result", "call": "c1", "step": 1, "tool": "Bash", "content": "deploy ok"},
+    ]
+    confirmed_signals = asyncio.run(read_session("s-rev-ok", base_items, [], ReviewModel()))
+    rev_ok = [s for s in confirmed_signals if s["type"] == "success" and s.get("from") == "review"]
+    assert len(rev_ok) == 1
+    assert rev_ok[0]["item"] == 2
+    assert rev_ok[0]["confirmed"] is True
+    assert rev_ok[0]["contradicted_by"] is None
+
+    contradicted_items = base_items + [{"kind": "user", "content": "That broke staging."}]
+    contradicted_signals = asyncio.run(read_session("s-rev-bad", contradicted_items, [], ReviewModel("correction")))
+    rev_bad = [s for s in contradicted_signals if s["type"] == "success" and s.get("from") == "review"]
+    assert len(rev_bad) == 1
+    assert rev_bad[0]["confirmed"] is False
+    assert rev_bad[0]["contradicted_by"] == "the user's correction"

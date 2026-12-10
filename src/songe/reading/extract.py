@@ -209,12 +209,28 @@ class Session:
         if source == "user" and self.items[item]["kind"] == "user":
             before = set(steps_after(self.items, self.task_start(item), item))
         if type_ == "approval":
-            # An approval confirms the turn it answers.
+            # An approval confirms the turn it answers. When the task succeeded
+            # on the first try (no prior errors/corrections/retries in the task),
+            # also extract a reusable positive-trajectory lesson for practice.
             turn = last_user_item(self.items, item)
             signal["responsible_steps"] = steps_after(self.items, turn, item)
-            self.signals.append(signal)
-            return
-        if type_ == "tool_error" or source == "harness":
+            task_start = self.task_start(item)
+            prior_negative = any(
+                s.get("item") is not None
+                and task_start <= s["item"] < item
+                and s.get("type") in ("correction", "retry", "tool_error", "failed_result", "outcome")
+                for s in self.signals
+            )
+            if not signal["responsible_steps"] or prior_negative:
+                self.signals.append(signal)
+                return
+            signal["first_try_satisfied"] = True
+            signal["reason"] = (
+                "the user approved this first-try trajectory without needing corrections or retries"
+            )
+        if type_ == "approval":
+            pass
+        elif type_ == "tool_error" or source == "harness":
             # The call that was rejected, or the step that hit the limit.
             signal["responsible_steps"] = sorted(steps)
             signal["reason"] = (
@@ -317,9 +333,18 @@ class Session:
 
     async def run_all(self, rules):
         items = self.items
+        from ..sleep.judged import user_text as clean_user_text
+
         for e in events(items, rules):
             if e["kind"] == "user":
                 turn = last_user_item(items, e["item"])
+                cleaned = clean_user_text(e["text"])
+                if not cleaned:
+                    # Pure harness/system wrapper or compaction prompt: not user feedback.
+                    e["classified"] = []
+                    self.user_events.append(e)
+                    continue
+                e["text"] = cleaned
                 if KEEP_GOING.fullmatch(" ".join(e["text"].split())):
                     # "continue", "go on": no feedback to classify, and each
                     # model call is ~37 s on a reasoning model (Inkling).
@@ -412,7 +437,12 @@ class Session:
                         # The standing wish, as the turn question worded it,
                         # is the lesson and the note.
                         signal.update(lesson=wish, short=wish, generality="always")
-                    elif signal.get("lesson") and not self.acted(signal) and voiced(signal["lesson"], e["text"]) < 0.5:
+                    elif (
+                        signal.get("lesson")
+                        and not signal.get("first_try_satisfied")
+                        and not self.acted(signal)
+                        and voiced(signal["lesson"], e["text"]) < 0.5
+                    ):
                         # The agent only wrote an answer, so what to do
                         # differently can come from nowhere but what the user
                         # said about it. A lesson with less than half of its
@@ -485,11 +515,20 @@ class Session:
                     if not quote or quote not in outputs:
                         continue
                     if s.get("type") == "success":
+                        at = next(
+                            (
+                                i
+                                for i, it in enumerate(items)
+                                if it["kind"] == "tool_result" and it.get("step") == s.get("step")
+                            ),
+                            e["item"],
+                        )
                         self.signals.append(
                             {
                                 "session": self.session,
                                 "source": "tool",
                                 "type": "success",
+                                "item": at,
                                 "evidence_steps": [s.get("step")],
                                 "text": s.get("quote"),
                                 "why": s.get("why"),
@@ -575,6 +614,31 @@ async def read_session(session, items, rows, model):
         for s in found
         if not (s.get("from") == "review" and s["evidence_steps"][0] in rule_steps)
     ]
+    # Confirm or contradict review-sourced successes using the same turn/reply logic.
+    user_kinds = {k + 1: v for k, v in kinds.items()}
+    for s in found:
+        if s.get("type") != "success" or s.get("from") != "review":
+            continue
+        item_idx = s.get("item")
+        user_turn = (
+            sum(1 for it in items[:item_idx] if it["kind"] == "user")
+            if isinstance(item_idx, int)
+            else 0
+        )
+        later_failed = any(
+            t.get("type") == "failed_result"
+            and isinstance(t.get("item"), int)
+            and isinstance(item_idx, int)
+            and t["item"] > item_idx
+            and sum(1 for it in items[: t["item"]] if it["kind"] == "user") == user_turn
+            for t in confirmed + found
+        )
+        reply = user_kinds.get(user_turn)
+        s["confirmed"] = not later_failed and reply not in ("correction", "retry")
+        s["contradicted_by"] = (
+            "a later failure in the same turn" if later_failed
+            else f"the user's {reply}" if reply in ("correction", "retry") else None
+        )
     # Harness messages are feedback from a tool, not the user (CONTRACTS).
     for s in found:
         if s["source"] == "harness":

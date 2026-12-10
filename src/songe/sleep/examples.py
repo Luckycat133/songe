@@ -24,7 +24,7 @@ from ..parts import request_of
 from .evaluate import health
 from .prompts import UnusableStep, paired_prompts, render
 
-LESSON_TYPES = ("correction", "retry", "tool_error", "failed_result", "outcome")
+LESSON_TYPES = ("correction", "retry", "approval", "tool_error", "failed_result", "outcome")
 
 
 JUDGE_TOKENS = 24  # {"follows": "B"} and a little room
