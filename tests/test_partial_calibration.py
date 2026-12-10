@@ -1055,6 +1055,62 @@ def test_measuring_covers_the_practice_scenes_a_dream_trains_on(config, store):
     assert smallest_pending(dreams, {"samples": samples}, store) == 566
 
 
+def test_learn_peak_caps_host_correction_below_unified_memory_deadlock_ceiling(store):
+    from songe.sleep.sizing import learn_peak
+
+    # 64 GiB unified memory, 28 GiB measured host peak: 65% ceiling is 41.6 GiB
+    # -> upper cap = 41.6 / 28 = 1.486 (below the default 3.0 cap).
+    total = 64 * 1024**3
+    host_peak = 28 * 1024**3
+    store.set(
+        "calibration",
+        {
+            "memory_baseline": {"total": total},
+            "rows": [{"sequence": 8192, "host_peak_bytes": host_peak}],
+        },
+    )
+    stop = {
+        "stop_reason": {
+            "rule": "prediction_exceeded",
+            "trigger": {
+                "rule": "prediction_exceeded",
+                "observed": {"tree_rss_bytes": 60 * 1024**3},
+                "prediction": {"peak_bytes": host_peak},
+            },
+        }
+    }
+    factor = learn_peak(store, stop)
+    assert factor == round((total * 0.65) / host_peak, 3)
+    assert factor < 2.0
+
+    # Floor of 1.15 still applies when host_peak is already large.
+    store.set(
+        "calibration",
+        {
+            "memory_baseline": {"total": total},
+            "rows": [{"sequence": 8192, "host_peak_bytes": 45 * 1024**3}],
+        },
+    )
+    assert learn_peak(store, stop) == 1.15
+
+
+def test_cap_teacher_target_bounds_default_and_respects_env(monkeypatch):
+    from songe.sleep.calibrate import MAX_TEACHER_CALIBRATION_SEQUENCE, _cap_teacher_target
+
+    monkeypatch.delenv("SONGE_MAX_TEACHER_CALIBRATION_SEQUENCE", raising=False)
+    assert _cap_teacher_target(247_000) == MAX_TEACHER_CALIBRATION_SEQUENCE == 65536
+    assert _cap_teacher_target(12_000) == 12_000
+
+    monkeypatch.setenv("SONGE_MAX_TEACHER_CALIBRATION_SEQUENCE", "32768")
+    assert _cap_teacher_target(65536) == 32768
+
+    monkeypatch.setenv("SONGE_MAX_TEACHER_CALIBRATION_SEQUENCE", "0")
+    assert _cap_teacher_target(247_000) == 247_000
+
+    monkeypatch.setenv("SONGE_MAX_TEACHER_CALIBRATION_SEQUENCE", "not-a-number")
+    assert _cap_teacher_target(247_000) == MAX_TEACHER_CALIBRATION_SEQUENCE
+
+
 def test_a_teacher_length_the_ladder_jumped_over_is_measured_when_asked(
     config, store, measured
 ):

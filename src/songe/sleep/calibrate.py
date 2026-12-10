@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -12,6 +13,21 @@ from pathlib import Path
 from ..config import Config, data_dir
 from ..log import Store
 from ..storage import write_json
+
+
+MAX_TEACHER_CALIBRATION_SEQUENCE = 65536
+
+
+def _cap_teacher_target(target: int) -> int:
+    """Cap synthetic teacher calibration length so a single giant tool-dump
+    session (e.g. 247K tokens) cannot force swap-thrashing probes on unified
+    memory. Longer real steps are already deferred cleanly by worker admission."""
+    raw = os.environ.get("SONGE_MAX_TEACHER_CALIBRATION_SEQUENCE")
+    try:
+        cap = int(raw) if raw else MAX_TEACHER_CALIBRATION_SEQUENCE
+    except ValueError:
+        cap = MAX_TEACHER_CALIBRATION_SEQUENCE
+    return min(target, cap) if cap > 0 else target
 
 
 def full_length_sampler(backend):
@@ -583,7 +599,9 @@ def _measure(config, root, lengths):
     # and included in the admission envelope alongside teacher/train/export.
     with Meter(platform, baseline, backend, policy.guard_min_interval) as summarizing:
         samples, target, pool = measure_pool(policy, store, backend.tokenizer)
-    teacher_target = max((s["teacher_sequence"] for s in samples), default=0)
+    teacher_target = _cap_teacher_target(
+        max((s["teacher_sequence"] for s in samples), default=0)
+    )
     backend.sample = full_length_sampler(backend)
     # Explicit calibration without experience still measures the requested
     # grid. With experience, its intact token distribution sets the goal.

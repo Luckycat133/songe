@@ -22,6 +22,7 @@ What changed in each release of Songe, from the pull requests merged into
 
 ### Learning
 - Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
+- Check: judged Dreams gates bound unjudged held-out steps before reference sampling (keeping every judged moment and topping up with short unjudged steps up to 16), avoiding multi-hour stalls on large histories.
 - Check: with Frontier distillation on, the answer in use gets one cloud
   verdict a Dream, not one per strength (#357); a first Dream reuses the
   original model's answers for its health measure (#361); cold references are
@@ -31,6 +32,7 @@ What changed in each release of Songe, from the pull requests merged into
 
 ### Machines and model servers
 - Owned MLX model switches release the previous model before checking memory for the incoming model.
+- Teacher calibration length is capped at 65536 tokens by default (`SONGE_MAX_TEACHER_CALIBRATION_SEQUENCE`), and host `peak_correction` is capped below the unified-memory self-deadlock ceiling.
 - When a new MLX model fails to warm up, Songe goes back to the previous
   version instead of serving nothing until a restart.
 - Deep Dream disk space for NF4/FP4 checkpoints is budgeted from the original
