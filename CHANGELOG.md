@@ -54,6 +54,27 @@ What changed in each release of Songe, from the pull requests merged into
 - README, DESIGN and ROADMAP agree on Ollama, Linux and Windows support,
   the optional cloud model and the tagline (#329).
 
+## 0.1.0a17+burst.1 (2026-12-11)
+
+Local build (not an upstream release).
+
+### Local integration
+- Opt-in private Qwen4 Burst base serving via optional `base_burst` fields
+  (`python`, `server`, `engine`, `pack`, `context`, `manifest_sha256`) in the
+  existing private `splash-chat-bindings.json` manifest (see
+  [Burst setup](docs/BURST.md)).
+- Only a validated Store base version can select Burst; accepted learned
+  versions continue using the existing fused-export or native MLX adapter
+  selection, and readers and training bypass Burst.
+- Reuses Songe's existing owned serving lifecycle and shared GPU lease with
+  process-tree/model/context readiness attestation and `serving_engine: "burst"`
+  / `speculative_mode: "burst"` request metrics; no new daemon or training
+  changes.
+- Supports a separate disabled-from-learning profile `qwen/qwen4-burst-base`
+  exposed as `songe/qwen4-burst-base` at `32768` context (`crouter songe
+  --model songe/qwen4-burst-base --once`), leaving existing Qwen4 profiles and
+  their accepted versions unchanged.
+
 ## 0.1.0a17 (2026-12-01)
 
 ### New

@@ -702,7 +702,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                     mapped["adapters"] = version.get("adapter") if version else None
                 if chat_route:
                     mapped["model"] = chat_route["model"]
-                    if chat_route["kind"] == "splash":
+                    if chat_route["kind"] in {"splash", "burst"}:
                         mapped.pop("adapters", None)
                     else:
                         mapped["adapters"] = chat_route.get("adapter")

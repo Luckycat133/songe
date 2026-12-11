@@ -357,8 +357,10 @@ class RequestMetricsMiddleware:
                     value = public_name(extra.get(key))
                     if value:
                         row['configuration'][key] = value
-                if extra.get('serving_engine') in {'splash', 'native'}:
+                if extra.get('serving_engine') in {'splash', 'native', 'burst'}:
                     row['configuration']['serving_engine'] = extra['serving_engine']
+                    if extra['serving_engine'] == 'burst':
+                        row['configuration']['speculative_mode'] = 'burst'
                     if extra['serving_engine'] == 'splash':
                         row['native_duration_source'] = 'splash_reported_elapsed_request_intervals'
                         row['native_prompt_scope'] = 'runtime_start_to_first_emission_includes_queue'

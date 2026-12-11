@@ -1,8 +1,8 @@
 # Local integration with the current native learning cycle
 
 This branch is based on upstream `59494ca71c42784d0bde9d57c948ab93b4d55a60`,
-whose package version is `0.1.0a17`. It keeps the upstream version number and
-the native Frontier distillation, SFD practice, batched references, and early
+whose package version is `0.1.0a17`. The optional [Burst build](BURST.md) adds a
+local version suffix. It keeps the native Frontier distillation, SFD practice, batched references, and early
 quality gate. Splash serving, request usage metrics, and model-specific source
 ownership remain local integration points.
 
@@ -54,7 +54,7 @@ unknown work files, and changed identities keep the original refusal behavior.
 These rebuild fixes are a local source candidate, not a claim that an active
 installation was changed. Deployment follows the normal native idle and service
 ownership checks; a healthy running calibration or Dream is allowed to finish.
-The package retains upstream version `0.1.0a17`.
+The original recovery candidate retained upstream version `0.1.0a17`.
 
 A completed unified-memory MLX export observation may supply a positive
 remaining phase-headroom budget: the corrected whole export peak plus

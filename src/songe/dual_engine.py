@@ -69,6 +69,57 @@ def _identifier(value):
     return value
 
 
+def _base_burst(value):
+    """An explicit local Qwen4 base pack; never an accepted adapter/export."""
+    if not isinstance(value, dict):
+        raise ValueError("base_burst must be an explicit local runtime binding")
+    result = {}
+    for key in ("python", "server", "engine"):
+        path = value.get(key)
+        if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_file():
+            raise ValueError(f"base_burst {key} must be an installed absolute file")
+        if key != "server" and not os.access(path, os.X_OK):
+            raise ValueError(f"base_burst {key} must be executable")
+        result[key] = path  # Keep the venv interpreter path, not its symlink target.
+    result["pack"] = _directory(value.get("pack"))
+    context = value.get("context")
+    if type(context) is not int or not 1024 <= context <= 1048576:
+        raise ValueError("base_burst requires an explicit supported context")
+    result["context"] = context
+    manifest = Path(result["pack"]) / "manifest.json"
+    if manifest.stat().st_size > 1024 * 1024:
+        raise ValueError("base_burst pack manifest exceeds its metadata limit")
+    data = manifest.read_bytes()
+    expected = value.get("manifest_sha256")
+    if not isinstance(expected, str) or hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("base_burst pack manifest changed")
+    pack = json.loads(data)
+    if (not isinstance(pack, dict) or pack.get("format") != "opus-pack-v0"
+            or not isinstance(pack.get("source"), dict)
+            or pack["source"].get("repo") != "Qwen/Qwen4-35B-A3B"):
+        raise ValueError("base_burst requires the explicit Qwen4 base pack")
+    result["manifest_sha256"] = expected
+    identity = hashlib.sha256(json.dumps(result, sort_keys=True).encode())
+    for key in ("server", "engine"):
+        identity.update(Path(result[key]).read_bytes())
+    result["identity"] = "burst:" + identity.hexdigest()
+    return result
+
+
+def serving_binding(selected, *, allow_burst=True):
+    """Opt in only after the existing Store/base/accepted-export selection."""
+    if selected is not None and allow_burst and selected.get("learned") is False:
+        if selected.get("base_burst_error"):
+            raise ValueError("Qwen4 Burst is unavailable: " + selected["base_burst_error"])
+        if selected.get("base_burst"):
+            current = _base_burst(selected["base_burst"])
+            if current["identity"] != selected["base_burst"]["identity"]:
+                raise ValueError("Qwen4 Burst runtime changed; reload its binding before serving")
+            return {**selected, "engine": "burst", "persistent_cache": False,
+                    "splash_revision": selected["base_burst"]["identity"]}
+    return selected
+
+
 def read_bindings(filename, native_url):
     document = _json(filename)
     if document.get("schema") != 1 or not isinstance(document.get("bindings"), dict):
@@ -115,6 +166,13 @@ def read_bindings(filename, native_url):
         result[raw] = {"model": model, "artifact": artifact, "draft": draft,
                        "port": port, "fused_manifest": fused, "fusion": dict(fusion),
                        "persistent_cache": persistent_cache}
+        if "base_burst" in row:
+            try:
+                result[raw]["base_burst"] = _base_burst(row["base_burst"])
+            except (OSError, ValueError) as error:
+                # An optional local runtime cannot prevent other models or
+                # accepted learned versions from serving/learning normally.
+                result[raw]["base_burst_error"] = str(error)
     return binary, lock, result
 
 
@@ -267,6 +325,14 @@ class OwnedSplash:
                 self.receipt.unlink()
 
     def _command(self, binding):
+        if binding.get("engine") == "burst":
+            if binding.get("learned") is not False:
+                raise ValueError("Burst base cannot serve a learned version")
+            burst = binding["base_burst"]
+            return [burst["python"], burst["server"], "--engine", burst["engine"],
+                    "--pack", burst["pack"], "--model-id", binding["model"],
+                    "--port", str(binding["port"]), "--cap", str(burst["context"]),
+                    "--idle-unload", "0"]  # Songe owns idle unload and the shared GPU lease.
         persistent = binding.get("persistent_cache", False)
         if type(persistent) is not bool:
             raise ValueError("persistent_cache must be a boolean")
@@ -278,6 +344,45 @@ class OwnedSplash:
         if binding.get("learned"):
             command += ["--weights", "original"]
         return command
+
+    async def _ready(self, binding, url):
+        if binding.get("engine") != "burst":
+            response = await self.client.get(url + "/status", timeout=5)
+            response.raise_for_status()
+            status = response.json()
+            instance = status.get("instance") or {}
+            if (status.get("ready") and instance.get("model") == binding["model"]
+                    and artifact_root_matches(status.get("memory_plan", {}).get("model", {}).get("model_name"),
+                                              binding["artifact"])):
+                return instance.get("id")
+            return None
+        import psutil
+        try:
+            health = await self.client.get(url + "/health", timeout=5)
+            health.raise_for_status()
+            health = health.json()
+            models = await self.client.get(url + "/v1/models", timeout=5)
+            models.raise_for_status()
+            models = models.json()
+        except ValueError:
+            return None
+        burst = binding["base_burst"]
+        if (not isinstance(health, dict) or not isinstance(models, dict)
+                or health.get("state") != "up" or type(health.get("pid")) is not int
+                or not isinstance(models.get("data"), list)
+                or not any(isinstance(row, dict) and row.get("id") == binding["model"]
+                           and row.get("max_model_len") == burst["context"] for row in models["data"])):
+            return None
+        def attest():
+            try:
+                engine = next((p for p in psutil.Process(self.process.pid).children(recursive=True)
+                               if p.pid == health["pid"]), None)
+                if engine is not None and engine.cmdline() == [burst["engine"], burst["pack"], "serve", str(burst["context"])]:
+                    return f"{engine.pid}:{engine.create_time()}"
+            except psutil.Error:
+                pass
+            return None
+        return await asyncio.to_thread(attest)
 
     async def ensure(self, binding, *, serving=True):
         from .memory import guard, owned_command, process_options
@@ -300,20 +405,30 @@ class OwnedSplash:
         # midway by a background memory guard (macOS reclaims purgeable/inactive
         # cache lazily as Splash maps weights).
         baseline = None
+        load_artifact = binding["base_burst"]["pack"] if binding.get("engine") == "burst" else binding["artifact"]
         if not serving:
-            required = await asyncio.to_thread(lambda: weight_bytes(binding["artifact"]) + weight_bytes(binding["draft"]))
+            required = await asyncio.to_thread(lambda: weight_bytes(load_artifact)
+                + (0 if binding.get("engine") == "burst" else weight_bytes(binding["draft"])))
             baseline = await asyncio.to_thread(admit, platform, required)
         command = self._command(binding)
         self.finished = threading.Event()
         # A pre-exec handshake closes the spawn→identity cancellation gap.
         # No Splash process/GPU allocation can happen until a validated grant.
         load_budget = await asyncio.wait_for(
-            asyncio.to_thread(load_seconds, self.config, binding["artifact"]), self.config.upstream_timeout)
+            asyncio.to_thread(load_seconds, self.config, load_artifact), self.config.upstream_timeout)
         self.granted = False
         self.persistent_cache = binding.get("persistent_cache", False)
+        extra = {}
+        if binding.get("engine") == "burst":
+            # Do not inherit unrelated tuning or let the inner supervisor
+            # respawn children after Songe stops its owned process group.
+            extra["env"] = {k: v for k, v in os.environ.items() if not k.startswith(("DANKATTN_", "OPUS_"))} | {
+                "DANKATTN_BURST_EDIT": "1", "DANKATTN_LK": "1", "DANKATTN_BURST_CHUNK": "64",
+                "DANKATTN_SLOTS": "1", "DANKATTN_LANES": "0", "DANKATTN_KV8": "1",
+                "DANKATTN_NG_CACHE_MB": "128", "DANKATTN_CRASH_MAX": "1", "DANKATTN_RESUME": "0"}
         self.process = await asyncio.create_subprocess_exec(
             *owned_command([sys.executable, "-m", "songe.dual_engine", "--private-splash-launch", *command]),
-            **process_options(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            **process_options(), **extra, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL)
         url = f"http://127.0.0.1:{binding['port']}"
         deadline = time.monotonic() + load_budget
@@ -334,17 +449,15 @@ class OwnedSplash:
                     raise RuntimeError("Owned Splash exited before readiness")
                 if await asyncio.to_thread(owns_endpoint, SimpleNamespace(upstream_url=url), self.process):
                     try:
-                        response = await self.client.get(url + "/status", timeout=5)
-                        response.raise_for_status()
-                        status = response.json()
-                        root = status.get("memory_plan", {}).get("model", {}).get("model_name")
-                        instance = status.get("instance") or {}
-                        if (status.get("ready") and instance.get("model") == binding["model"]
-                                and artifact_root_matches(root, binding["artifact"])):
+                        instance_id = await self._ready(binding, url)
+                        if instance_id:
                             self.binding = dict(binding)
-                            write_json(self.receipt, {"schema": 1, "owner_pid": os.getpid(), "pid": self.process.pid,
-                                "create_time": self.birth, "instance_id": instance.get("id"), "artifact": binding["artifact"],
-                                "model": binding["model"], "port": binding["port"]})
+                            receipt = {"schema": 1, "owner_pid": os.getpid(), "pid": self.process.pid,
+                                "create_time": self.birth, "instance_id": instance_id, "artifact": binding["artifact"],
+                                "model": binding["model"], "port": binding["port"]}
+                            if binding.get("engine") == "burst":
+                                receipt.update(engine="burst", pack=binding["base_burst"]["pack"])
+                            write_json(self.receipt, receipt)
                             return
                     except httpx.HTTPError:
                         pass
@@ -529,7 +642,7 @@ class DualEngine:
             learner = self.scheduler.installation_store.scoped(model)
             route = None
             try:
-                route = await self.chat(model, version, learner, self.scheduler.config_for(model))
+                route = await self.chat(model, version, learner, self.scheduler.config_for(model), allow_burst=False)
             finally:
                 if route is not None:
                     self.finish_chat()
@@ -608,17 +721,17 @@ class DualEngine:
                 self._artifact_cache.clear()
             self._artifact_cache[key] = True
 
-    async def chat(self, model, version, learner, config):
+    async def chat(self, model, version, learner, config, *, allow_burst=True):
         # FIFO admission, outside transition and before model/lease work. The
         # response owns this slot until finish_chat; cancelled waiters own none.
         await self.chat_slot.acquire()
         try:
-            return await self._chat(model, version, learner, config)
+            return await self._chat(model, version, learner, config, allow_burst=allow_burst)
         except BaseException:
             self.chat_slot.release()
             raise
 
-    async def _chat(self, model, version, learner, config):
+    async def _chat(self, model, version, learner, config, *, allow_burst=True):
         # A pending/unknown local row must never turn artifact="" into cwd traversal.
         model_path = await asyncio.to_thread(_directory, config.model)
         if not await asyncio.to_thread(lambda: (Path(model_path) / "config.json").is_file()):
@@ -647,8 +760,10 @@ class DualEngine:
                                 learner.set("splash_export_pending", {"model_id": model, "version_id": version["id"],
                                     "requested_at": time.time(), "reason": "accepted_fused_missing"})
                     if selected is not None:
-                        key = ("splash", model, selected["revision"], selected["artifact"], selected["splash_revision"])
-                        route = {**selected, "url": f"http://127.0.0.1:{selected['port']}/v1", "kind": "splash"}
+                        selected = await asyncio.to_thread(serving_binding, selected, allow_burst=allow_burst)
+                        kind = selected.get("engine", "splash")
+                        key = (kind, model, selected["revision"], selected["artifact"], selected["splash_revision"])
+                        route = {**selected, "url": f"http://127.0.0.1:{selected['port']}/v1", "kind": kind}
                     else:
                         native_version = version or {"id": model + ":base", "identifier": model, "artifact": config.model, "adapter": None}
                         native_version = dict(native_version)
@@ -671,6 +786,9 @@ class DualEngine:
                                 await self.native.park()
                                 self.native_active = False
                                 await self.splash.ensure(selected)
+                                if kind == "burst" and await asyncio.to_thread(learner.version) != version:
+                                    await self.splash.stop()
+                                    continue  # An accepted version won the cold-load race; resolve it again.
                             else:
                                 await self.splash.stop()
                                 self.native_active = True

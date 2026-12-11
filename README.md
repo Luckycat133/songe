@@ -263,4 +263,4 @@ Where Songe is going: [ROADMAP.md](ROADMAP.md). Common questions:
 
 Licensed under [Apache-2.0](LICENSE).
 
-Local integration: [native learning recovery and compatibility](docs/LOCAL_RECOVERY.md).
+Local integration: [native learning recovery and compatibility](docs/LOCAL_RECOVERY.md) · [opt-in Qwen4 Burst base serving](docs/BURST.md).
