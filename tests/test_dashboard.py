@@ -456,7 +456,7 @@ def test_hidden_status_lines_stay_hidden_at_phone_width():
     assert re.search(r"\.status p\[hidden\] \{ display: none; \}", phone)
 
 
-async def test_real_model_scheduler_reports_idle_then_experience_then_off(
+async def test_real_model_scheduler_waits_for_experience_before_idle_and_off(
     config, store
 ):
     import time
@@ -468,8 +468,10 @@ async def test_real_model_scheduler_reports_idle_then_experience_then_off(
     worker.last_traffic = time.monotonic() - 4
     await worker.tick()
     state = snapshot(config, store, worker, live=True)
-    assert state["activity"]["now"] == "waiting · proxy idle 4s/10s"
-    assert state["activity"]["next"] == "idle 4s/10s → calibrate base-test"
+    # An empty learner cannot start after an idle countdown: the scheduler
+    # waits for experience before proposing calibration, even while pending.
+    assert state["activity"]["now"] == "waiting · no new conversations through songe yet"
+    assert state["activity"]["next"] == "calibrate base-test · needs data"
     registry.support(store, config.base_identifier, "trainable")
     worker.last_traffic = time.monotonic() - 1000
     await worker.tick()
