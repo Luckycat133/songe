@@ -11,23 +11,19 @@ def next_update(store):
 
     # Thresholds are installation policy; reading them must not touch the store.
     config = Config.load(store.root)
-    examples, conversations = store.feedback_counts()
-    train, held, pending = store.experience_counts()
-    # As the scheduler counts: examples not yet set aside for tests or training
-    # are new too, or a first update would read "8 more" with plenty waiting.
-    pending = max(pending, store.pending_learnable())
     if config.learning == "dreams":
         # The pool is kept practice; moments with feedback (filled by
         # held-out practice) test it; one of each is enough.
         from .practice.pool import (
             dream_minimums,
             heldout_units,
-            practice_steps,
+            practice_metadata,
             untrained,
         )
 
         min_train, min_tests, min_new = dream_minimums(config)
-        examples, pending = len(practice_steps(store)), len(untrained(store))
+        practice = practice_metadata(store)
+        examples, pending = len(practice), len(untrained(store, practice))
         tests = heldout_units(store)
         if examples < min_train:
             return {"stage": "train", "have": examples, "need": min_train}
@@ -36,6 +32,11 @@ def next_update(store):
         if pending < min_new:
             return {"stage": "new", "have": pending, "need": min_new}
         return {"stage": "ready"}
+    examples, conversations = store.feedback_counts()
+    train, held, pending = store.experience_counts()
+    # As the scheduler counts: examples not yet set aside for tests or training
+    # are new too, or a first update would read "8 more" with plenty waiting.
+    pending = max(pending, store.pending_learnable())
     if examples < config.min_train:
         return {"stage": "train", "have": examples, "need": config.min_train}
     if conversations < config.min_heldout + 1:

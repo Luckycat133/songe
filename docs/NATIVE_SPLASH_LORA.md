@@ -1,6 +1,6 @@
 # Native Splash Qwen4 LoRA
 
-Private build `0.1.0a17+native.2` supports a compatible Splash build with
+Private build `0.1.0a17+native.3` supports a compatible Splash build with
 `--lora-adapter` and `--burst-edit`. The normal model name and current Store
 version remain authoritative. No separate base-only model entry is required.
 

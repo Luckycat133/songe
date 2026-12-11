@@ -134,6 +134,14 @@ def practice_steps(store, split="train"):
     return steps
 
 
+def practice_metadata(store, split="train"):
+    """Eligible final step identities and revisions, without preparing prompts."""
+    return [
+        {"id": final_id(identity["id"], later_steps(row)), "source_id": rowid}
+        for rowid, row, _, identity in _eligible_rows(store, split)
+    ]
+
+
 def drift_revisions(store):
     """Use the exact native parts-aware, sampled and bounded drift collection."""
     return {step["id"]: step["source_id"] for step in drift_steps(store)}
@@ -455,7 +463,5 @@ def pending(config, store):
     if config.learning == "dreams":
         # Counting work needs only its final ID and revision. Preparing every
         # context, tool schema and redacted answer on each UI poll is expensive.
-        steps = [{"id": final_id(identity["id"], later_steps(row)), "source_id": rowid}
-                 for rowid, row, _, identity in _eligible_rows(store, "train")]
-        return len(untrained(store, steps))
+        return len(untrained(store, practice_metadata(store)))
     return store.pending_learnable()

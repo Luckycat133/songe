@@ -265,4 +265,4 @@ Licensed under [Apache-2.0](LICENSE).
 
 Local integration: [native learning recovery and compatibility](docs/LOCAL_RECOVERY.md).
 
-Private build `0.1.0a17+native.2`: [native Splash Qwen4 LoRA, Burst and runtime health](docs/NATIVE_SPLASH_LORA.md).
+Private build `0.1.0a17+native.3`: [native Splash Qwen4 LoRA, Burst and runtime health](docs/NATIVE_SPLASH_LORA.md).

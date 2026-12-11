@@ -236,12 +236,18 @@ def summaries(store, models, nights, scoreboard):
     key = (
         str(store.path),
         mark,
-        json.dumps([models, nights, scoreboard], sort_keys=True, default=str),
+        json.dumps([
+            [(m["id"], m.get("learning_level", "off"), m.get("learning_cutoff")) for m in models],
+            nights, scoreboard,
+        ], sort_keys=True, default=str),
     )
     if key in _MEMO:
         return copy.deepcopy(_MEMO[key])
     result = _summaries(store, models, nights, scoreboard)
-    _MEMO.clear()
+    # Each executor thread has its own SQLite watcher token. Retain a bounded
+    # set so alternating dashboard threads can reuse their own valid result.
+    if len(_MEMO) >= 4:
+        _MEMO.pop(next(iter(_MEMO)))
     _MEMO[key] = copy.deepcopy(result)
     return result
 

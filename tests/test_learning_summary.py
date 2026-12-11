@@ -349,3 +349,26 @@ def test_shared_large_exchange_is_decoded_and_inspected_once_per_summary(store, 
     assert inspected == {"user": 1, "action": 1}
     result["first"]["sources"][0]["first_line"] = "changed"
     assert result["second"]["sources"][0]["first_line"] == "Run pytest"
+
+
+def test_summary_cache_ignores_live_model_status_and_retains_thread_watchers(store, monkeypatch):
+    import songe.learning_summary as learning
+
+    scans = []
+    original = learning._summaries
+
+    def scan(*args):
+        scans.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(learning, "_summaries", scan)
+    watcher = ["first-thread"]
+    monkeypatch.setattr(learning, "change_mark", lambda _: (watcher[0], 1))
+    first = summaries(store, [model() | {"state": "loaded", "pending": 1}], [], [])
+    watcher[0] = "second-thread"
+    assert summaries(store, [model() | {"state": "downloaded", "pending": 2}], [], []) == first
+    watcher[0] = "first-thread"
+    assert summaries(store, [model() | {"state": "loaded", "pending": 3}], [], []) == first
+    assert len(scans) == 2
+    summaries(store, [model("first", "new", 150)], [], [])
+    assert len(scans) == 3  # A learning-window change still invalidates it.
