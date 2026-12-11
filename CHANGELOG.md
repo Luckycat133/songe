@@ -4,6 +4,18 @@ What changed in each release of Songe, from the pull requests merged into
 `main`. Numbers are pull requests. Versions are on
 [PyPI](https://pypi.org/project/songe/#history); tags are `v<version>`.
 
+## 0.1.0a17+native.2 (private build)
+
+- Compute long-session prefix hashes in a single pass while preserving the
+  legacy protocol digest.
+- Avoid regex backtracking on long tokens during secret assignment redaction
+  while preserving nested secret filtering.
+- Reuse historical sessions and evidence in batches when building status and
+  learning summaries.
+- Allow offline historical uniform `native_lora` bases to route through a
+  strictly validated local current base and adapter, while preventing base-only
+  routes from starting a missing base.
+
 ## 0.1.0a17+native.1 (private build)
 
 - Serve a current Qwen4 MLX adapter through compatible native Splash using the

@@ -54,6 +54,33 @@ def prefix_keys(messages):
     return keys if old == keys[0] else keys + [old]
 
 
+def history_prefixes(messages):
+    """Longest-first prefix keys, without serialising the same history again.
+
+    Copying the running SHA state before the closing bracket preserves the
+    existing digest bytes, including legacy links, in one pass over messages.
+    A list of text blocks has special canonicalisation; retain it unchanged.
+    """
+    if messages and isinstance(messages[0], dict) and messages[0].get("type") == "text":
+        return [(n, prefix_keys(messages[:n])) for n in range(len(messages), 0, -1)]
+    normal, legacy = hashlib.sha256(b"["), hashlib.sha256(b"[")
+    found = []
+    for n, message in enumerate(messages, 1):
+        keys = []
+        for state, old in ((normal, False), (legacy, True)):
+            if n > 1:
+                state.update(b",")
+            state.update(json.dumps(canonical(message, old), sort_keys=True,
+                                    separators=(",", ":"), ensure_ascii=False).encode())
+            closed = state.copy()
+            closed.update(b"]")
+            key = closed.hexdigest()
+            if key not in keys:
+                keys.append(key)
+        found.append((n, keys))
+    return found[::-1]
+
+
 def split_for(conversation):
     """New conversations wait; Store.assign_splits picks tests once there is
     enough data, so tests resemble what will be trained."""
@@ -160,8 +187,8 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, reviewed
             raise ValueError("Logged request tools must be an array or null")
         tools = [] if tools is None else tools
         root, ancestors, linked = None, [], []
-        for length in range(len(messages), 0, -1):
-            key = next((k for k in prefix_keys(messages[:length]) if k in prefixes), None)
+        for length, keys in history_prefixes(messages):
+            key = next((k for k in keys if k in prefixes), None)
             if key:
                 parent_id, root = prefixes[key]
                 ancestors.append((parent_id, length))
@@ -170,8 +197,8 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, reviewed
         if bare:
             # A continuation after a compaction: the kept turns, without the
             # summary, link it to the session it continues.
-            for length in range(len(bare), 0, -1):
-                key = next((k for k in prefix_keys(bare[:length]) if k in prefixes), None)
+            for _, keys in history_prefixes(bare):
+                key = next((k for k in keys if k in prefixes), None)
                 if key:
                     root = prefixes[key][1]
                     linked.append(prefixes[key][0])

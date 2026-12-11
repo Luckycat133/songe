@@ -87,18 +87,25 @@ def _kept_rows(store):
             yield rowid, row, tools
 
 
-def practice_steps(store, split="train"):
-    """Kept scenes as steps: the training ones, or the held-out ones."""
+def _eligible_rows(store, split):
+    """Shared split/admission filter, without preparing full training prompts."""
     extra = set(store.get(EXTRA_HELD_OUT) or [])
-    steps = []
     out_scenes = set(store.get(EXTRA_HELD_OUT_SCENES) or [])
     waiting = not_admitted(store)
     for rowid, row, tools in _kept_rows(store):
+        identity = redact_secrets_value({"id": row["id"], "signal_id": row["signal_id"]})
+        if (held_out(identity["signal_id"], extra) or identity["id"] in out_scenes) != (split == "held_out"):
+            continue
+        if identity["signal_id"] in waiting:
+            continue
+        yield rowid, row, tools, identity
+
+
+def practice_steps(store, split="train"):
+    """Kept scenes as steps: the training ones, or the held-out ones."""
+    steps = []
+    for rowid, row, tools, _ in _eligible_rows(store, split):
         row = redact_secrets_value(row)
-        if (held_out(row["signal_id"], extra) or row["id"] in out_scenes) != (split == "held_out"):
-            continue
-        if row["signal_id"] in waiting:
-            continue
         steps.append(
             {
                 "id": final_id(row["id"], later_steps(row)),
@@ -446,5 +453,9 @@ def marked(store, steps):
 def pending(config, store):
     """Work waiting for a cycle, in the units the scheduler orders by."""
     if config.learning == "dreams":
-        return len(untrained(store))
+        # Counting work needs only its final ID and revision. Preparing every
+        # context, tool schema and redacted answer on each UI poll is expensive.
+        steps = [{"id": final_id(identity["id"], later_steps(row)), "source_id": rowid}
+                 for rowid, row, _, identity in _eligible_rows(store, "train")]
+        return len(untrained(store, steps))
     return store.pending_learnable()

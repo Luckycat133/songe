@@ -72,9 +72,60 @@ def topics(messages):
     return found
 
 
-def evidence_summary(items, load=None):
+class _EvidenceCache:
+    """One summary scan's immutable message facts, bounded like stored parts."""
+
+    def __init__(self):
+        self.messages = {}
+        self.prefixes = {}
+
+    def message(self, message):
+        key = id(message)
+        found = self.messages.get(key)
+        if found is not None and found[0] is message:
+            return found[1]
+        if len(self.messages) >= parts.CACHE_LIMIT:
+            self.messages.clear()
+        facts = {"digest": digest(message), "calls": tuple(tool_calls(message))}
+        # Retaining the message also prevents object-id reuse within this scan.
+        self.messages[key] = (message, facts)
+        return facts
+
+    def prefix(self, previous, message_digest):
+        key = (previous, message_digest)
+        if key not in self.prefixes:
+            if len(self.prefixes) >= parts.CACHE_LIMIT:
+                self.prefixes.clear()
+            self.prefixes[key] = digest([previous, message_digest])
+        return self.prefixes[key]
+
+
+def _load_step(db, row, bodies, decoded):
+    """Unpack shared immutable parts once, rather than rebuilding JSON lists."""
+    value = json.loads(row["payload"]) if row["payload"] is not None else None
+    if not row.get("refs"):
+        return value
+    refs = json.loads(row["refs"])
+    ids = [i for spec in refs.values() for i in (spec if isinstance(spec, list) else [spec])]
+    if len(bodies) > parts.CACHE_LIMIT:
+        bodies.clear()
+        decoded.clear()
+    found = parts.bodies(db, ids, bodies)
+    if any(i not in found for i in ids):
+        return None  # deleted since it was listed (an old recording)
+    for i in ids:
+        if i not in decoded:
+            decoded[i] = json.loads(found[i])
+    for key, spec in refs.items():
+        value[key] = ([decoded[i] for i in spec] + value[key]
+                      if isinstance(spec, list) else decoded[spec])
+    return value
+
+
+def evidence_summary(items, load=None, *, cache=None):
     """load: the stored step of one item (a store keeps repeated parts once,
     parts.py); plain JSON payloads otherwise."""
+    cache = cache or _EvidenceCache()
     conversations, topic_counts = {}, Counter()
     fixes, corrections, successes, topic_events = set(), set(), set(), set()
     for row in items:
@@ -83,10 +134,16 @@ def evidence_summary(items, load=None):
             continue
         conversation = row["conversation"]
         context = step.get("context") or []
-        first = next((message_text(m) for m in context if m.get("role") == "user"), "")
-        preview = next(
-            (line.strip() for line in first.splitlines() if line.strip()), "—"
-        )[:160]
+        first = next((m for m in context if m.get("role") == "user"), None)
+        if first is None:
+            preview = "—"
+        else:
+            facts = cache.message(first)
+            if "preview" not in facts:
+                facts["preview"] = next(
+                    (line.strip() for line in message_text(first).splitlines() if line.strip()), "—"
+                )[:160]
+            preview = facts["preview"]
         created = row["created"]
         if (
             conversation not in conversations
@@ -106,9 +163,10 @@ def evidence_summary(items, load=None):
         errors, retries = {}, set()
         correction_seen = False
         for index, message in enumerate(chain(context, (action,), tail)):
-            prefix = digest([prefix, digest(message)])
+            facts = cache.message(message)
+            prefix = cache.prefix(prefix, facts["digest"])
             event = (conversation, prefix)
-            for call, function in tool_calls(message):
+            for call, function in facts["calls"]:
                 if isinstance(call.get("id"), str) and isinstance(
                     function.get("name"), str
                 ):
@@ -117,12 +175,16 @@ def evidence_summary(items, load=None):
                 continue
             if event not in topic_events:
                 topic_events.add(event)
-                topic_counts.update(topics([message]))
+                if "topics" not in facts:
+                    facts["topics"] = topics([message])
+                topic_counts.update(facts["topics"])
             if index == len(context):
                 continue
             role = message.get("role")
-            outcome = tool_outcome(message) if role == "tool" else None
-            signal = user_signal(message) if role == "user" else None
+            if "outcome" not in facts:
+                facts["outcome"] = tool_outcome(message) if role == "tool" else None
+                facts["signal"] = user_signal(message) if role == "user" else None
+            outcome, signal = facts["outcome"], facts["signal"]
             name = tool_names.get(message.get("tool_call_id"))
             if outcome in {"tool_error", "exec_failure"}:
                 errors.setdefault(name, set()).add(event)
@@ -210,32 +272,36 @@ def _summaries(store, models, nights, scoreboard):
             if {"steps", "exchanges"} <= tables
             else []
         )
+        bodies, decoded, windows, evidence = {}, {}, {}, {}
+        facts = _EvidenceCache()
+
+        def load(row):
+            return _load_step(db, row, bodies, decoded)
+
+        for model in models:
+            level = model.get("learning_level", "off")
+            cutoff = model.get("learning_cutoff")
+            window = ("all", None) if level == "all" else ("new", cutoff) if level == "new" else ("off", None)
+            if window not in windows:
+                eligible = (
+                    items
+                    if level == "all"
+                    else [
+                        item
+                        for item in items
+                        if level == "new"
+                        and cutoff is not None
+                        and item["recorded_at"] > cutoff
+                    ]
+                )
+                windows[window] = evidence_summary(eligible, load, cache=facts)
+            # The model-specific last result below must not mutate another row.
+            evidence[model["id"]] = copy.deepcopy(windows[window])
     primary = store.get("primary_model")
-    result, cache = {}, {}
-
-    def load(row):
-        with store.connect() as db:
-            try:
-                return parts.payload(db, row, cache)
-            except LookupError:
-                return None  # deleted since it was listed (an old recording)
-
+    result = {}
     for model in models:
-        level = model.get("learning_level", "off")
-        cutoff = model.get("learning_cutoff")
-        eligible = (
-            items
-            if level == "all"
-            else [
-                item
-                for item in items
-                if level == "new"
-                and cutoff is not None
-                and item["recorded_at"] > cutoff
-            ]
-        )
-        summary = evidence_summary(eligible, load)
         model_id = model["id"]
+        summary = evidence[model_id]
         scoped_nights = [
             n for n in nights if (n.get("model_id") or primary) == model_id
         ]

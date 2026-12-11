@@ -14,7 +14,7 @@ from songe.backends.training import sample_plan, train
 from songe.config import Config
 from songe.schedule import Scheduler, rebuild_key, work_unit_seconds
 from songe.sleep import worker
-from songe.sleep.gate import Decision
+from songe.sleep.gate import Decision, choose_scale
 from songe.sleep.select import replay_pool
 from songe.storage import private_dir, write_json
 from tests.test_schedule import good
@@ -546,6 +546,9 @@ def test_gate_waits_for_memory_rather_than_scoring_a_held_out_subset(
     from tests.test_learning import Tokenizer
 
     model, pool = cycle
+    # The shared fixture skips the gate; this regression must reach its lazy
+    # held-out references after memory becomes available again.
+    monkeypatch.setattr("songe.sleep.gate.choose_scale", choose_scale)
     long = pool[0] | {
         "id": "held-long",
         "conversation": "held-long",

@@ -5,6 +5,8 @@ Reading's lessons, Quick Dream notes and Deep Dream practice scenes keep
 
 import json
 
+import pytest
+
 from songe import quick
 from songe.practice import pool
 from songe.practice import store as practice
@@ -19,6 +21,22 @@ AWS = "AKIA" + "IOSFODNN7EXAMPLE"
 TOKEN = "9f8e7d6c5b4a3210" + "fedcba9876543210"
 PASSWORD = "hunter2" + "-Pr0d-2026"
 SECRETS = (OPENAI, GITHUB, AWS, TOKEN, PASSWORD)
+
+
+@pytest.mark.timeout(3)
+def test_long_recorded_identifiers_do_not_stall_secret_filtering():
+    from songe.redact import redact_secrets
+
+    identifier = "recorded-secret-token-" * 10000
+    assert redact_secrets(identifier) == identifier
+    assert redact_secrets(identifier + "=" + PASSWORD) == identifier + "=" + MARK
+
+
+def test_nested_assignments_still_hide_secrets_inside_nonsecret_values():
+    from songe.redact import redact_secrets
+
+    assert redact_secrets("setting=DB_PASSWORD=" + PASSWORD) == "setting=DB_PASSWORD=" + MARK
+    assert redact_secrets('settings={"API_KEY":"' + TOKEN + '"}') == 'settings={"API_KEY":"' + MARK + '"}'
 
 
 def leaked(value):

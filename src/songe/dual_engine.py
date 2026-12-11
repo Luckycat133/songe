@@ -53,10 +53,18 @@ def _json(path):
     return value
 
 
-def _directory(value):
+def _directory(value, *, allow_missing=False):
     if not isinstance(value, str) or not Path(value).is_absolute():
         raise ValueError("Model artifacts must be absolute real directories")
-    path = Path(value).resolve(strict=True)
+    try:
+        path = Path(value).resolve(strict=True)
+    except FileNotFoundError:
+        if not allow_missing:
+            raise
+        path = Path(value).resolve()
+        if str(path) != value:
+            raise ValueError("Model artifacts must be canonical real directories") from None
+        return str(path)
     if str(path) != value or not path.is_dir():
         raise ValueError("Model artifacts must be canonical real directories")
     return str(path)
@@ -89,8 +97,13 @@ def read_bindings(filename, native_url):
         if type(port) is not int or not 1024 <= port <= 65535 or port == native_port or port in ports:
             raise ValueError("Splash requires a distinct private loopback port per binding")
         ports.add(port)
+        native_lora = row.get("native_lora", False)
+        if type(native_lora) is not bool:
+            raise ValueError("native_lora must be a boolean")
         try:
-            artifact = _directory(row.get("artifact"))
+            # A current native LoRA version supplies its own strictly checked
+            # base. Its historical base-only binding may be on an offline disk.
+            artifact = _directory(row.get("artifact"), allow_missing=native_lora)
             draft = _directory(row.get("draft"))
         except FileNotFoundError:
             # Skip bindings whose external model volume is temporarily offline.
@@ -185,8 +198,11 @@ def select_artifact(raw, binding, version, learner, model_path, verify=_file_has
         return {**binding, "artifact": artifact, "lora_adapter": adapter, "lora": lora,
                 "revision": version["id"], "splash_revision": provenance, "learned": True}
     if not learned_version(version):
+        # Parsing may retain an offline historical base for native LoRA. A
+        # base-only selection still requires that exact artifact to be present.
+        artifact = _directory(binding["artifact"])
         def matches(v):
-            return not learned_version(v) and Path(v["artifact"]).resolve() == Path(binding["artifact"])
+            return not learned_version(v) and Path(v["artifact"]).resolve() == Path(artifact)
         base = version if version and matches(version) else next(
             (v for v in learner.versions() if matches(v)), None)
         if base is None:
@@ -287,7 +303,7 @@ class OwnedSplash:
                 await asyncio.wait_for(self.process.wait(), grace)
             except TimeoutError:
                 if not await asyncio.to_thread(self._same_child):
-                    raise RuntimeError("Owned Splash identity changed while stopping")
+                    raise RuntimeError("Owned Splash identity changed while stopping") from None
                 kill(self.process)
                 await self.process.wait()
         self.finished.set()
@@ -799,7 +815,9 @@ def _private_splash_launch(command):
     if os.getppid() != parent or psutil.Process(parent).create_time() != birth:
         raise RuntimeError("Private Splash parent identity changed before exec")
     null = os.open(os.devnull, os.O_RDWR)
-    os.dup2(null, 0); os.dup2(null, 1); os.close(null)
+    os.dup2(null, 0)
+    os.dup2(null, 1)
+    os.close(null)
     os.execv(command[0], command)
 
 

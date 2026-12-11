@@ -148,3 +148,40 @@ def test_deduplicates_retries_and_preserves_tool_arguments():
     assert digest({"name": "read", "arguments": '{"b":1,"a":2}'}) == digest(
         {"name": "read", "arguments": {"a": 2, "b": 1}}
     )
+
+
+def test_history_prefixes_keep_normalised_and_legacy_protocol_links():
+    from songe.steps import history_prefixes, prefix_keys
+
+    messages = [
+        {"role": "system", "content": "中文 instructions"},
+        {"role": "user", "content": [{"type": "text", "text": "Read the file."}]},
+        {"role": "assistant", "content": "\n\n", "reasoning_content": "private",
+         "tool_calls": [{"index": 0, "type": "function", "id": "c1", "function": {
+             "name": "read", "arguments": '{"b":1,"a":2}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "file contents"},
+        {"role": "assistant", "content": None},
+    ]
+    assert history_prefixes(messages) == [
+        (n, prefix_keys(messages[:n])) for n in range(len(messages), 0, -1)
+    ]
+    assert history_prefixes([]) == []
+    blocks = [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
+    assert history_prefixes(blocks) == [(2, prefix_keys(blocks)), (1, prefix_keys(blocks[:1]))]
+
+
+def test_long_history_links_do_not_reencode_every_earlier_message(monkeypatch):
+    from songe import steps
+
+    messages = [{"role": "user", "content": "large tool result " * 1000} for _ in range(100)]
+    original, encoded = steps.json.dumps, []
+
+    def dumps(value, **kwargs):
+        encoded.append(value)
+        return original(value, **kwargs)
+
+    monkeypatch.setattr(steps.json, "dumps", dumps)
+    found = steps.history_prefixes(messages)
+    assert len(found) == len(messages)
+    assert len(encoded) <= 2 * len(messages)
+    assert all(isinstance(value, dict) for value in encoded)

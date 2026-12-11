@@ -47,6 +47,23 @@ def test_the_panel_lists_what_a_deep_dream_would_train(config, store):
     assert commits["off"] is False and commits["edited"] is False
 
 
+def test_panel_resolves_shared_session_sources_once_for_all_lessons(config, store, monkeypatch):
+    from songe.reading import timeline
+
+    two_lessons(store)
+    calls, original = [], timeline.sessions
+
+    def sessions(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(timeline, "sessions", sessions)
+    panel = lessons.deep_lessons(store)
+    assert {lesson["text"] for lesson in panel["lessons"]} == {COMMITS, READMES}
+    # Source rows share one session index, plus the unread-count lookup.
+    assert len(calls) <= 2
+
+
 def test_a_lesson_turned_off_stays_out_of_practice_training_and_the_prompt(config, store):
     two_lessons(store)
     quick.quick_dream(store, config)

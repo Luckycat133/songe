@@ -159,7 +159,7 @@ def kind_of(signal):
     return "test" if any(w in said for w in TEST_WORDS) else "tool"
 
 
-def sources(store, group):
+def sources(store, group, *, linked=None):
     """Where a lesson comes from, newest first, at most SOURCES:
     [{conversation, at, said, kind}]: the conversation named by its first
     request, when the correction was made, and the user's own words (empty
@@ -172,7 +172,8 @@ def sources(store, group):
     ordered = sorted(group, key=lambda s: (step(s), s.get("revision") or 0), reverse=True)[:SOURCES]
     out = []
     with store.connect() as db:
-        linked = sessions(db)
+        if linked is None:
+            linked = sessions(db)
         for s in ordered:
             ids = linked.get(s.get("session")) or []
             at_id = step(s) or (ids[-1] if ids else 0)
@@ -199,10 +200,15 @@ def deep_lessons(store):
 
     known = inherit.already_known(store)
     checked = inherit.checks(store)
+    from .reading.timeline import sessions
+
+    groups = lesson_groups(store, have)
+    with store.connect() as db:
+        linked = sessions(db) if groups else {}
     lessons = []
-    for group, off in lesson_groups(store, have):
+    for group, off in groups:
         already = all(s["id"] in known for s in group)
-        lessons.append(entry(store, group, off, have) | {"already": already,
+        lessons.append(entry(store, group, off, have, linked=linked) | {"already": already,
                                                          "check": already and check_of(checked, group) or None})
     lessons.sort(key=lambda lesson: (lesson["off"] or lesson["forgotten"], lesson["already"], -lesson["corrections"]))
     unread = len(reading.pending(store))
@@ -229,7 +235,7 @@ def kept_scenes(store):
         ).fetchall())
 
 
-def entry(store, group, off, have):
+def entry(store, group, off, have, *, linked=None):
     """One lesson of the panel: a cluster with the user's choices applied.
     `from`: the model it was imported from (inherit.py), else None."""
     first = group[0]
@@ -243,7 +249,7 @@ def entry(store, group, off, have):
         "off": off,
         "edited": any(s.get("edited") for s in group),
         "scenes": sum(have.get(s["id"], 0) for s in group),
-        "sources": sources(store, group),
+        "sources": sources(store, group, linked=linked),
         "from": inherited and model_label(inherited),
         # Kept through `songe forget`: its conversations are gone, so it
         # cannot be practised (only a preference can still go in the prompt).

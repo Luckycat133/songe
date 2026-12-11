@@ -165,6 +165,61 @@ def test_per_model_options_do_not_change_other_binding(profile, tmp_path):
     assert 'native_lora' not in rows['other'] and 'splash_binary' not in rows['other']
 
 
+def test_offline_historical_base_keeps_local_current_lora_route(profile, tmp_path):
+    binding, learner = profile
+    external = tmp_path / 'external-base'
+    external.mkdir()
+    historical = str(external)
+    external.rename(tmp_path / 'unmounted-base')
+    learner.base = {**learner.base, 'artifact': historical}
+    binding = {**binding, 'artifact': historical}
+    ordinary = {k: v for k, v in binding.items()
+                if k not in {'native_lora', 'burst_edit', 'splash_binary'}}
+    ordinary['port'] += 1
+    path = tmp_path / 'binding.json'
+    path.write_text(json.dumps(dict(schema=1, splash_binary='/usr/bin/true',
+        gpu_lock_file=str(tmp_path / 'lock'), bindings=dict(qwen4=binding, other=ordinary))), encoding='utf-8')
+    path.chmod(0o600)
+
+    _, _, rows = read_bindings(path, 'http://127.0.0.1:17613')
+    assert 'other' not in rows
+    assert rows['qwen4']['artifact'] == historical
+    selected = select_artifact('qwen4', rows['qwen4'], learner.version(), learner,
+                               learner.current['artifact'])
+    assert selected['artifact'] == learner.current['artifact']
+    assert selected['lora_adapter'] == learner.current['adapter']
+    assert selected['learned'] and selected['revision'] == 'night-30'
+    assert learner.base['artifact'] == historical
+
+    # Keeping the historical identity must not make its missing base usable.
+    learner.current = learner.base
+    with pytest.raises(FileNotFoundError):
+        select_artifact('qwen4', rows['qwen4'], learner.version(), learner, historical)
+
+
+def test_native_lora_still_requires_local_draft_and_boolean_opt_in(profile, tmp_path):
+    binding, _ = profile
+    path = tmp_path / 'binding.json'
+    doc = dict(schema=1, splash_binary='/usr/bin/true', gpu_lock_file=str(tmp_path / 'lock'),
+               bindings=dict(qwen4={**binding, 'artifact': str(tmp_path / 'offline-base'),
+                                    'draft': str(tmp_path / 'offline-draft')}))
+    path.write_text(json.dumps(doc), encoding='utf-8')
+    path.chmod(0o600)
+    assert read_bindings(path, 'http://127.0.0.1:17613')[2] == {}
+    doc['bindings']['qwen4']['native_lora'] = 'true'
+    path.write_text(json.dumps(doc), encoding='utf-8')
+    with pytest.raises(ValueError, match='native_lora must be a boolean'):
+        read_bindings(path, 'http://127.0.0.1:17613')
+
+
+@pytest.mark.parametrize('field', ['artifact', 'base', 'adapter'])
+def test_current_lora_missing_source_never_substitutes_historical_base(profile, tmp_path, field):
+    binding, learner = profile
+    learner.current[field] = str(tmp_path / 'missing-current-source')
+    assert select_artifact('qwen4', binding, learner.version(), learner, binding['artifact']) is None
+    assert learner.version()['id'] == 'night-30'
+
+
 def test_switching_and_cold_load_race_resolve_current_store_version(profile):
     async def run():
         binding, learner = profile

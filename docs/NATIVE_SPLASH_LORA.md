@@ -1,6 +1,6 @@
 # Native Splash Qwen4 LoRA
 
-Private build `0.1.0a17+native.1` supports a compatible Splash build with
+Private build `0.1.0a17+native.2` supports a compatible Splash build with
 `--lora-adapter` and `--burst-edit`. The normal model name and current Store
 version remain authoritative. No separate base-only model entry is required.
 
@@ -27,6 +27,12 @@ existing native MLX path. Existing fused models and non-opted-in rows retain
 previous selection behavior. A version change during cold loading resolves the
 current Store version again before routing a response.
 
+An opted-in native LoRA binding may retain a historical `artifact` on an
+offline volume when the current version supplies a valid local base and
+adapter. The current base, adapter and draft must still exist and pass their
+usual checks. Base-only selection requires the historical artifact to exist;
+Songe never substitutes a different base for an unavailable artifact.
+
 Adapter headers/configuration and hashes are inspected once per file identity,
 with a bounded 16-entry cache. File changes invalidate this cache and serving
 identity. Readiness checks the owned endpoint's native LoRA digest, path,
@@ -39,6 +45,12 @@ with long matching token spans; formatting changes can remove those matches.
 Short, constrained or multi-lane requests retain DFlash2. Compare the same
 input, sampling and verification settings and inspect native Burst counter
 increments. Enabling it does not promise a speedup on every request.
+
+Status and learning summaries reuse shared recording parts and session links
+within a scan. Prefix hashing preserves existing conversation links without
+repeatedly encoding complete histories. Pending-work counts use revision and
+step metadata without preparing full training prompts. Secret filtering still
+applies when prompts are prepared and avoids backtracking over long tokens.
 
 Training, current-version pointers and normal switching are unchanged. This
 serving integration neither resumes paused training nor rewrites acceptance

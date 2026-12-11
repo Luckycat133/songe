@@ -290,3 +290,62 @@ def test_summary_follows_a_write_in_the_same_file_time_tick(store):
     for file, stat in zip(files, times, strict=True):
         os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     assert summaries(store, [model()], [], [])["first"]["conversations"] > 0
+
+
+def test_shared_large_exchange_is_decoded_and_inspected_once_per_summary(store, monkeypatch):
+    from collections import Counter
+
+    import songe.learning_summary as learning
+
+    first = {"role": "user", "content": "Run pytest\n" + "shared recording " * 20000}
+    action = call("one", "pytest tests/test_api.py\n" + "# shared arguments\n" * 10000)
+    context = [first, {"role": "user", "content": "Continue"}]
+    tail = [
+        {"role": "tool", "tool_call_id": "one", "content": '{"exit_code":1}'},
+        call("two", "git status"),
+        {"role": "tool", "tool_call_id": "two", "content": '{"exit_code":0}'},
+        {"role": "user", "content": "incorrect"},
+        {"role": "user", "content": "try again"},
+        {"role": "user", "content": "works"},
+    ]
+    source = recorded(store, context + [action] + tail,
+                      {"role": "assistant", "content": "Done"}, 100, 200)
+    store.sync_steps([
+        {"id": f"shared-{i}", "conversation": "shared-root", "source_id": source,
+         "context": context, "action": action, "hindsight": tail}
+        for i in range(24)
+    ])
+    with store.connect() as db:
+        large_parts = {r[0] for r in db.execute("SELECT body FROM parts WHERE length(body)>10000")}
+    assert len(large_parts) == 2
+    decoded, inspected = Counter(), Counter()
+    loads, digest = learning.json.loads, learning.digest
+
+    def counted_loads(value, *args, **kwargs):
+        if isinstance(value, str) and value in large_parts:
+            decoded[value] += 1
+        return loads(value, *args, **kwargs)
+
+    def counted_digest(value, *args, **kwargs):
+        if isinstance(value, dict):
+            if value.get("content") == first["content"]:
+                inspected["user"] += 1
+            if value.get("tool_calls") == action["tool_calls"]:
+                inspected["action"] += 1
+        return digest(value, *args, **kwargs)
+
+    monkeypatch.setattr(learning.json, "loads", counted_loads)
+    monkeypatch.setattr(learning, "digest", counted_digest)
+    result = summaries(store, [model(), model("second"), model("new", "new", 150)], [], [])
+    for summary in result.values():
+        assert summary["conversations"] == 1
+        assert summary["sources"][0]["first_line"] == "Run pytest"
+        assert summary["signals"] == {
+            "tool_error_fixed": 1, "user_correction": 1, "retry_success": 1,
+        }
+        assert set(summary["topics"]) == {"bash", "git", "pytest", ".py"}
+        assert summary["last"] is None
+    assert sorted(decoded.values()) == [1, 1]
+    assert inspected == {"user": 1, "action": 1}
+    result["first"]["sources"][0]["first_line"] = "changed"
+    assert result["second"]["sources"][0]["first_line"] == "Run pytest"

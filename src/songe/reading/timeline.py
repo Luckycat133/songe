@@ -264,7 +264,7 @@ _SESSIONS = {}
 
 def _linked(db):
     """{root: exchange ids} before the cutoff filter (see sessions)."""
-    from ..steps import prefix_keys
+    from ..steps import history_prefixes
 
     rows = db.execute(
         "SELECT DISTINCT p.root, json_extract(s.payload,'$.source_id') "
@@ -308,9 +308,9 @@ def _linked(db):
             continue
         messages = req.get("messages") or []
         parent = None
-        for length in range(len(messages) - 1, 0, -1):
+        for _, keys in history_prefixes(messages[:-1]):
             hit = next(filter(None, (db.execute("SELECT root FROM prefixes WHERE hash=?", (k,)).fetchone()
-                                     for k in prefix_keys(messages[:length]))), None)
+                                     for k in keys)), None)
             if hit:
                 parent = hit[0]
                 break

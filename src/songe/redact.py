@@ -54,15 +54,19 @@ BEARER = re.compile(
 )
 
 # A name that says its value is secret, followed by = or : and a value.
-SECRET_NAME = (
-    r"[A-Za-z0-9_.\-]*(?:api[_\-]?key|secret|token|passw(?:or)?d|passwd|pwd|"
-    r"credential|private[_\-]?key|access[_\-]?key|auth|dsn|session[_\-]?id|cookie)"
-    r"[A-Za-z0-9_.\-]*"
+SECRET_NAME = re.compile(
+    r"api[_\-]?key|secret|token|passw(?:or)?d|passwd|pwd|"
+    r"credential|private[_\-]?key|access[_\-]?key|auth|dsn|session[_\-]?id|cookie",
+    re.I,
 )
-ASSIGNMENT = re.compile(
-    r"(?i)(?P<name>[\"']?\b" + SECRET_NAME + r"[\"']?)"
+_ASSIGNMENT_NAME = (
+    r"(?<![A-Za-z0-9_.\-])(?P<name>[\"']?\b[A-Za-z0-9_][A-Za-z0-9_.\-]*[\"']?)"
     r"(?P<sep>\s*(?:=|:)\s*)"
-    r"(?P<quote>[\"'`]?)"
+)
+ASSIGNMENT_NAME = re.compile(_ASSIGNMENT_NAME)
+ASSIGNMENT = re.compile(
+    _ASSIGNMENT_NAME
+    + r"(?P<quote>[\"'`]?)"
     r"(?P<value>[^\s\"'`,;#)}\]]+)"
 )
 
@@ -92,6 +96,21 @@ def _assignment(match: re.Match) -> str:
     return f"{match.group('name')}{match.group('sep')}{match.group('quote')}{MARK}"
 
 
+def _assignments(text):
+    # Scan each complete identifier once. Matching a secret substring between
+    # two greedy identifier patterns backtracked across long recorded tokens.
+    # Do not consume a non-secret value: it can contain another assignment.
+    out, end = [], 0
+    for name in ASSIGNMENT_NAME.finditer(text):
+        if name.start() < end or not SECRET_NAME.search(name.group("name")):
+            continue
+        match = ASSIGNMENT.match(text, name.start())
+        if match is not None:
+            out.extend((text[end:match.start()], _assignment(match)))
+            end = match.end()
+    return "".join(out) + text[end:]
+
+
 def redact_secrets(text):
     """The text with secrets replaced by [REDACTED]."""
     if not isinstance(text, str) or not text:
@@ -99,7 +118,7 @@ def redact_secrets(text):
     for pattern in TOKENS:
         text = pattern.sub(MARK, text)
     text = BEARER.sub(lambda m: f"{m.group(1)}{m.group(2)}{MARK}", text)
-    return ASSIGNMENT.sub(_assignment, text)
+    return _assignments(text)
 
 
 def redact_secrets_value(value):

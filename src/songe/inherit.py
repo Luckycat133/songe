@@ -120,8 +120,12 @@ def offer(store):
     if dismissed and all(any(s["id"] in dismissed for s in group) for _, found in found_all for group, _ in found):
         found_all = []
     for source, found in found_all:
+        from .reading.timeline import sessions
+
         have = lessons.kept_scenes(source)
-        listed = [lessons.entry(source, group, off, have) | {"from": lessons.model_label(key_of(source))}
+        with source.connect() as db:
+            linked = sessions(db)
+        listed = [lessons.entry(source, group, off, have, linked=linked) | {"from": lessons.model_label(key_of(source))}
                   for group, off in found]
         listed.sort(key=lambda lesson: (lesson["off"], -lesson["corrections"]))
         models.append({"model": key_of(source), "name": lessons.model_label(key_of(source)), "lessons": listed})
