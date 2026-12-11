@@ -1,6 +1,6 @@
 # Opt-in Qwen4 Burst base serving
 
-Local build `0.1.0a17+burst.1` (not an upstream release) adds opt-in private
+Local build `0.1.0a17+burst.2` (not an upstream release) adds opt-in private
 Burst serving for the unadapted Qwen4 base model. It does not support learned
 models or adapters, adds no new daemon, and makes no training changes.
 
@@ -17,6 +17,8 @@ models or adapters, adds no new daemon, and makes no training changes.
   server through its owned `OwnedSplash` process group (`--idle-unload 0`) under
   the shared `GPULease`, stripping inherited `DANKATTN_*`/`OPUS_*` environment
   variables and setting its fixed single-slot Burst runtime environment.
+  Switching from an owned Burst process to native MLX reuses the existing
+  short memory-reclamation grace on macOS without relaxing admission checks.
 - **Readiness attestation and metrics.** Before serving, Songe verifies
   `/health` (`state == "up"` and integer `pid`), `/v1/models` (matching model ID
   and `max_model_len == context`), and that the reported `pid` is a child

@@ -790,11 +790,23 @@ class DualEngine:
                                     await self.splash.stop()
                                     continue  # An accepted version won the cold-load race; resolve it again.
                             else:
+                                burst_released = (self.splash.binding is not None
+                                    and self.splash.binding.get("engine") == "burst"
+                                    and self.splash.process is not None
+                                    and self.splash.process.returncode is None)
                                 await self.splash.stop()
+                                reclaim_deadline = (time.monotonic() + config.guard_grace_seconds
+                                    if burst_released and sys.platform == "darwin" else None)
                                 self.native_active = True
                                 token = self.frontend_native.set(True)
                                 try:
-                                    await self.native.ensure(native_version)
+                                    if reclaim_deadline is not None:
+                                        # The owned Burst child has exited, but macOS may
+                                        # still be reclaiming its pages. Keep native guards.
+                                        await self.native._after_owned_release(
+                                            lambda: self.native.ensure(native_version), reclaim_deadline)
+                                    else:
+                                        await self.native.ensure(native_version)
                                 finally:
                                     self.frontend_native.reset(token)
                             self.engine_key = key

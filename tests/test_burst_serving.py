@@ -106,6 +106,12 @@ def fake_dual(binding):
             calls.append(("native", dict(version)))
             self.process = SimpleNamespace(returncode=None)
 
+        async def _after_owned_release(self, operation, deadline):
+            from songe.upstream.mlx import MLX
+
+            self.config = SimpleNamespace(guard_min_interval=0.001)
+            return await MLX._after_owned_release(self, operation, deadline)
+
     class Serving:
         process = None
         binding = None
@@ -149,7 +155,7 @@ def test_switching_base_burst_learned_and_reader_preserves_adapter(burst_binding
         learned = {**base, "id": "night-30", "night": 30, "kind": "mlx-adapter",
                    "adapter": "/accepted/night-30/scale-0.5-adapter"}
         learner = Learner(base)
-        config = SimpleNamespace(model=burst_binding["artifact"], upstream_timeout=1)
+        config = SimpleNamespace(model=burst_binding["artifact"], upstream_timeout=1, guard_grace_seconds=1)
         first = await dual.chat("qwen4", base, learner, config)
         assert first["kind"] == "burst" and first["learned"] is False
         dual.finish_chat()
@@ -173,6 +179,46 @@ def test_switching_base_burst_learned_and_reader_preserves_adapter(burst_binding
         assert fourth["kind"] == "burst" and calls[-1] == "burst"
         dual.finish_chat()
         assert dual.active == 0 and not dual.chat_slot.locked()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("old_engine", ["burst", "splash"])
+def test_only_owned_burst_release_gets_native_capacity_grace(burst_binding, monkeypatch, old_engine):
+    from songe.memory import MemoryPressure
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    async def run():
+        dual, calls = fake_dual(burst_binding)
+        dual.splash.binding = {"engine": old_engine}
+        dual.splash.process = SimpleNamespace(returncode=None)
+        dual.engine_key = (old_engine, "previous")
+        learned = {"id": "night-30", "artifact": burst_binding["artifact"],
+                   "adapter": "/accepted/night-30/adapter", "kind": "mlx-adapter", "night": 30}
+        learner = Learner(learned)
+        attempts = []
+        ensure = dual.native.ensure
+
+        async def transient(version):
+            attempts.append(version)
+            if len(attempts) == 1:
+                raise MemoryPressure(SimpleNamespace(pressure="normal", available=1, total=100),
+                                     {"rule": "admission_prediction"})
+            return await ensure(version)
+
+        dual.native.ensure = transient
+        config = SimpleNamespace(model=burst_binding["artifact"], upstream_timeout=1, guard_grace_seconds=1)
+        if old_engine == "burst":
+            route = await dual.chat("qwen4", learned, learner, config)
+            assert route["revision"] == "night-30" and route["adapter"] == learned["adapter"]
+            assert len(attempts) == 2 and calls.count("stop-serving") == 1
+            dual.finish_chat()
+        else:
+            with pytest.raises(MemoryPressure):
+                await dual.chat("qwen4", learned, learner, config)
+            assert len(attempts) == 1
+        assert learner.version() == learned
 
     asyncio.run(run())
 

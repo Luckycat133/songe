@@ -2388,7 +2388,7 @@ wheels = [
 
 [[package]]
 name = "songe"
-version = "0.1.0a17+burst.1"
+version = "0.1.0a17+burst.2"
 source = { editable = "." }
 dependencies = [
     { name = "gguf" },

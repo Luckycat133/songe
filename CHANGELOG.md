@@ -54,11 +54,13 @@ What changed in each release of Songe, from the pull requests merged into
 - README, DESIGN and ROADMAP agree on Ollama, Linux and Windows support,
   the optional cloud model and the tagline (#329).
 
-## 0.1.0a17+burst.1 (2026-12-11)
+## 0.1.0a17+burst.2 (2026-12-11)
 
 Local build (not an upstream release).
 
 ### Local integration
+- Switching from owned Burst to native MLX uses the existing macOS reclamation
+  grace; memory thresholds and all other switching paths remain unchanged.
 - Opt-in private Qwen4 Burst base serving via optional `base_burst` fields
   (`python`, `server`, `engine`, `pack`, `context`, `manifest_sha256`) in the
   existing private `splash-chat-bindings.json` manifest (see
