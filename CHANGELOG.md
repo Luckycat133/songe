@@ -4,6 +4,16 @@ What changed in each release of Songe, from the pull requests merged into
 `main`. Numbers are pull requests. Versions are on
 [PyPI](https://pypi.org/project/songe/#history); tags are `v<version>`.
 
+## 0.1.0a17+native.1 (private build)
+
+- Serve a current Qwen4 MLX adapter through compatible native Splash using the
+  Store version's exact base and served adapter. Preserve version selection,
+  training and other model routes; unsupported adapters retain native MLX.
+- Allow opt-in per-model Splash binary and Burst flags, verify the engine's
+  loaded adapter receipt, and recheck current versions after cold loads.
+- Cache adapter inspection by file identity; no fused model or base-only alias
+  is needed. See [native Splash LoRA](docs/NATIVE_SPLASH_LORA.md).
+
 ## Unreleased
 
 ### Local integration

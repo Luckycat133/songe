@@ -1,0 +1,46 @@
+# Native Splash Qwen4 LoRA
+
+Private build `0.1.0a17+native.1` supports a compatible Splash build with
+`--lora-adapter` and `--burst-edit`. The normal model name and current Store
+version remain authoritative. No separate base-only model entry is required.
+
+In the existing private Splash binding, opt in on the Qwen4 row only:
+
+```json
+{
+  "splash_binary": "/absolute/installed/splash-lora-burst",
+  "native_lora": true,
+  "burst_edit": true
+}
+```
+
+These fields extend the existing model/artifact/draft/port binding; the document's
+global `splash_binary` still handles other rows. Keep an executable in a stable
+installation, not a temporary worktree. The compatible private Splash build is
+`1.7.8+lora-burst.1`; Homebrew Splash 1.7.8 lacks these native options.
+
+For a current `mlx-adapter`, Songe uses that version's `artifact`/`base` and
+**served** `adapter`, not `training_adapter` or a base from another binding.
+Original base weights remain intact (`--weights original`). Ordinary F32 MLX
+LoRA rank 1–256 is supported for Qwen4. Unsupported configurations keep the
+existing native MLX path. Existing fused models and non-opted-in rows retain
+previous selection behavior. A version change during cold loading resolves the
+current Store version again before routing a response.
+
+Adapter headers/configuration and hashes are inspected once per file identity,
+with a bounded 16-entry cache. File changes invalidate this cache and serving
+identity. Readiness checks the owned endpoint's native LoRA digest, path,
+modules, rank and scale, plus Burst enabled state; a flag alone is not evidence
+that the adapter loaded. Request telemetry continues to identify the engine as
+`splash`, the accepted version as its adapter revision, and learning as applied.
+
+Splash Burst is target-verified prompt/history copying. It may accelerate edits
+with long matching token spans; formatting changes can remove those matches.
+Short, constrained or multi-lane requests retain DFlash2. Compare the same
+input, sampling and verification settings and inspect native Burst counter
+increments. Enabling it does not promise a speedup on every request.
+
+Training, current-version pointers and normal switching are unchanged. This
+serving integration neither resumes paused training nor rewrites acceptance
+history. Turning off the two per-model flags restores the previous selection
+path; existing learned models without a compatible fused export use native MLX.

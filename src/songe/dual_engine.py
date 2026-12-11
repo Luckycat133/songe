@@ -8,12 +8,12 @@ import contextvars
 import hashlib
 import json
 import os
-from pathlib import Path
 import socket
 import stat
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
@@ -115,6 +115,19 @@ def read_bindings(filename, native_url):
         result[raw] = {"model": model, "artifact": artifact, "draft": draft,
                        "port": port, "fused_manifest": fused, "fusion": dict(fusion),
                        "persistent_cache": persistent_cache}
+        for option in ("native_lora", "burst_edit"):
+            if option in row:
+                if type(row[option]) is not bool:
+                    raise ValueError(f"{option} must be a boolean")
+                result[raw][option] = row[option]
+        if "splash_binary" in row:
+            executable = row["splash_binary"]
+            if (not isinstance(executable, str) or not Path(executable).is_absolute()
+                    or not Path(executable).is_file() or not os.access(executable, os.X_OK)):
+                raise ValueError("Per-model Splash binary must be an installed executable")
+            result[raw]["splash_binary"] = executable
+        if (row.get("native_lora") or row.get("burst_edit")) and not row.get("splash_binary"):
+            raise ValueError("Native LoRA/Burst requires an explicit compatible per-model Splash binary")
     return binary, lock, result
 
 
@@ -155,6 +168,22 @@ def learned_version(version):
 
 def select_artifact(raw, binding, version, learner, model_path, verify=_file_hashes):
     """Missing accepted fused export keeps learned answers on native MLX."""
+    if binding.get("native_lora") and version and version.get("kind") == "mlx-adapter":
+        from .splash_lora import inspect_adapter
+        try:
+            artifact = _directory(version.get("artifact"))
+            adapter = _directory(version.get("adapter"))
+            if version.get("base") and _directory(version["base"]) != artifact:
+                raise ValueError("Adapter base differs from its current version artifact")
+            lora = inspect_adapter(artifact, adapter)
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            return None  # Preserve native MLX for unsupported future adapter formats.
+        if learner.version() != version:
+            return None  # The caller re-resolves a snapshot that became stale.
+        provenance = hashlib.sha256(json.dumps({"base": artifact, "lora": lora,
+            "binary": binding.get("splash_binary"), "burst": binding.get("burst_edit", False)}, sort_keys=True).encode()).hexdigest()
+        return {**binding, "artifact": artifact, "lora_adapter": adapter, "lora": lora,
+                "revision": version["id"], "splash_revision": provenance, "learned": True}
     if not learned_version(version):
         def matches(v):
             return not learned_version(v) and Path(v["artifact"]).resolve() == Path(binding["artifact"])
@@ -213,6 +242,18 @@ def artifact_root_matches(root, expected):
         return False
 
 
+def native_status_matches(status, binding):
+    timing = status.get("model_timing") or {}
+    if "burst_edit" in binding and (timing.get("burst") or {}).get("enabled") is not binding["burst_edit"]:
+        return False
+    if binding.get("lora_adapter"):
+        actual, expected = timing.get("lora") or {}, binding["lora"]
+        if (actual.get("applied") is not True or any(actual.get(k) != expected[k]
+                for k in ("path", "weights_sha256", "rank", "scale", "modules"))):
+            return False
+    return True
+
+
 class OwnedSplash:
     def __init__(self, config, root, binary, client):
         self.config, self.root, self.binary, self.client = config, Path(root), binary, client
@@ -230,7 +271,7 @@ class OwnedSplash:
         return self.process is not None and psutil.Process(self.process.pid).create_time() == self.birth
 
     async def stop(self):
-        from .memory import terminate, kill
+        from .memory import kill, terminate
         owned_identity = (self.process.pid, self.birth) if self.process is not None else None
         if self.process is not None and self.process.returncode is None and not self.granted:
             # The launcher cannot exec Splash before our grant; EOF makes it exit.
@@ -270,22 +311,26 @@ class OwnedSplash:
         persistent = binding.get("persistent_cache", False)
         if type(persistent) is not bool:
             raise ValueError("persistent_cache must be a boolean")
-        command = [self.binary, "serve", "--model", binding["model"], "--model-dir", binding["artifact"],
+        command = [binding.get("splash_binary", self.binary), "serve", "--model", binding["model"], "--model-dir", binding["artifact"],
                    "--draft-model", binding["draft"], "--port", str(binding["port"]),
                    "--max-concurrent-requests", "1"]
         if persistent:
             command.append("--persistent-cache")
         if binding.get("learned"):
             command += ["--weights", "original"]
+        if binding.get("lora_adapter"):
+            command += ["--lora-adapter", binding["lora_adapter"]]
+        if "burst_edit" in binding:
+            command += ["--burst-edit", "on" if binding["burst_edit"] else "off"]
         return command
 
     async def ensure(self, binding, *, serving=True):
+
         from .memory import guard, owned_command, process_options
         from .platform import current
-        from .upstream.protection import admit, weight_bytes, load_seconds
-        from .upstream.supervisor import owns_endpoint
         from .storage import write_json
-        import psutil
+        from .upstream.protection import admit, load_seconds, weight_bytes
+        from .upstream.supervisor import owns_endpoint
         if type(binding.get("persistent_cache", False)) is not bool:
             raise ValueError("persistent_cache must be a boolean")
         if self.binding == binding and self.process is not None and self.process.returncode is None:
@@ -340,6 +385,7 @@ class OwnedSplash:
                         root = status.get("memory_plan", {}).get("model", {}).get("model_name")
                         instance = status.get("instance") or {}
                         if (status.get("ready") and instance.get("model") == binding["model"]
+                                and native_status_matches(status, binding)
                                 and artifact_root_matches(root, binding["artifact"])):
                             self.binding = dict(binding)
                             write_json(self.receipt, {"schema": 1, "owner_pid": os.getpid(), "pid": self.process.pid,
@@ -385,7 +431,9 @@ class DualEngine:
         Actual post-park memory admission remains the authority.
         """
         import math
+
         import psutil
+
         from .memory import process_tree_bytes
 
         splash = getattr(self, "splash", None)
@@ -671,6 +719,9 @@ class DualEngine:
                                 await self.native.park()
                                 self.native_active = False
                                 await self.splash.ensure(selected)
+                                if await asyncio.to_thread(learner.version) != version:
+                                    await self.splash.stop()
+                                    continue  # Resolve a version that changed during the cold load.
                             else:
                                 await self.splash.stop()
                                 self.native_active = True
