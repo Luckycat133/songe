@@ -298,7 +298,7 @@ class MLX:
         if self.guard_task:
             await self.guard_task
             self.guard_task = None
-        if self._stderr_task:
+        if getattr(self, "_stderr_task", None):
             if not self._stderr_task.done():
                 self._stderr_task.cancel()
             await asyncio.gather(self._stderr_task, return_exceptions=True)

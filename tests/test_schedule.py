@@ -499,7 +499,7 @@ async def test_swap_waits_without_rejecting_when_rollback_also_fails(
         calls.append(True)
         if len(calls) <= 2:
             err = RuntimeError("model loader broken")
-            setattr(err, "_songe_rollback_failed", True)
+            err._songe_rollback_failed = True
             raise err
         req = httpx.Request("POST", "http" + "://127.0.0.1:17613/v1/chat/completions")
         resp = httpx.Response(502, request=req, text="bad gateway")
