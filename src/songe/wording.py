@@ -855,6 +855,15 @@ def dream_message(*, blocked=None, reading=0, unread="", wait=None):
     return " · ".join(["Dream started" if started else "Nothing to read yet", *parts])
 
 
+def dream_retry_message(*, wait=None, changed=False):
+    """A press retrying a stopped rewind: requested, still waiting, or stale."""
+    if changed:
+        return "Deep Dream cannot resume · the saved Night no longer matches this model or its settings"
+    if wait is not None:
+        return f"Deep Dream not resumed · training: {wait}"
+    return "Deep Dream retry requested · continuing the saved Night"
+
+
 FLOW_HIDDEN = {"cycle", "done"}
 
 

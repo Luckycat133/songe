@@ -39,6 +39,10 @@ TOKENS = [
     re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_\-]+"),
     # Google API keys.
     re.compile(r"\bAIza[0-9A-Za-z_\-]{35}"),
+    # npm access tokens.
+    re.compile(r"\bnpm_[A-Za-z0-9]{30,}"),
+    # SendGrid API keys: SG.<id>.<secret>.
+    re.compile(r"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"),
     # Hugging Face tokens.
     re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
     # JSON Web Tokens: three base64url parts, the first two JSON objects.
@@ -62,8 +66,7 @@ SECRET_NAME = (
 ASSIGNMENT = re.compile(
     r"(?i)(?P<name>[\"']?\b" + SECRET_NAME + r"[\"']?)"
     r"(?P<sep>\s*(?:=|:)\s*)"
-    r"(?P<quote>[\"'`]?)"
-    r"(?P<value>[^\s\"'`,;#)}\]]+)"
+    r"(?:(?P<quote>[\"'`])(?P<qvalue>[^\"'`\n]+)|(?P<value>[^\s\"'`,;#)}\]]+))"
 )
 
 # A value that reads as code, not a secret: a dotted identifier with no
@@ -86,10 +89,13 @@ def _secret_value(value: str) -> bool:
 
 
 def _assignment(match: re.Match) -> str:
-    value = match.group("value")
+    quote = match.group("quote") or ""
+    value = match.group("qvalue") if quote else match.group("value")
+    # A quoted value may hold spaces ("password": "my secret phrase"): the
+    # whole of it goes, not just the first word.
     if not _secret_value(value):
         return match.group(0)
-    return f"{match.group('name')}{match.group('sep')}{match.group('quote')}{MARK}"
+    return f"{match.group('name')}{match.group('sep')}{quote}{MARK}"
 
 
 def redact_secrets(text):

@@ -23,12 +23,15 @@ What changed in each release of Songe, from the pull requests merged into
 ### Learning
 - Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
 - Check: judged Dreams gates bound unjudged held-out steps before reference sampling (keeping every judged moment and topping up with short unjudged steps up to 16), avoiding multi-hour stalls on large histories.
+- A Deep Dream interrupted while preparing its starting evaluation can be retried without replacing its saved Night.
 - Check: with Frontier distillation on, the answer in use gets one cloud
   verdict a Dream, not one per strength (#357); a first Dream reuses the
   original model's answers for its health measure (#361); cold references are
   sampled in batches (#345).
 - The page shows a Deep Dream's check progress, and names it when a press is
   refused (#387).
+- Matching lessons and notes against each other is much faster on large lesson
+  sets (#422).
 
 ### Machines and model servers
 - Owned MLX model switches release the previous model before checking memory for the incoming model.

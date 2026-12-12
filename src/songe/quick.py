@@ -26,6 +26,7 @@ Lesson: {"id", "text", "signals": [signal ids], "added_at", "count", "rule",
 import re
 import time
 import unicodedata
+from functools import lru_cache
 
 from .reading import store as reading
 from .reading.rules import (  # noqa: F401
@@ -61,12 +62,35 @@ EXCEPTIONS = (
 )
 
 
+# Tokens and stems are normalized per distinct text, but only short texts are
+# cached: a long one (a whole written file passed through words() from
+# reacted_action) would keep itself and its result in the cache and could
+# evict thousands of lesson strings -- measured ~1.5 GB of extra peak memory
+# at maxsize 4096. Lesson and note sentences are far shorter, so they still
+# hit the cache; long inputs are computed directly instead.
+_MAX_CACHED_CHARS = 1024
+
+
+def _tokens_uncached(text):
+    norm = unicodedata.normalize("NFKC", text.lower())
+    cleaned = "".join(
+        ch for ch in norm if unicodedata.category(ch) != "Mn" and ch != "\u0640"
+    )
+    return WORDS.findall(cleaned)
+
+
+@lru_cache(maxsize=4096)
+def _tokens_cached(text):
+    return tuple(_tokens_uncached(text))
+
+
 def _tokens(text):
     """Unicode word tokens (splitting CJK ideographs/kana so no-space scripts
     still match, and stripping combining marks/tatweel so Arabic words stay intact)."""
-    norm = unicodedata.normalize("NFKC", str(text).lower())
-    cleaned = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn" and ch != "\u0640")
-    return WORDS.findall(cleaned)
+    text = str(text)
+    if len(text) > _MAX_CACHED_CHARS:
+        return _tokens_uncached(text)
+    return list(_tokens_cached(text))
 
 
 def stem(word):
@@ -77,19 +101,39 @@ def stem(word):
     return word
 
 
+def _words_uncached(text):
+    return {stem(w) for w in _tokens_uncached(text) if w not in COMMON}
+
+
+@lru_cache(maxsize=4096)
+def _words_frozen(text):
+    return frozenset(stem(w) for w in _tokens_cached(text) if w not in COMMON)
+
+
 def words(text):
-    return {stem(w) for w in _tokens(text) if w not in COMMON}
+    text = str(text)
+    if len(text) > _MAX_CACHED_CHARS:
+        return _words_uncached(text)
+    return set(_words_frozen(text))
 
 
 def normal(text):
     """For telling two sentences are the same one: lower case, words only, a
     leading "please" ignored."""
-    tokens = _tokens(text)
+    text = str(text)
+    if len(text) > _MAX_CACHED_CHARS:
+        tokens = _tokens_uncached(text)
+    else:
+        tokens = list(_tokens_cached(text))
     return " ".join(tokens[1:] if tokens[:1] == ["please"] else tokens)
 
 
 def similar(a, b):
-    x, y = words(a), words(b)
+    a, b = str(a), str(b)
+    if len(a) > _MAX_CACHED_CHARS or len(b) > _MAX_CACHED_CHARS:
+        x, y = _words_uncached(a), _words_uncached(b)
+    else:
+        x, y = _words_frozen(a), _words_frozen(b)
     return bool(x and y) and len(x & y) / len(x | y) >= SIMILAR
 
 

@@ -1963,13 +1963,19 @@ class ModelScheduler(Scheduler):
         everything, write practice, and start training too when everything it
         waits on is met. Returns whether anything started and one line saying
         what, or what is missing."""
-        from .wording import dream_message, quick_message
+        from .wording import dream_message, dream_retry_message, quick_message
 
         blocked = self.dream_blocked(model)
         if blocked:
             return {"started": False, "message": dream_message(blocked=blocked)}
+        retryable_phases = {"rewind", "select", "score"}
+        interrupted_pre_train = []
         if kind == "deep":
             learner = self.installation_store.scoped(model)
+            interrupted_pre_train = [
+                n for n in learner.nights()
+                if n["status"] == "interrupted" and n.get("phase") in retryable_phases
+            ]
             # A memory wait counts only through its pending request (live: a
             # leftover wait alone blocked every press).
             # A request counts only while armed (requested_sleep): after an
@@ -1982,7 +1988,14 @@ class ModelScheduler(Scheduler):
                     self.installation_store.get("requested_model") == model
                     and self.installation_store.get("requested_sleep")
                 )
-                or any(n["status"] in {"running", "interrupted", "ready"} for n in learner.nights())
+                or any(
+                    n["status"] in {"running", "ready"}
+                    or (
+                        n["status"] == "interrupted"
+                        and n.get("phase") not in retryable_phases
+                    )
+                    for n in learner.nights()
+                )
             )
             if running:
                 # One Deep Dream at a time (live: a press mid-Dream answered
@@ -2017,6 +2030,26 @@ class ModelScheduler(Scheduler):
             # minutes of practice first (#257).
             return {"started": False, "message": dream_message(blocked=missing)}
         pressed = self.installation_store.scoped(model)
+        if interrupted_pre_train:
+            # A Night stopped before optimization (select/score/rewind) is
+            # durable work, not a live worker. Retry it after the normal
+            # preflight; only clear the stale stopped note and leftover memory
+            # wait once the retry is actually armed. A check between slices
+            # stays underway above.
+            config = self.config_for(model)
+            if not any(resumable(n, pressed, config) for n in interrupted_pre_train):
+                return {"started": False, "message": dream_retry_message(changed=True)}
+            wait = await self.training_wait(model)
+            if wait is not None:
+                return {"started": False, "message": dream_retry_message(wait=wait)}
+            pressed.set("dream_stopped", None)
+            pressed.set("dream_growth", None)
+            pressed.set("dream_capacity_edges", None)
+            pressed.set("memory_wait", None)
+            pressed.set("dream_memory_waits", None)
+            self.installation_store.set("requested_model", model)
+            self.installation_store.set("requested_sleep", True)
+            return {"started": True, "message": dream_retry_message()}
         pressed.set("dream_stopped", None)
         pressed.set("dream_growth", None)
         pressed.set("dream_capacity_edges", None)
