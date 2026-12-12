@@ -1095,7 +1095,10 @@ def test_learn_peak_caps_host_correction_below_unified_memory_deadlock_ceiling(s
 
 
 def test_cap_teacher_target_bounds_default_and_respects_env(monkeypatch):
-    from songe.sleep.calibrate import MAX_TEACHER_CALIBRATION_SEQUENCE, _cap_teacher_target
+    from songe.sleep.calibrate import (
+        MAX_TEACHER_CALIBRATION_SEQUENCE,
+        _cap_teacher_target,
+    )
 
     monkeypatch.delenv("SONGE_MAX_TEACHER_CALIBRATION_SEQUENCE", raising=False)
     assert _cap_teacher_target(247_000) == MAX_TEACHER_CALIBRATION_SEQUENCE == 65536

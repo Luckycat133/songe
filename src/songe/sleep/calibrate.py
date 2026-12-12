@@ -14,7 +14,6 @@ from ..config import Config, data_dir
 from ..log import Store
 from ..storage import write_json
 
-
 MAX_TEACHER_CALIBRATION_SEQUENCE = 65536
 
 
