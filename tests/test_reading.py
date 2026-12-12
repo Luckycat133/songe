@@ -2942,7 +2942,11 @@ async def test_an_unreadable_conversation_is_not_read_again_until_something_chan
 def test_multi_compaction_chain_links_all_segments_and_skips_summaries_as_user_feedback(store):
     from songe import lessons
     from songe.reading import timeline
-    from songe.reading.rules import CLAUDE_COMPACT_PREFIX, CLAUDE_COMPACT_TASK, CLAUDE_SUMMARY
+    from songe.reading.rules import (
+        CLAUDE_COMPACT_PREFIX,
+        CLAUDE_COMPACT_TASK,
+        CLAUDE_SUMMARY,
+    )
 
     sys_msg = {"role": "system", "content": "You are a helpful coding agent."}
     u1 = {"role": "user", "content": "Fix the login timeout bug in auth.py."}
@@ -3010,7 +3014,13 @@ def test_multi_compaction_chain_links_all_segments_and_skips_summaries_as_user_f
 def test_compaction_summaries_and_slash_compact_filtered_across_consumers(store):
     from songe import lessons, quick
     from songe.practice import store as practice_store
-    from songe.reading.rules import CLAUDE_COMPACT_PREFIX, CLAUDE_COMPACT_TASK, CLAUDE_SUMMARY, preference_sentences, summary_context
+    from songe.reading.rules import (
+        CLAUDE_COMPACT_PREFIX,
+        CLAUDE_COMPACT_TASK,
+        CLAUDE_SUMMARY,
+        preference_sentences,
+        summary_context,
+    )
     from songe.sleep import judged
 
     synthetic_messages = [

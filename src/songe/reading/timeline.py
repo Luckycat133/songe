@@ -80,7 +80,18 @@ def kind_of(request):
         return "client"
     if text(last.get("content")).lstrip().startswith(CLIENT_LAST):
         return "client"
-    if last.get("role") == "user" and any(c in text(last.get("content")) for c in COMPACT):
+    last_body = text(last.get("content"))
+    if last.get("role") == "user" and any(c in last_body for c in COMPACT):
+        # Claude Code's compaction instruction ("Your task is to create a detailed
+        # summary ...") marks a real compaction only when the request carries prior
+        # conversation history (an earlier assistant turn or more than one user
+        # message). Standing alone it is a harness prompt, not a compaction request,
+        # so it must not be dropped from the timeline.
+        carries_history = any(m.get("role") == "assistant" for m in messages) or (
+            sum(1 for m in messages if m.get("role") == "user") > 1
+        )
+        if CLAUDE_COMPACT_TASK in last_body and not carries_history:
+            return "agent"
         return "compaction"
     return "agent"
 
