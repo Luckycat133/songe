@@ -141,3 +141,125 @@ def test_mlx_optimizer_accepts_float_schedule_past_warmup():
     params = {"w": mx.ones((2,))}
     optimizer.update(params, {"w": mx.ones((2,), dtype=mx.bfloat16)})
     mx.eval(params)
+
+
+def test_qwen4_exp_compat_stops_gradient_on_ngram_ids(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from songe.sleep import compat
+
+    stopped = []
+    fake_mx = SimpleNamespace(
+        stop_gradient=lambda v: (stopped.append(v), ("stopped", v))[1]
+    )
+    monkeypatch.setattr(compat, "mx", fake_mx)
+
+    class FakeNGram:
+        def __call__(self, ids, cache=None, *, extra=None):
+            return ("ngram", ids, cache, extra)
+
+    fake_mod = ModuleType("mlx_lm.models.qwen4_exp.layers")
+    fake_mod.NGramEmbedding = FakeNGram
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.qwen4_exp.layers", fake_mod)
+
+    assert compat._qwen4_exp() is True
+    assert FakeNGram()("ids-val", "c", extra=1) == ("ngram", ("stopped", "ids-val"), "c", 1)
+    assert compat._qwen4_exp() is False
+
+
+def test_qwen4_exp_real_model_grad_checkpoint_parity():
+    mx = pytest.importorskip("mlx.core")
+    nn = pytest.importorskip("mlx.nn")
+    from mlx.utils import tree_flatten
+
+    qwen4_exp = pytest.importorskip("mlx_lm.models.qwen4_exp")
+    q4cfg = pytest.importorskip("mlx_lm.models.qwen4_exp.config")
+    q4layers = pytest.importorskip("mlx_lm.models.qwen4_exp.layers")
+    from mlx_lm.tuner.trainer import grad_checkpoint
+    from mlx_lm.tuner.utils import linear_to_lora_layers
+
+    from songe.sleep import compat
+
+    text_cfg = {
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 256,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.5,
+            "mrope_section": [2, 1, 1],
+        },
+        "eos_token_id": 0,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 64,
+        "shared_expert_intermediate_size": 64,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "hc_count": 2,
+        "hc_lowrank": 8,
+        "indexer_n_heads": 2,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 16,
+        "indexer_budget": 8,
+        "indexer_compress_ratio": 4,
+        "ngram_size": 2,
+        "heads_per_ngram": 2,
+        "ngram_vocab_size_base": 64,
+        "ple_embed_dim": 16,
+        "ple_layer_ids": [0, 1],
+        "layer_types": ["linear_attention", "full_attention"],
+        "sparse_attention": True,
+        "sparse_prefill_min_context": 8,
+    }
+
+    def build(checkpoint):
+        mx.random.seed(0)
+        args = q4cfg.ModelArgs.from_dict(
+            {"model_type": "qwen4_exp", "text_config": text_cfg}
+        )
+        model = qwen4_exp.Model(args)
+        mx.eval(model.parameters())
+        model.freeze()
+        linear_to_lora_layers(model, 2, {"rank": 4, "scale": 2.0, "dropout": 0.0})
+        if checkpoint:
+            for layer in model.layers:
+                grad_checkpoint(layer)
+        return model
+
+    ids = mx.array([list(range(1, 17))])
+    original_ngram = q4layers.NGramEmbedding.__call__
+    try:
+        ref = build(checkpoint=False)
+        ref_loss, ref_grads = nn.value_and_grad(ref, lambda m: m(ids).sum())(ref)
+        mx.eval(ref_loss, ref_grads)
+
+        unpatched = build(checkpoint=True)
+        with pytest.raises(ValueError, match="Cannot calculate VJP with respect to indices"):
+            val, grads = nn.value_and_grad(unpatched, lambda m: m(ids).sum())(unpatched)
+            mx.eval(val, grads)
+
+        assert compat._qwen4_exp() is True
+        patched = build(checkpoint=True)
+        loss, grads = nn.value_and_grad(patched, lambda m: m(ids).sum())(patched)
+        mx.eval(loss, grads)
+
+        assert abs(float(loss) - float(ref_loss)) < 1e-5
+        max_diff = max(
+            float(mx.max(mx.abs(a - b)))
+            for (_, a), (_, b) in zip(
+                tree_flatten(ref_grads), tree_flatten(grads), strict=True
+            )
+        )
+        assert max_diff < 1e-5
+    finally:
+        q4layers.NGramEmbedding.__call__ = original_ngram
+
