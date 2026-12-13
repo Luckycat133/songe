@@ -1,10 +1,11 @@
-# Native Splash Qwen4 LoRA
+# Native Splash LoRA for Qwen4 and Qwen3.8-27B
 
-Private build `0.1.0a17+native.3` supports a compatible Splash build with
+Private build `0.1.0a17+native.4` supports a compatible Splash build with
 `--lora-adapter` and `--burst-edit`. The normal model name and current Store
 version remain authoritative. No separate base-only model entry is required.
 
-In the existing private Splash binding, opt in on the Qwen4 row only:
+Opt in separately for each supported model in the private Splash binding.
+Use the corresponding DFlash2 draft for Qwen3.8-27B.
 
 ```json
 {
@@ -17,12 +18,12 @@ In the existing private Splash binding, opt in on the Qwen4 row only:
 These fields extend the existing model/artifact/draft/port binding; the document's
 global `splash_binary` still handles other rows. Keep an executable in a stable
 installation, not a temporary worktree. The compatible private Splash build is
-`1.7.8+lora-burst.1`; Homebrew Splash 1.7.8 lacks these native options.
+`1.8.1+lora-burst.2`. Keep Qwen4-specific cache settings on its own launcher.
 
 For a current `mlx-adapter`, Songe uses that version's `artifact`/`base` and
 **served** `adapter`, not `training_adapter` or a base from another binding.
 Original base weights remain intact (`--weights original`). Ordinary F32 MLX
-LoRA rank 1–256 is supported for Qwen4. Unsupported configurations keep the
+LoRA rank 1–256 is supported for Qwen4 and Qwen3.8-27B. Unsupported configurations keep the
 existing native MLX path. Existing fused models and non-opted-in rows retain
 previous selection behavior. A version change during cold loading resolves the
 current Store version again before routing a response.

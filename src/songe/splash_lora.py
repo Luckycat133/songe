@@ -38,8 +38,15 @@ def _inspect(base, adapter, signatures):
     if not isinstance(source, dict):
         raise ValueError('Unsupported model configuration')
     source = source.get('text_config', source)
-    if not isinstance(source, dict) or source.get('model_type') not in {'qwen4_moe_text', 'qwen4_exp'}:
-        raise ValueError('Native Splash LoRA requires Qwen4')
+    if not isinstance(source, dict):
+        raise ValueError('Unsupported text configuration')
+    # Several dense sizes use this type. Only the 27B layout has a matching Splash target.
+    dense_27b = (source.get('model_type') == 'qwen3_5_text'
+                 and source.get('num_hidden_layers') == 64 and source.get('hidden_size') == 5120
+                 and source.get('num_attention_heads') == 24 and source.get('num_key_value_heads') == 4
+                 and source.get('head_dim') == 256 and source.get('linear_num_value_heads') == 48)
+    if not dense_27b and source.get('model_type') not in {'qwen4_moe_text', 'qwen4_exp'}:
+        raise ValueError('Native Splash LoRA requires Qwen4 or Qwen3.8-27B')
     data = json.loads(config.read_text(encoding='utf-8'))
     if not isinstance(data, dict):
         raise ValueError('Unsupported adapter configuration')
@@ -72,7 +79,7 @@ def _inspect(base, adapter, signatures):
             continue
         if not isinstance(tensor, dict):
             raise ValueError('Unsupported safetensors tensor descriptor')
-        match = re.fullmatch(r'(?:language_model\.)?model\.layers\.(0|[1-9][0-9]*)\.(self_attn|linear_attn)\.([a-z_]+)\.lora_([ab])', name)
+        match = re.fullmatch(r'(?:language_model\.model|model(?:\.language_model)?)\.layers\.(0|[1-9][0-9]*)\.(self_attn|linear_attn)\.([a-z_]+)\.lora_([ab])', name)
         if not match:
             raise ValueError('Unsupported LoRA projection')
         layer, mixer, projection, factor = match.groups()

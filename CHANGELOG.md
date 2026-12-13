@@ -4,6 +4,12 @@ What changed in each release of Songe, from the pull requests merged into
 `main`. Numbers are pull requests. Versions are on
 [PyPI](https://pypi.org/project/songe/#history); tags are `v<version>`.
 
+## 0.1.0a17+native.4 (private build)
+
+- Support Qwen3.8-27B with its existing F32 MLX adapter and DFlash2 on Splash
+  `1.8.1+lora-burst.2`. Keep the current Store version and native MLX fallback.
+- Accept the nested `model.language_model.layers` prefix in adapter tensors.
+
 ## 0.1.0a17+native.3 (private build)
 
 - Count dashboard practice work from metadata without preparing training prompts.
