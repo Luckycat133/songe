@@ -32,6 +32,9 @@ FORCE_TOKENS = 4096
 BRIEF = "\nKeep your reasoning short. Answer with the JSON only."
 # (server url, model) that refused thinking_token_budget: not sent it again.
 NO_BUDGET = set()
+# (server url, model) that refused reasoning_effort (e.g. Qwen4 chat template
+# rejecting OpenAI's "none" in favor of enable_thinking=False): not sent again.
+NO_REASONING_EFFORT = set()
 # (server url, model) -> the model's whole window in tokens, once the server
 # named it in a refusal (send): no request asks for more.
 WINDOW = {}
@@ -130,6 +133,7 @@ class Reader:
         # vLLM takes thinking_token_budget only when it was started with a
         # reasoning parser (see send); a server that refused it is remembered.
         self.budget = (self.url, self.model) not in NO_BUDGET
+        self.reasoning_effort = (self.url, self.model) not in NO_REASONING_EFFORT
 
     def log_stats(self, stage):
         """What a stage cost so far (cumulative), for comparing models and
@@ -239,7 +243,14 @@ class Reader:
         whose reasoning left no room for the reply. tools: the agent's tools,
         for a scene where its next action can be a call. Not cached.
         {"content", "tool_calls", "finished", "reasoned"}; a call as
-        {"name", "arguments"}."""
+        {"name", "arguments"}.
+
+        Asked through send(), so what a server already refused or named
+        for the reader's own questions applies here too: a refused
+        reasoning switch is left out (the thinking budget reply never
+        sets is stripped by the same fitted() step), and a reply asking
+        for more tokens than the model's window is asked again for no
+        more than the window, instead of simply failing."""
         if self.still_idle is not None and not self.still_idle():
             raise Stopped()
         body = {
@@ -256,7 +267,7 @@ class Reader:
             if self.template_switch:
                 body["chat_template_kwargs"] = {"enable_thinking": False}
         started = time.monotonic()
-        response = await self.client.post(self.url + "/chat/completions", json=body)
+        response = await self.send(body)
         response.raise_for_status()
         choice = (response.json().get("choices") or [{}])[0]
         message = choice.get("message") or {}
@@ -294,6 +305,10 @@ class Reader:
           Mistral-7B-Instruct-v0.2): every reader question was refused, the
           first refusal was taken for "no structured output", the plain
           question was refused as well, and no session was ever read.
+        - reasoning_effort, on a server whose chat template rejects the
+          value sent for no thinking (500, "Unexpected reasoning effort
+          none"): asked again without it, keeping any enable_thinking
+          switch, and not sent again to that server and model.
         - more tokens than the model's whole window (400, "max_tokens=6000
           cannot be greater than max_model_len=4096"). Live (same server,
           Phi-3-mini-4k, window 4,096): the same end. Up to the window the
@@ -306,17 +321,31 @@ class Reader:
         for _ in range(3):
             payload = self.fitted(payload)
             response = await self.client.post(self.url + "/chat/completions", json=payload)
-            if response.status_code != 400:
+            if response.status_code == 400:
+                payload = self.learn(payload, response.text)
+            elif (
+                response.status_code == 500
+                and "reasoning_effort" in payload
+                and self._refused_reasoning_effort(response.text)
+            ):
+                payload = self.learn(payload, response.text)
+            else:
                 break
-            payload = self.learn(payload, response.text)
             if payload is None:
                 break
         return response
+
+    @staticmethod
+    def _refused_reasoning_effort(refusal):
+        lowered = (refusal or "").lower()
+        return "reasoning_effort" in lowered or "reasoning effort" in lowered
 
     def fitted(self, payload):
         """The request without what this server and model refused before."""
         if not self.budget and "thinking_token_budget" in payload:
             payload = {k: v for k, v in payload.items() if k != "thinking_token_budget"}
+        if not self.reasoning_effort and "reasoning_effort" in payload:
+            payload = {k: v for k, v in payload.items() if k != "reasoning_effort"}
         window = WINDOW.get((self.url, self.model))
         if window and payload.get("max_tokens", 0) > window:
             payload = payload | {"max_tokens": window}
@@ -329,6 +358,11 @@ class Reader:
             self.budget = False
             NO_BUDGET.add((self.url, self.model))
             logger.info("reader_no_thinking_budget the model server refused thinking_token_budget; asking without it")
+            return payload
+        if "reasoning_effort" in payload and self._refused_reasoning_effort(refusal):
+            self.reasoning_effort = False
+            NO_REASONING_EFFORT.add((self.url, self.model))
+            logger.info("reader_no_reasoning_effort the model server refused reasoning_effort; asking without it")
             return payload
         window = OVER_WINDOW.search(refusal)
         if window and 0 < int(window.group(1)) < payload.get("max_tokens", 0):

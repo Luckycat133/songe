@@ -21,6 +21,7 @@ What changed in each release of Songe, from the pull requests merged into
   was given (#354).
 
 ### Learning
+- Reading a session no longer keeps repeating a request the model server refuses; it asks again without it and reads on.
 - Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
 - A Deep Dream interrupted while preparing its starting evaluation can be retried without replacing its saved Night.
 - Check: with Frontier distillation on, the answer in use gets one cloud
