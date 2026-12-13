@@ -31,6 +31,11 @@ What changed in each release of Songe, from the pull requests merged into
   refused (#387).
 - Matching lessons and notes against each other is much faster on large lesson
   sets (#422).
+- Results from tools whose names are capitalized, such as Bash or Edit, are no
+  longer missed when learning from a conversation.
+- A background shell's completion notice is no longer read as the user's
+  reaction, and a success spotted on review now counts only when nothing later
+  in the same turn contradicts it.
 
 ### Machines and model servers
 - Owned MLX model switches release the previous model before checking memory for the incoming model.
