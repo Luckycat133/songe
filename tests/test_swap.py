@@ -1,3 +1,6 @@
+import logging
+import sys
+
 import httpx
 import pytest
 
@@ -103,3 +106,98 @@ async def test_request_arriving_during_healthcheck_defers_pointer_commit(
     assert result is False
     assert store.get("current") == "base"
     assert store.get("previous") is None
+
+
+async def test_rollback_failure_does_not_mask_original_install_error(
+    config, store, caplog
+):
+    class FailingRollbackUpstream:
+        def __init__(self):
+            self.calls = []
+
+        async def load(self, v):
+            self.calls.append(v["id"])
+            if v["id"] == "night-1":
+                raise RuntimeError("candidate bridge failed")
+            raise FileNotFoundError("offline incumbent volume")
+
+    store.add_version(version("base"))
+    store.swap("base", None)
+    upstream = FailingRollbackUpstream()
+    with caplog.at_level(logging.WARNING, logger="songe.sleep.swap"):
+        with pytest.raises(RuntimeError, match="candidate bridge failed") as exc_info:
+            await install(store, upstream, config, version("night-1", 1), "base")
+    assert upstream.calls == ["night-1", "base"]
+    assert any(
+        "Swap rollback failed: offline incumbent volume" in note
+        for note in getattr(exc_info.value, "__notes__", ())
+    )
+    assert any("Swap rollback failed" in rec.message for rec in caplog.records)
+    assert store.get("current") == "base"
+
+
+async def test_mlx_child_exit_surfaces_exit_code_and_bounded_stderr_tail(
+    tmp_path, monkeypatch
+):
+    from songe import memory, platform
+    from songe.config import Config
+    from songe.upstream import mlx, protection, supervisor
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    script = (
+        "import sys; "
+        "sys.stderr.write('HEAD_DROPPED' + chr(10) + 'x' * 6000 + chr(10) + 'BOOM_STDERR_TAIL' + chr(10)); "
+        "sys.stderr.flush(); "
+        "sys.exit(2)"
+    )
+    cfg = Config(
+        upstream="mlx",
+        model=str(model_dir),
+        upstream_url="[http://127.0.0.1:1235/v1](http://127.0.0.1:1235/v1)",
+        server_command=[sys.executable, "-c", script],
+    )
+    upstream = mlx.MLX(cfg, tmp_path)
+    monkeypatch.setattr(memory, "owned_command", lambda args: args)
+    monkeypatch.setattr(memory, "process_options", lambda: {})
+    monkeypatch.setattr(memory, "guard", lambda *args, **kwargs: None)
+    monkeypatch.setattr(protection, "weight_bytes", lambda _path: 1024)
+    monkeypatch.setattr(protection, "admit", lambda _platform, _req: None)
+    monkeypatch.setattr(protection, "load_seconds", lambda _cfg, _path: 5.0)
+    monkeypatch.setattr(supervisor, "provision_endpoint", lambda _cfg: None)
+    monkeypatch.setattr(
+        platform, "current", lambda: type("P", (), {"name": "darwin"})()
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await upstream.load({"identifier": "ours", "artifact": str(model_dir)})
+    message = str(exc_info.value)
+    assert "MLX child exited before readiness" in message
+    assert "(code 2)" in message
+    assert "BOOM_STDERR_TAIL" in message
+    assert "HEAD_DROPPED" not in message
+    assert upstream._stderr_task is None
+
+
+async def test_stderr_drain_keeps_reading_after_a_read_error():
+    """A failed read must not stop draining, or the pipe fills and the
+    child blocks on its next stderr write."""
+    from songe.upstream.mlx import MLX
+
+    class FlakyStream:
+        def __init__(self):
+            self.calls = 0
+
+        async def read(self, _size):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("transient read failure")
+            if self.calls == 2:
+                return b"still draining\n"
+            return b""
+
+    buf = bytearray()
+    await MLX._drain_stderr(FlakyStream(), buf)
+    assert bytes(buf) == b"still draining\n"
+
+
