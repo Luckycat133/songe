@@ -33,6 +33,7 @@ What changed in each release of Songe, from the pull requests merged into
   sets (#422).
 
 ### Machines and model servers
+- Long checks no longer leave memory held by the built-in model server piling up between rows, which could stop a Dream that was within its predicted memory.
 - Owned MLX model switches release the previous model before checking memory for the incoming model.
 - When a new MLX model fails to warm up, Songe goes back to the previous
   version instead of serving nothing until a restart.

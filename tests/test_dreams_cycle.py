@@ -1480,6 +1480,64 @@ def test_the_incumbents_measurements_are_kept_for_the_next_dream(tmp_path, confi
     assert len(calls) == 12 + 2 and len(list(tmp_path.iterdir())) == 1
 
 
+def test_drift_measure_releases_the_backend_cache_around_each_row():
+    """Live (Qwen3.8-27B nights #31/#32, 2026-12-10): both died at 91.6% in
+    check with rule prediction_exceeded during the scaled drift passes.
+    Those rows hit the shared views, so no teacher_hidden ran and nothing
+    called release() between rows; freed MLX buffers of each row's sizes
+    accumulated into the tree RSS (37.9 GB, then 46.1 GB) past the
+    training prediction. drift_between must release like kl_between."""
+    from songe.sleep.evaluate import drift_between
+
+    calls = []
+
+    class Fake:
+        def release(self):
+            calls.append("release")
+
+        def measure(self, base, prompt, teacher, y, **kw):
+            calls.append("measure")
+            return {"kl": 0.5, "reference_entropy": 1.0, "entropy": 2.0, "agreement": 0.9}
+
+    shapes = []
+    row = {"prompt": [1, 2], "y": [3]}
+    assert drift_between(Fake(), Fake(), row, shapes, views={}) == 0.5
+    assert calls == ["release", "measure", "release"]
+    assert shapes == [[1.0, 2.0, 0.9]]
+
+
+def test_drift_measure_releases_and_reraises_on_failure():
+    from songe.sleep.evaluate import drift_between
+
+    calls = []
+
+    class Fake:
+        def release(self):
+            calls.append("release")
+
+        def measure(self, *a, **kw):
+            calls.append("measure")
+            raise RuntimeError("boom")
+
+    shapes = []
+    with pytest.raises(RuntimeError, match="boom"):
+        drift_between(Fake(), Fake(), {"prompt": [1], "y": [2]}, shapes)
+    assert calls == ["release", "measure", "release"]
+    assert shapes == []
+
+
+def test_drift_measure_without_release_still_measures():
+    from songe.sleep.evaluate import drift_between
+
+    class Fake:
+        def measure(self, base, prompt, teacher, y, **kw):
+            return {"kl": 0.25, "reference_entropy": 1.0, "entropy": 1.0, "agreement": 1.0}
+
+    shapes = []
+    assert drift_between(Fake(), Fake(), {"prompt": [1], "y": [2]}, shapes) == 0.25
+    assert shapes == [[1.0, 1.0, 1.0]]
+
+
 def test_the_judge_s_yes_or_no_is_read_after_a_preamble_and_not_from_a_longer_word():
     """Where the tokenizer cannot take the begun reply the judge may write a
     sentence or a thought before its JSON: still a verdict. "not sure" or
