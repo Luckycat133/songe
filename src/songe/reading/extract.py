@@ -485,11 +485,20 @@ class Session:
                     if not quote or quote not in outputs:
                         continue
                     if s.get("type") == "success":
+                        at = next(
+                            (
+                                i
+                                for i, it in enumerate(items)
+                                if it["kind"] == "tool_result" and it.get("step") == s.get("step")
+                            ),
+                            e["item"],
+                        )
                         self.signals.append(
                             {
                                 "session": self.session,
                                 "source": "tool",
                                 "type": "success",
+                                "item": at,
                                 "evidence_steps": [s.get("step")],
                                 "text": s.get("quote"),
                                 "why": s.get("why"),
@@ -575,6 +584,37 @@ async def read_session(session, items, rows, model):
         for s in found
         if not (s.get("from") == "review" and s["evidence_steps"][0] in rule_steps)
     ]
+    # Review successes get the same confirmation rules successes get above:
+    # contradicted by a later failure in the same turn, or by the user's
+    # correction/retry reply to that turn. Without this they carry neither
+    # field, so nothing downstream can count them as confirmed.
+    user_kinds = {k + 1: v for k, v in kinds.items()}
+    for s in found:
+        if s.get("type") != "success" or s.get("from") != "review":
+            continue
+        item_idx = s.get("item")
+        user_turn = (
+            sum(1 for it in items[:item_idx] if it["kind"] == "user")
+            if isinstance(item_idx, int)
+            else 0
+        )
+        later_failed = any(
+            t.get("type") == "failed_result"
+            and isinstance(t.get("item"), int)
+            and isinstance(item_idx, int)
+            and t["item"] > item_idx
+            and sum(1 for it in items[: t["item"]] if it["kind"] == "user") == user_turn
+            for t in confirmed + found
+        )
+        reply = user_kinds.get(user_turn)
+        s["confirmed"] = not later_failed and reply not in ("correction", "retry")
+        s["contradicted_by"] = (
+            "a later failure in the same turn"
+            if later_failed
+            else f"the user's {reply}"
+            if reply in ("correction", "retry")
+            else None
+        )
     # Harness messages are feedback from a tool, not the user (CONTRACTS).
     for s in found:
         if s["source"] == "harness":
