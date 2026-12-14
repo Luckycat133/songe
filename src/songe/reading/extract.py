@@ -75,10 +75,6 @@ ATTEMPT_LINES = 40
 KEEP_GOING = re.compile(
     r"(please\s+)?(continue|go on|keep going|carry on|proceed|resume|next)(\s+please)?[.!]*", re.I
 )
-# A shell completion notification delivered in a user turn, not the user speaking.
-BACKGROUND_RESULT = re.compile(
-    r"<background-result\b[^>]*>.*?</background-result\s*>", re.I | re.S
-)
 
 
 def call_text(items, result_item):
@@ -324,14 +320,6 @@ class Session:
         for e in events(items, rules):
             if e["kind"] == "user":
                 turn = last_user_item(items, e["item"])
-                cleaned = BACKGROUND_RESULT.sub("", e["text"]).strip()
-                if not cleaned:
-                    # Only a harness notification (e.g. a finished background
-                    # shell): not user feedback to classify.
-                    e["classified"] = []
-                    self.user_events.append(e)
-                    continue
-                e["text"] = cleaned
                 if KEEP_GOING.fullmatch(" ".join(e["text"].split())):
                     # "continue", "go on": no feedback to classify, and each
                     # model call is ~37 s on a reasoning model (Inkling).
@@ -497,20 +485,11 @@ class Session:
                     if not quote or quote not in outputs:
                         continue
                     if s.get("type") == "success":
-                        at = next(
-                            (
-                                i
-                                for i, it in enumerate(items)
-                                if it["kind"] == "tool_result" and it.get("step") == s.get("step")
-                            ),
-                            e["item"],
-                        )
                         self.signals.append(
                             {
                                 "session": self.session,
                                 "source": "tool",
                                 "type": "success",
-                                "item": at,
                                 "evidence_steps": [s.get("step")],
                                 "text": s.get("quote"),
                                 "why": s.get("why"),
@@ -596,31 +575,6 @@ async def read_session(session, items, rows, model):
         for s in found
         if not (s.get("from") == "review" and s["evidence_steps"][0] in rule_steps)
     ]
-    # Confirm or contradict review-sourced successes using the same turn/reply logic.
-    user_kinds = {k + 1: v for k, v in kinds.items()}
-    for s in found:
-        if s.get("type") != "success" or s.get("from") != "review":
-            continue
-        item_idx = s.get("item")
-        user_turn = (
-            sum(1 for it in items[:item_idx] if it["kind"] == "user")
-            if isinstance(item_idx, int)
-            else 0
-        )
-        later_failed = any(
-            t.get("type") == "failed_result"
-            and isinstance(t.get("item"), int)
-            and isinstance(item_idx, int)
-            and t["item"] > item_idx
-            and sum(1 for it in items[: t["item"]] if it["kind"] == "user") == user_turn
-            for t in confirmed + found
-        )
-        reply = user_kinds.get(user_turn)
-        s["confirmed"] = not later_failed and reply not in ("correction", "retry")
-        s["contradicted_by"] = (
-            "a later failure in the same turn" if later_failed
-            else f"the user's {reply}" if reply in ("correction", "retry") else None
-        )
     # Harness messages are feedback from a tool, not the user (CONTRACTS).
     for s in found:
         if s["source"] == "harness":
