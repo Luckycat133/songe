@@ -2937,3 +2937,68 @@ async def test_an_unreadable_conversation_is_not_read_again_until_something_chan
     record_session(store, ask="and a third one")
     await scheduler.read_sessions()
     assert reading.pending(learner) == []
+
+
+def test_opencode_background_result_notifications_are_not_user_feedback():
+    """OpenCode sends finished background work as a user-role message whose
+    system prompt says these are harness input, not the user speaking
+    ("You are an AI agent running in OpenCode, a coding agent harness...
+    Background work is reported as harness input: user-role messages
+    containing <background-result> XML."). Fixture sanitized from a real
+    recorded OpenCode session: kind/id/state/command attributes, a
+    multiline body, no personal paths."""
+    import asyncio
+
+    from songe.reading.extract import read_session
+
+    background = (
+        '<background-result kind="shell" id="sh_2405cad7e001m6iOr35iFvfAU5" '
+        'state="completed" command="pytest -q">\n3 passed in 0.42s\n\n</background-result>'
+    )
+
+    class RecorderModel:
+        def __init__(self):
+            self.calls = []
+
+        async def ask(self, prompt, schema, kind):
+            self.calls.append((kind, prompt))
+            if kind == "classify":
+                return {
+                    "parts": [
+                        {
+                            "says_something_is_wrong": False,
+                            "kind": "feedback",
+                            "type": "approval",
+                            "text": "Thanks, that looks fine.",
+                        }
+                    ]
+                }
+            if kind == "turn":
+                return {"standing": "no", "kind": "task", "wish": ""}
+            return {}
+
+    def items(message):
+        return [
+            {"kind": "user", "content": "Run the tests."},
+            {"kind": "action", "step": 1, "exchange": 1, "text": "Running tests.", "tool_calls": []},
+            {"kind": "user", "content": message},
+            {"kind": "action", "step": 2, "exchange": 2, "text": "Done.", "tool_calls": []},
+        ]
+
+    # The whole user message is the harness notification: not classified.
+    model = RecorderModel()
+    found = asyncio.run(read_session("s-opencode-background", items(background), [], model))
+    assert model.calls == []
+    assert found == []
+
+    # The user's own words alongside the tag are still classified, with the
+    # notification stripped from what the model is shown.
+    model = RecorderModel()
+    message = f"{background}\nThanks, that looks fine."
+    found = asyncio.run(read_session("s-opencode-background", items(message), [], model))
+    classify = [prompt for kind, prompt in model.calls if kind == "classify"]
+    assert len(classify) == 1
+    assert "Thanks, that looks fine." in classify[0]
+    assert "background-result" not in classify[0]
+    assert "3 passed" not in classify[0]
+    assert [(s["type"], s["text"]) for s in found] == [("approval", "Thanks, that looks fine.")]

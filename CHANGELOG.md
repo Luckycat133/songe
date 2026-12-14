@@ -22,6 +22,7 @@ What changed in each release of Songe, from the pull requests merged into
 
 ### Learning
 - Reading a session no longer keeps repeating a request the model server refuses; it asks again without it and reads on.
+- OpenCode `<background-result>` notifications are harness messages, not user feedback; your own words beside one are still read.
 - Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
 - A Deep Dream interrupted while preparing its starting evaluation can be retried without replacing its saved Night.
 - Check: with Frontier distillation on, the answer in use gets one cloud
