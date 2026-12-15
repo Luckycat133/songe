@@ -503,6 +503,72 @@ def test_a_grown_session_is_read_again_and_replaces_its_signals(store):
     assert len(again) == len({s["id"] for s in again})  # replaced, not duplicated
 
 
+def test_newest_reads_the_session_with_the_latest_exchange_first(store):
+    """A long-running conversation that started days ago but just received a
+    new exchange is read before a newer-started one that has gone quiet;
+    growing it again re-reads it from the cache for the unchanged turns."""
+
+    class CachingReader(Reader):
+        """FakeReader's answers through Reader.ask, so they are cached."""
+
+        async def post(self, body, prompt, schema, name):
+            if name == "classify":
+                text = prompt.rsplit("New user message:\n", 1)[1].split("\n")[0]
+                kind = "new_task" if text.startswith("Also") else "feedback"
+                return {"parts": [{"says_something_is_wrong": kind == "feedback", "kind": kind,
+                                   "type": "correction" if kind == "feedback" else None, "text": text}]}, "stop", 0, ""
+            if name == "responsible":
+                return {"steps": [2], "reason": "it edited the wrong file"}, "stop", 0, ""
+            if name == "lesson":
+                return {"lesson": "Check which file the failing test covers before editing.",
+                        "short": "Check which file the failing test covers.",
+                        "instance": "edited x.py", "generality": "kind",
+                        "verifiable": "the tests pass"}, "stop", 0, ""
+            return {"signals": []}, "stop", 0, ""
+
+    from songe.reading import timeline
+
+    record_session(store)  # the long-running conversation: started first
+    active_session = reading.pending(store)[0][0]
+    record_session(store, ask="fix the other failing test")  # started later, then quiet
+
+    def grow(previous_answer, said, answer):
+        """One more exchange in the first conversation, as the agent sends it."""
+        with store.connect() as db:
+            history = request_of(db, max(timeline.sessions(db)[active_session]))["messages"]
+        store.record("/v1/chat/completions",
+                     {"messages": history + [{"role": "assistant", "content": previous_answer},
+                                             {"role": "user", "content": said}],
+                      "tools": TOOLS},
+                     reply({"role": "assistant", "content": answer}))
+        store.reconstruct()
+
+    grow("Sorry.", "Also add a docstring.", "Added.")  # ...until its latest exchange is newest
+    active, other = reading.pending(store)  # oldest-started first
+    assert min(active[1]) < min(other[1]) < max(other[1]) < max(active[1])
+
+    reader = CachingReader(store, "http://x/v1", "fake")
+    order = []
+    assert asyncio.run(reading.read(store, reader, newest=True,
+                                    on_session=lambda s, found: order.append(s))) == 2
+    assert order == [active[0], other[0]]  # by latest exchange, not by start
+    before = [s for s in reading.signals(store) if s["session"] == active[0]]
+
+    # Another exchange in the same conversation: only it is pending again,
+    # and its unchanged earlier turns answer from reading_cache.
+    grow("Added.", "No, use tabs instead.", "Tabs it is.")
+    (grown,) = reading.pending(store)
+    assert grown[0] == active[0] and set(active[1]) < set(grown[1])
+    cached, calls = reader.cached, reader.calls
+    assert asyncio.run(reading.read(store, reader, newest=True)) == 1
+    assert reader.cached > cached and reader.calls > calls  # earlier turns cached, the new one asked
+    signals = [s for s in reading.signals(store) if s["session"] == active[0]]
+    assert len(signals) == len(before) + 1  # replaced cleanly, not duplicated
+    assert len({s["id"] for s in signals}) == len(signals)
+    assert "No, use tabs instead." in {s["text"] for s in signals}
+    assert {s["revision"] for s in signals} == {max(grown[1])}
+
+
 def test_a_stopped_reading_saves_nothing_and_resumes(store):
     record_session(store)
     assert read(store, FakeReader(stop_after=1)) == 0

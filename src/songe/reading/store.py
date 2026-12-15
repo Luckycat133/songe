@@ -510,7 +510,7 @@ async def read(store, reader, *, limit=None, on_session=None, newest=False, seco
     done, started, stopped = 0, time.monotonic(), False
     found = await asyncio.to_thread(pending, store)
     if newest:
-        found = found[::-1]
+        found = sorted(found, key=lambda pair: max(pair[1]), reverse=True)
     for session, ids in found[:limit] if limit else found:
         if seconds is not None and time.monotonic() - started >= seconds:
             break
