@@ -21,6 +21,7 @@ What changed in each release of Songe, from the pull requests merged into
   was given (#354).
 
 ### Learning
+- Measuring that ends cleanly but still leaves the model needing measuring no longer loops: an automatic run backs off like any empty run, and a pressed Deep Dream stops with a note saying it could not start training.
 - Long sessions compacted more than once stay linked as one conversation.
 - Reading a session no longer keeps repeating a request the model server refuses; it asks again without it and reads on.
 - Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
