@@ -21,6 +21,7 @@ What changed in each release of Songe, from the pull requests merged into
   was given (#354).
 
 ### Learning
+- Long sessions compacted more than once stay linked as one conversation.
 - Reading a session no longer keeps repeating a request the model server refuses; it asks again without it and reads on.
 - OpenCode `<background-result>` notifications are harness messages, not user feedback; your own words beside one are still read.
 - Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
