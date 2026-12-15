@@ -877,6 +877,65 @@ async def test_idle_reading_uses_the_learners_own_loaded_model(config, store, mo
     assert practice.counts(learner)["written"] == per
 
 
+def two_loaded_models(config, store, monkeypatch):
+    """Two enabled models, both loaded, each with the same two unread
+    conversations to read and practise. Calibrated, so a model with enough
+    kept practice (Scheduler.enough) is one tick would train."""
+    config.learning = "dreams"
+    registry.migrate(config, store)
+    registry.observe(config, store, "learner")
+    registry.observe(config, store, "other")
+    registry.set_learning(store, "learner", "all")
+    registry.set_learning(store, "other", "all")
+    # Calibrated per model (register saves calibration_available=False): only
+    # then does next_model gate on enough kept practice, not on measuring.
+    # Every entry, including the legacy base model migrate registers.
+    for row in registry.entries(store):
+        measured = registry.model_config(config, store, row["id"])
+        measured.calibration_available = True
+        registry.save_config(measured, store)
+    record_session(store)
+    record_session(store, ask="fix the other failing test")
+    return scheduler_for(config, store, monkeypatch, loaded=["learner", "other"])
+
+
+async def test_idle_practice_yields_to_a_ready_model_before_preparing_the_next(
+    config, store, monkeypatch
+):
+    """Live: the first model finished its practice and was ready to train,
+    yet the idle pass went on to write hours of practice for the second
+    model first, starving the first model's Deep Dream all night."""
+    from songe.practice import store as practice
+
+    scheduler, asked = two_loaded_models(config, store, monkeypatch)
+    await scheduler.read_sessions(practice=True)
+    assert practice.counts(store.scoped("learner"))["written"] > 0
+    assert practice.counts(store.scoped("other"))["written"] == 0
+    assert {model for model, _ in asked} == {"learner"}
+    assert scheduler.active_model is None
+    # Training can start for it at once, when tick next chooses.
+    assert await scheduler.next_model() == "learner"
+
+
+async def test_idle_practice_goes_on_to_the_next_model_when_none_is_ready(
+    config, store, monkeypatch
+):
+    """No premature yield: a model whose kept practice is not yet enough to
+    train does not stop the pass; the next model still gets its practice."""
+    from songe.practice import store as practice
+
+    scheduler, asked = two_loaded_models(config, store, monkeypatch)
+
+    async def not_enough():
+        return False
+
+    scheduler.enough = not_enough
+    await scheduler.read_sessions(practice=True)
+    assert practice.counts(store.scoped("learner"))["written"] > 0
+    assert practice.counts(store.scoped("other"))["written"] > 0
+    assert {model for model, _ in asked} == {"learner", "other"}
+
+
 async def test_a_deep_dreams_reading_writes_the_notes_before_practice(config, store, monkeypatch):
     """Only a Quick Dream wrote the prompt lessons. A Deep Dream that read
     conversations no Quick Dream had read (pressed early, or a backlog) wrote

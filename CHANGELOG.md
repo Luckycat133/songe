@@ -21,6 +21,7 @@ What changed in each release of Songe, from the pull requests merged into
   was given (#354).
 
 ### Learning
+- An idle Deep Dream pass stops preparing the next model's practice once a model has enough kept practice to train, so its training starts instead of waiting behind hours of preparation for the other models.
 - Long sessions compacted more than once stay linked as one conversation.
 - Reading a session no longer keeps repeating a request the model server refuses; it asks again without it and reads on.
 - Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
