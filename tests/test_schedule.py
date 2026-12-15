@@ -578,6 +578,87 @@ def test_a_run_that_did_nothing_is_not_started_again_at_once(config, store):
     assert scheduler.empty_run_wait() == 0
 
 
+def test_calibration_finishing_still_needing_measuring_backs_off(config, store):
+    """Live: measuring exited 0 again and again while needs_growth stayed
+    true; note_progress skipped it for being calibration, so nothing ever
+    backed off."""
+    scheduler = Scheduler(config, store, None)
+    scheduler.calibrating, scheduler.cancelled_at = True, None
+    config.calibration_available = True
+    row = {"sequence": config.max_sequence, "response_tokens": config.response_tokens,
+           "token_chunk": config.token_chunk, "host_peak_bytes": 1}
+    store.set("calibration", {"rows": [row], "progress": {"policy": "stale", "complete": False}})
+    # A measuring run that did not finish cleanly keeps its own waits.
+    scheduler.note_progress()
+    assert store.get("empty_runs") is None
+    scheduler.note_progress(calibration_clean=True)
+    assert scheduler.empty_run_wait() > 0
+    scheduler.note_progress(calibration_clean=True)
+    assert store.get("empty_runs")["count"] == 2
+    # Measuring that clears the need clears the wait: training follows at once.
+    store.set("calibration", {"rows": [row]})
+    scheduler.note_progress(calibration_clean=True)
+    assert store.get("empty_runs") is None and scheduler.empty_run_wait() == 0
+
+
+def test_pressed_dream_stops_when_measuring_finishes_without_progress(store):
+    """Live: a pressed Deep Dream measured thirty times in 2.5 hours because
+    every clean measuring finish re-armed it, training never started, and
+    nothing ever said why."""
+    import time as _time
+
+    from songe.config import Config
+    from songe.schedule import CAPACITY_EDGES, ModelScheduler
+
+    learner = store.scoped("m")
+    measured = Config()
+    measured.calibration_available = True
+    fake = SimpleNamespace(installation_store=store, config_for=lambda m: measured)
+    learner.set("calibration", {"rows": [{"sequence": 2048, "host_peak_bytes": 1}],
+                                "progress": {"policy": "stale", "complete": False}})
+    launch = {"model": "m", "requested": True, "nights": 0, "at": _time.time() - 1}
+    end = dict(calibrating=True, failed=False, interrupted=False, stopped_by=None,
+               memory_stop=False)
+    for _ in range(CAPACITY_EDGES):
+        store.set("requested_sleep", False)
+        ModelScheduler.carry_on(fake, "m", launch, **end)
+        assert store.get("requested_sleep") is True and learner.get("dream_stopped") is None
+    store.set("requested_sleep", False)
+    ModelScheduler.carry_on(fake, "m", launch, **end)
+    stopped = learner.get("dream_stopped")
+    assert store.get("requested_sleep") is False and stopped["reason"] == "training"
+    assert "still needs measuring" in stopped["detail"]
+    assert "could not start training" in stopped["detail"]
+    assert learner.get("dream_calibration_no_progress") is None
+
+
+def test_pressed_dream_trains_at_once_when_measuring_clears_the_need(store):
+    """The normal path is unchanged: measuring finishes, the need is gone,
+    and the pressed Dream re-arms for training with no note and no wait."""
+    import time as _time
+
+    from songe.config import Config
+    from songe.schedule import ModelScheduler
+
+    learner = store.scoped("m")
+    measured = Config()
+    measured.calibration_available = True
+    fake = SimpleNamespace(installation_store=store, config_for=lambda m: measured)
+    learner.set("dream_calibration_no_progress", 2)
+    learner.set("calibration", {"rows": [{
+        "sequence": measured.max_sequence,
+        "response_tokens": measured.response_tokens,
+        "token_chunk": measured.token_chunk,
+        "host_peak_bytes": 1,
+    }]})
+    launch = {"model": "m", "requested": True, "nights": 0, "at": _time.time() - 1}
+    ModelScheduler.carry_on(fake, "m", launch, calibrating=True, failed=False,
+                            interrupted=False, stopped_by=None, memory_stop=False)
+    assert store.get("requested_sleep") is True and store.get("requested_model") == "m"
+    assert learner.get("dream_stopped") is None
+    assert learner.get("dream_calibration_no_progress") is None
+
+
 def test_service_restarts_itself_onto_upgraded_code(config, store, monkeypatch):
     from songe import upgrade
 
