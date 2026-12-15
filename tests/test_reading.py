@@ -989,6 +989,58 @@ async def test_quick_dream_reads_then_puts_the_lessons_in_the_prompt(config, sto
     assert quick_message(None, nothing_since=learner.get("quick_last")["at"]).startswith("Nothing new since your last Quick Dream at ")
 
 
+async def test_pressed_quick_dream_paused_partway_still_finishes(config, store, monkeypatch):
+    """A pressed Quick Dream paused after its reader was made (reader_for,
+    the no-unread path) still finishes: consolidation does not stop on
+    paused, so it publishes its lessons and leaves quick_checked instead of
+    vanishing with neither. Background work is gated in tick() /
+    read_sessions / review_replies, not in this reader's still_idle."""
+    from songe import quick
+
+    config.learning = "dreams"
+    config.quick_consolidate = True
+    config.quick_min_sessions = 1
+    registry.migrate(config, store)
+    registry.observe(config, store, "learner")
+    registry.set_learning(store, "learner", "all")
+    learner = store.scoped("learner")
+    # Two non-rule candidates (as in test_quick's consolidation test): the
+    # served model must merge them, which is the ask reader_for serves.
+    for sid, lesson, revision in (
+        ("p1", "Always verify file paths and directory structures before writing files to disk.", 1),
+        ("p2", "Always verify that the write tool is called with the correct full path.", 2),
+    ):
+        payload = {"id": sid, "session": "s", "type": "correction", "source": "user",
+                   "lesson": lesson, "generality": "always", "revision": revision, "text": ""}
+        with learner.connect() as db:
+            db.execute("INSERT INTO signals VALUES (?,?,?,?,?,NULL)",
+                       (sid, learner.model_id, "s", revision, json.dumps(payload)))
+    monkeypatch.setitem(ANSWERS, "consolidate", {"lessons": [
+        {"text": "Check the full path before writing a file.", "from": [1]}]})
+    scheduler, asked = scheduler_for(config, store, monkeypatch, loaded=["learner"])
+    # Pause lands partway: after reader_for made the reader, while the
+    # candidates are gathered (quick_dream runs them in a thread), before
+    # the consolidation ask checks still_idle.
+    real_candidates = quick.candidates
+
+    def pausing_candidates(*args, **kwargs):
+        store.set("paused", True)
+        return real_candidates(*args, **kwargs)
+
+    monkeypatch.setattr(quick, "candidates", pausing_candidates)
+    # Real press entry: no unread sessions, so read_sessions(force=True)
+    # hands quick_dream no reader and it consolidates through reader_for.
+    assert await scheduler.quick_now("learner") == 0
+    await scheduler.dream_task
+    assert store.get("paused") is True
+    assert ("learner", "consolidate") in asked
+    # It finished rather than vanishing: lessons published, note left.
+    assert [lesson["text"] for lesson in quick.active(learner)] == [
+        "Check the full path before writing a file."]
+    assert learner.get("quick_checked") is not None
+    assert learner.get("quick_last")["lessons"] == 1
+
+
 async def test_quick_dream_under_memory_pressure_says_so_instead_of_started(config, store, monkeypatch):
     """Reported by Jack in a test on 11-24: on a Mac at memory pressure
     "warning", pressing Quick Dream said "Quick Dream started" and reading

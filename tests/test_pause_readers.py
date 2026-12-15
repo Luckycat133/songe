@@ -139,7 +139,7 @@ class PauseTests(unittest.IsolatedAsyncioTestCase):
         await s.tick()
         s.read_sessions.assert_awaited_once_with(practice=True, only="m")
 
-    async def test_pause_during_endpoint_probe_does_not_restart_server(self):
+    async def test_pause_does_not_change_own_calls_endpoint_restart(self):
         from unittest.mock import AsyncMock
 
         store = Store(False)
@@ -161,7 +161,10 @@ class PauseTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(schedule, "answers", answers):
             url, served = await s.own_calls_endpoint({"id": "base"}, "model")
         self.assertEqual(url, "http://owned/v1")
-        restart.assert_not_called()
+        # Paused is not special here (as on main): a dead user server is
+        # restarted the same way, so background gating stays in tick(),
+        # read_sessions and review_replies.
+        restart.assert_awaited_once_with({"id": "base"})
 
     async def control(self, store, scheduler, action):
         app = Starlette(routes=api.api_routes(SimpleNamespace(), store, scheduler))
