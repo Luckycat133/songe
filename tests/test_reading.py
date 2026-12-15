@@ -3014,3 +3014,52 @@ def test_multi_compaction_chain_links_all_segments_and_skips_summaries_as_user_f
     assert any(summary2_body in c for c in checkpoints)
     assert first_req == "Fix the login timeout bug in auth.py."
 
+def test_case_insensitive_tool_names_in_rules_and_views():
+    from songe.reading import rules, views
+
+    assert rules.classify("Bash", "5 passed in 0.2s", {"arguments": '{"command": "pytest"}'}) == (
+        "success",
+        "5 passed",
+    )
+    items = [
+        {"kind": "user", "content": "Fix auth bug."},
+        {
+            "kind": "action",
+            "step": 1,
+            "exchange": 1,
+            "text": "",
+            "tool_calls": [{"id": "c1", "name": "Edit", "arguments": '{"path": "auth.py", "newString": "ok = True"}'}],
+        },
+        {"kind": "tool_result", "call": "c1", "step": 1, "tool": "Edit", "content": "ok"},
+        {
+            "kind": "action",
+            "step": 2,
+            "exchange": 2,
+            "text": "",
+            "tool_calls": [{"id": "c2", "name": "Bash", "arguments": '{"command": "pytest"}'}],
+        },
+        {"kind": "tool_result", "call": "c2", "step": 2, "tool": "Bash", "content": "1 failed\nExit code: 1"},
+        {
+            "kind": "action",
+            "step": 3,
+            "exchange": 3,
+            "text": "",
+            "tool_calls": [{"id": "c3", "name": "Bash", "arguments": '{"command": "pytest"}'}],
+        },
+        {"kind": "tool_result", "call": "c3", "step": 3, "tool": "Bash", "content": "3 passed in 0.1s"},
+        {
+            "kind": "action",
+            "step": 4,
+            "exchange": 4,
+            "text": "",
+            "tool_calls": [{"id": "c4", "name": "Bash", "arguments": '{"command": "./deploy.sh"}'}],
+        },
+        {"kind": "tool_result", "call": "c4", "step": 4, "tool": "Bash", "content": "deployed"},
+    ]
+    found = rules.extract(items)
+    assert [s["type"] for s in found] == ["failed_result", "success"]
+    assert found[1]["confirmed"] is True
+    evs = views.events(items, found)
+    review_ev = next(e for e in evs if e["kind"] == "review")
+    assert review_ev["commands"] is True
+    assert views.call_line({"name": "Edit", "arguments": '{"path": "auth.py", "newString": "ok = True"}'}) == "Edit auth.py: ok = True"

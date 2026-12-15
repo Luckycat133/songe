@@ -86,6 +86,7 @@ def command_of(call):
 
 def classify(tool, body, call=None):
     """(type, evidence) for one tool result, or None when it carries no signal."""
+    tool = (tool or "").lower()
     error = opencode_error(body)
     if error:
         return "tool_error", error.get("message", "")[:300]
@@ -130,7 +131,7 @@ def extract(items, user_kinds=None):
             step = it["step"]
             for c in it.get("tool_calls", []):
                 calls[c["id"]] = c
-                if c.get("name") in EDITS:
+                if (c.get("name") or "").lower() in EDITS:
                     changed = True
         elif it["kind"] == "harness":
             signals.append(
