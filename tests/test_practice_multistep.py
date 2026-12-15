@@ -126,7 +126,7 @@ def test_the_teacher_walks_to_the_step_and_the_scene_is_kept(store):
 def test_the_teachers_look_around_becomes_a_step_of_the_path(store, monkeypatch):
     """The teacher runs git status first: that call is done in the scene with
     a simulated output, and its commit is the next step, the one sample."""
-    monkeypatch.setattr(pool, "held_out", lambda signal_id, extra=(): False)
+    monkeypatch.setattr(pool, "held_out", lambda signal_id, extra=(), released=(): False)
     writer = Acting(teacher=("git status --short", "git commit -am 'fix: round VAT'"))
     (row,) = acted(store, writer)
     assert row["walk"]["end"] == "reached" and len(row["walk"]["actions"]) == 2
@@ -249,7 +249,7 @@ def test_a_scene_never_reached_is_not_asked_the_forced_choice(store):
 def test_a_walked_scene_s_sample_is_found_for_dream_examples(store, monkeypatch):
     from songe.sleep.examples import practice_moments
 
-    monkeypatch.setattr(pool, "held_out", lambda signal_id, extra=(): False)
+    monkeypatch.setattr(pool, "held_out", lambda signal_id, extra=(), released=(): False)
     (row,) = acted(store, Acting(teacher=("git status --short", "git commit -am 'fix: round VAT'")))
     (step,) = pool.practice_steps(store)
     assert step["id"].endswith("#s2")

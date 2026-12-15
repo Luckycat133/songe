@@ -267,23 +267,91 @@ def llamaswap_running(root, transport=None):
     return running if isinstance(running, list) else None
 
 
+def _split_windows_command(command):
+    """Split a Windows command line keeping backslashes literal and handling
+    double-quoted arguments (including `--model="C:\\My Models\\qwen.gguf"`).
+
+    Unquoted apostrophes inside paths (such as `C:\\Users\\O'Brien\\qwen.gguf`)
+    stay literal. A standalone `'...'` token delimited by whitespace/EOL is
+    still unquoted so POSIX llama-swap commands returned by `/running` keep
+    working cross-platform.
+    """
+    text = command or ""
+    words = []
+    current = []
+    in_quote = False
+    in_token = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            if ch == '"':
+                in_quote = False
+            else:
+                current.append(ch)
+            i += 1
+        elif not in_token and ch == "'":
+            end = text.find("'", i + 1)
+            if end != -1 and (end + 1 == n or text[end + 1].isspace()):
+                words.append(text[i + 1 : end])
+                i = end + 1
+            else:
+                current.append(ch)
+                in_token = True
+                i += 1
+        elif ch == '"':
+            in_quote = True
+            in_token = True
+            i += 1
+        elif ch.isspace():
+            if in_token:
+                words.append("".join(current))
+                current = []
+                in_token = False
+            i += 1
+        else:
+            current.append(ch)
+            in_token = True
+            i += 1
+    if in_quote:
+        return None
+    if in_token:
+        words.append("".join(current))
+    return words
+
+
 def command_flag(command, *names, windows=None):
     """A flag's value in a llama-server command line, as /running shows it."""
     windows = os.name == "nt" if windows is None else windows
-    try:
-        # POSIX splitting reads a Windows path's backslashes as escapes.
-        words = shlex.split(command or "", posix=not windows)
-    except ValueError:
-        return None
     if windows:
-        words = [w[1:-1] if len(w) > 1 and w[0] == w[-1] and w[0] in "\"'" else w for w in words]
-    for index, word in enumerate(words):
+        words = _split_windows_command(command)
+        if words is None:
+            return None
+    else:
+        try:
+            words = shlex.split(command or "", posix=True)
+        except ValueError:
+            return None
+    found = None
+    index = 0
+    while index < len(words):
+        word = words[index]
+        matched = False
         for name in names:
             if word == name and index + 1 < len(words):
-                return words[index + 1]
+                found = words[index + 1]
+                index += 2
+                matched = True
+                break
             if word.startswith(name + "="):
-                return word.split("=", 1)[1]
-    return None
+                found = word.split("=", 1)[1]
+                index += 1
+                matched = True
+                break
+        if not matched:
+            index += 1
+    return found
 
 
 def llamaswap_models(url, transport=None):

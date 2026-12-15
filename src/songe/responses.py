@@ -12,6 +12,7 @@ conversation in `input`. Hosted tools (web search, file search) are left out;
 there is nothing local to run them.
 """
 
+import codecs
 import json
 import time
 import uuid
@@ -346,6 +347,8 @@ class StreamTranslator:
     def __init__(self, model, names):
         self.model, self.names = model, names
         self.ident = f"resp_{uuid.uuid4().hex}"
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.pending_cr = False
         self.buffer = ""
         self.sequence = 0
         self.output = []  # items, in output order
@@ -366,26 +369,49 @@ class StreamTranslator:
             "response.in_progress", response=shell
         )
 
-    def feed(self, chunk):
-        self.buffer += chunk.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    def _append_text(self, text, *, final=False):
+        if self.pending_cr:
+            text = "\r" + text
+            self.pending_cr = False
+        if not final and text.endswith("\r"):
+            self.pending_cr = True
+            text = text[:-1]
+        if text:
+            self.buffer += text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def _frame(self, raw):
+        data = "\n".join(
+            # Not splitlines: it also splits at U+2028, U+2029 and U+0085,
+            # which a server sends as they are inside a JSON string.
+            line[5:].lstrip(" ") for line in raw.split("\n") if line.startswith("data:")
+        )
+        if not data:
+            return b""
+        if data == "[DONE]":
+            self.done = True
+            return b""
+        try:
+            return self.chunk(json.loads(data))
+        except ValueError:
+            return b""
+
+    def _drain(self, *, final=False):
         out = []
         while "\n\n" in self.buffer:
             raw, self.buffer = self.buffer.split("\n\n", 1)
-            data = "\n".join(
-                # Not splitlines: it also splits at U+2028, U+2029 and U+0085,
-                # which a server sends as they are inside a JSON string.
-                line[5:].lstrip(" ") for line in raw.split("\n") if line.startswith("data:")
-            )
-            if not data:
-                continue
-            if data == "[DONE]":
-                self.done = True
-                continue
-            try:
-                out.append(self.chunk(json.loads(data)))
-            except ValueError:
-                continue
-        return b"".join(out)
+            piece = self._frame(raw)
+            if piece:
+                out.append(piece)
+        if final and self.buffer:
+            raw, self.buffer = self.buffer, ""
+            piece = self._frame(raw)
+            if piece:
+                out.append(piece)
+        return out
+
+    def feed(self, chunk):
+        self._append_text(self.decoder.decode(chunk))
+        return b"".join(self._drain())
 
     def open(self, item):
         self.output.append(item)
@@ -471,7 +497,11 @@ class StreamTranslator:
         """The closing events: response.failed when the stream was cut short
         (or broke: error says how), response.incomplete when the server
         stopped the answer early, response.completed otherwise."""
-        out = [self.close_thought()]
+        out = []
+        if error is None:
+            self._append_text(self.decoder.decode(b"", final=True), final=True)
+            out.extend(self._drain(final=True))
+        out.append(self.close_thought())
         final = []
         for index, item in enumerate(self.output):
             if item["type"] == "reasoning":

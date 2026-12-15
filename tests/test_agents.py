@@ -573,6 +573,41 @@ def test_non_utf8_json_config_is_skipped_not_a_crash(tmp_path, config, monkeypat
     assert agents.refresh_limits(config, home) == []
 
 
+@pytest.mark.parametrize("raw", [b"[]\n", b"null\n", b'"text"\n', b"42\n"])
+def test_non_object_json_config_is_skipped_not_a_crash(
+    tmp_path, config, monkeypatch, capsys, raw
+):
+    home, _ = installed(tmp_path, monkeypatch)
+    oc = home / ".config/opencode/opencode.json"
+    oc.write_bytes(raw)
+    assert [c[0] for c in agents.proposed(config, home)] == [home / ".pi/agent/models.json"]
+    assert f"Skipped {oc} · it is not a JSON object" in capsys.readouterr().err
+    assert oc.read_bytes() == raw
+    assert agents.refresh_limits(config, home) == []
+    assert agents.routing(home)["opencode"] is False
+    with pytest.raises(agents.NotPlainJSON, match="not a JSON object"):
+        agents.read_json(oc)
+
+
+@pytest.mark.parametrize("raw", [b"[]\n", b'{"theme": "caf\xe9"}'])
+def test_uneditable_json_config_never_crashes_service_or_uninstall(
+    tmp_path, config, monkeypatch, raw
+):
+    home, root = installed(tmp_path, monkeypatch)
+    oc = home / ".config/opencode/opencode.json"
+    pi = home / ".pi/agent/models.json"
+    oc.write_text('{"model": "anthropic/x"}\n', encoding="utf-8")
+    agents.apply(agents.proposed(config, home), root)
+    oc.write_bytes(raw)
+    agents.migrate(config, root)
+    config.served_contexts = {config.public_model: 32768}
+    assert agents.refresh_limits(config, home, root=root) == [pi]
+    assert agents.restore(root) == [str(oc)]
+    assert oc.read_bytes() == raw
+    with pytest.raises(agents.NotPlainJSON):
+        agents.read_json(oc)
+
+
 def test_yaml_user_edit_then_uninstall_keeps_their_entries(tmp_path, config):
     import yaml
 

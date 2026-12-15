@@ -673,6 +673,8 @@ def _measure(config, root, lengths):
                 token_chunk=chunk,
                 accumulation=batch,
                 hindsight_tokens=1,
+                # Two optimizer updates are measured, not a Dream's passes.
+                passes=1,
             )
             tokens = backend.tokenizer.encode(
                 "Read this short local calibration passage. ",

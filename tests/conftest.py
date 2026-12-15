@@ -132,6 +132,10 @@ def config(tmp_path):
         public_model="songe/test",
         base_identifier="base-test",
         max_sequence=2048,  # fixtures were sized for this; default follows context
+        # Fixtures were sized for one pass and the old 128-token answer
+        # window; test_dream_defaults covers the schema 7 defaults.
+        response_tokens=128,
+        passes=1,
         # The real-steps path most worker tests were written for; dreams tests
         # (test_reading, test_practice, test_dreams_cycle) set their own.
         learning="hindsight",

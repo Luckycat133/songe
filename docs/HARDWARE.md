@@ -33,8 +33,10 @@ What `main` does (`src/songe/backends/torch.py`, `memory.py`,
 
 Columns:
 
-- **Settings**: `main` means `main`'s default Deep Dream settings (rank 64,
-  learning rate 5e-6, at most 72 samples). Other rows used a PR's recipe and
+- **Settings**: `main` means `main`'s default Deep Dream settings at the time
+  (rank 64, learning rate 5e-6, at most 72 samples, one pass; since config
+  schema 7 the defaults are 6e-5, 4 passes, a 512-token answer window, so a
+  Dream trains about 4x as many samples). Other rows used a PR's recipe and
   train far longer.
 - **Peak**: Songe's own training peak where it was recorded, otherwise the
   whole card as nvidia-smi reports it, model server included.

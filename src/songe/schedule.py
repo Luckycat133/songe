@@ -1963,13 +1963,19 @@ class ModelScheduler(Scheduler):
         everything, write practice, and start training too when everything it
         waits on is met. Returns whether anything started and one line saying
         what, or what is missing."""
-        from .wording import dream_message, quick_message
+        from .wording import dream_message, dream_retry_message, quick_message
 
         blocked = self.dream_blocked(model)
         if blocked:
             return {"started": False, "message": dream_message(blocked=blocked)}
+        retryable_phases = {"rewind", "select", "score"}
+        interrupted_pre_train = []
         if kind == "deep":
             learner = self.installation_store.scoped(model)
+            interrupted_pre_train = [
+                n for n in learner.nights()
+                if n["status"] == "interrupted" and n.get("phase") in retryable_phases
+            ]
             # A memory wait counts only through its pending request (live: a
             # leftover wait alone blocked every press).
             # A request counts only while armed (requested_sleep): after an
@@ -1982,7 +1988,14 @@ class ModelScheduler(Scheduler):
                     self.installation_store.get("requested_model") == model
                     and self.installation_store.get("requested_sleep")
                 )
-                or any(n["status"] in {"running", "interrupted", "ready"} for n in learner.nights())
+                or any(
+                    n["status"] in {"running", "ready"}
+                    or (
+                        n["status"] == "interrupted"
+                        and n.get("phase") not in retryable_phases
+                    )
+                    for n in learner.nights()
+                )
             )
             if running:
                 # One Deep Dream at a time (live: a press mid-Dream answered
@@ -2017,6 +2030,26 @@ class ModelScheduler(Scheduler):
             # minutes of practice first (#257).
             return {"started": False, "message": dream_message(blocked=missing)}
         pressed = self.installation_store.scoped(model)
+        if interrupted_pre_train:
+            # A Night stopped before optimization (select/score/rewind) is
+            # durable work, not a live worker. Retry it after the normal
+            # preflight; only clear the stale stopped note and leftover memory
+            # wait once the retry is actually armed. A check between slices
+            # stays underway above.
+            config = self.config_for(model)
+            if not any(resumable(n, pressed, config) for n in interrupted_pre_train):
+                return {"started": False, "message": dream_retry_message(changed=True)}
+            wait = await self.training_wait(model)
+            if wait is not None:
+                return {"started": False, "message": dream_retry_message(wait=wait)}
+            pressed.set("dream_stopped", None)
+            pressed.set("dream_growth", None)
+            pressed.set("dream_capacity_edges", None)
+            pressed.set("memory_wait", None)
+            pressed.set("dream_memory_waits", None)
+            self.installation_store.set("requested_model", model)
+            self.installation_store.set("requested_sleep", True)
+            return {"started": True, "message": dream_retry_message()}
         pressed.set("dream_stopped", None)
         pressed.set("dream_growth", None)
         pressed.set("dream_capacity_edges", None)
@@ -2486,6 +2519,11 @@ class ModelScheduler(Scheduler):
                 snapshot, TrainingPlatform(self.platform, config)
             )
             wait = self.memory_wait(config, store, before, reclaimable)
+            if wait == "Measuring memory for longer conversations":
+                # The Dream measures that itself before training: not a reason
+                # it cannot train, so a press is armed (a wait here would end
+                # the Dream with a note once practice was written).
+                return None
             if wait:
                 return flow_state(wait)
         return None
@@ -2547,6 +2585,68 @@ class ModelScheduler(Scheduler):
         # and whether there is anything new to learn from.
         missing = await asyncio.to_thread(self.missing_packages, model)
         return missing or await self.training_wait(model)
+
+    def repeat_has_no_work(self, model):
+        """Reading has finished and a Dream after a finished one (adopted or
+        turned down) has nothing left to train.
+
+        Calibration growth alone is not work: don't park the serving model to
+        measure a repeat Night which cannot train anything. A turned-down
+        Dream's scenes are not new work either: on their own they wait
+        (practice.pool.untrained). Live (Qwen3.8-27B, quick eval): Dream 1
+        was rejected, Dream 2 read one conversation that gave no new scene,
+        measured memory for 36 minutes, then stopped "before training ·
+        getting ready to train".
+        """
+        from .practice.pool import untrained
+        from .reading.store import pending
+
+        config, learner = self.config_for(model), self.installation_store.scoped(model)
+        nights = learner.nights()
+        return (
+            config.learning == "dreams"
+            and any(n["status"] in {"accepted", "rejected"} for n in nights)
+            and not any(n["status"] in {"interrupted", "running", "ready"} for n in nights)
+            and not pending(learner)
+            and not untrained(learner)
+            and not rebuild_pending(config, learner)
+        )
+
+    def end_press_elsewhere(self, chosen):
+        """A pressed Deep Dream whose model has nothing it can start now (the
+        model chosen next is another, or none) ends here with a note saying
+        why. It is never handed to another model: live, two learners on one
+        model, a press for one started the other's measuring, the request was
+        used up, and the pressed Dream waited "for a long quiet period" with
+        no word. Returns whether a press ended."""
+        from .models.registry import summaries
+        from .practice.store import counts
+        from .status import experience_wait
+
+        asked = self.installation_store.get("requested_model")
+        if not asked or chosen == asked or not self.installation_store.get("requested_sleep"):
+            return False
+        learner = self.installation_store.scoped(asked)
+        if any(n["status"] in {"interrupted", "running", "ready"} for n in learner.nights()):
+            return False  # under way: it resumes in a later pause
+        rows = [m for m in summaries(self.installation_config, self.installation_store) if m["id"] == asked]
+        self.installation_store.set("requested_model", None)
+        self.installation_store.set("requested_sleep", False)
+        # Worded once the request is gone: while it is still named, the wait
+        # reads as the pressed Dream's own next step (live: the note said
+        # "stopped before training · Deep Dream · getting ready to train").
+        why = experience_wait(self.installation_config, self.installation_store, rows) if rows else ""
+        reason = "training"
+        if rows and rows[0]["support"] == "trainable" and self.config_for(asked).learning == "dreams":
+            if self.repeat_has_no_work(asked):
+                finished = [n for n in learner.nights() if n["status"] in {"accepted", "rejected"}]
+                # After a turned-down Dream, say why its scenes did not train
+                # again, not "nothing new" alone.
+                reason = "turned_down" if finished[-1]["status"] == "rejected" else "nothing_new"
+        learner.set("dream_stopped", {"kind": "deep", "at": time.time(), "reason": reason,
+                                      "detail": why or "nothing to train yet", "kept": counts(learner)["kept"]})
+        logger.warning("deep_dream_stopped %s: %s", asked, why)
+        return True
 
     async def next_model(self):
         from .sleep.calibration_state import needs_growth
@@ -3787,12 +3887,23 @@ class ModelScheduler(Scheduler):
                     )
                 except (OSError, ValueError, KeyError) as exc:
                     logger.warning("verdict_recheck_failed %s: %s", row["id"], exc)
+        if requested and asked and await asyncio.to_thread(self.repeat_has_no_work, asked):
+            # After reading/practice, before next_model can select calibration
+            # growth and park the server. A rebuild or unfinished Night still
+            # goes through the normal planner.
+            await asyncio.to_thread(self.end_press_elsewhere, None)
+            return
         under_way = any(
             n["status"] in {"interrupted", "running", "ready"}
             for row in registry.entries(self.installation_store)
             for n in self.installation_store.scoped(row["id"]).nights()
         )
         model = await self.next_model()
+        if requested and await asyncio.to_thread(self.end_press_elsewhere, model):
+            # The press was for a model with nothing to start: it ended with
+            # its note. Another model starts only as it would unpressed.
+            requested = False
+            deep = self.deep_quiet() >= self.installation_config.deep_quiet_seconds
         if model is not None and not deep and not under_way:
             # A new Deep Dream starts only in a long quiet period, or when
             # asked; one under way resumes in any pause.

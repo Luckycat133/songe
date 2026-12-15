@@ -354,7 +354,25 @@ def drift_between(base, candidate, r, shapes, views=None):
     if measure is None:
         shapes.append(None)
         return kl_between(base, candidate, r["prompt"], r["prompt"], r["y"], views=views)
-    m = measure(base, r["prompt"], r["prompt"], r["y"], **({} if views is None else {"views": views}))
+    # Release around the measure, as kl_between does for kl_from: on a
+    # views hit no teacher_hidden runs, so nothing else returns the MLX
+    # allocator cache between rows and freed buffers of each row's own
+    # sizes pile up in the process RSS until the guard stops the Dream
+    # for exceeding its prediction (live: Qwen3.8-27B nights #31/#32).
+    release = getattr(candidate, "release", None)
+    if callable(release):
+        release()
+    try:
+        m = measure(base, r["prompt"], r["prompt"], r["y"], **({} if views is None else {"views": views}))
+    except BaseException:
+        if callable(release):
+            try:
+                release()
+            except BaseException:
+                pass  # Preserve the measure failure or cancellation.
+        raise
+    if callable(release):
+        release()
     shapes.append([m["reference_entropy"], m["entropy"], m["agreement"]])
     return m["kl"]
 

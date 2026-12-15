@@ -867,12 +867,14 @@ async def test_idle_reading_uses_the_learners_own_loaded_model(config, store, mo
     # Short pauses only read; practice is Deep Dream's first step.
     assert await scheduler.read_sessions() == 2
     assert practice.counts(learner)["written"] == 0
-    # Deep: 3 scenes for its one lesson (the correction, said twice).
-    assert await scheduler.read_sessions(practice=True) == 3
+    # Deep: practice_per_signal scenes for its one lesson (the correction,
+    # said twice).
+    per = config.practice_per_signal
+    assert await scheduler.read_sessions(practice=True) == per
     assert {model for model, _ in asked} == {"learner"}
     assert {s["type"] for s in reading.signals(learner)} == {"correction", "success"}
     assert reading.pending(learner) == []
-    assert practice.counts(learner)["written"] == 3
+    assert practice.counts(learner)["written"] == per
 
 
 async def test_a_deep_dreams_reading_writes_the_notes_before_practice(config, store, monkeypatch):
@@ -2775,8 +2777,9 @@ async def test_an_idle_deep_dream_writes_no_practice_a_quantized_base_cannot_tra
     assert await scheduler.read_sessions(practice=True) == 2  # read only
     assert practice.counts(learner)["written"] == 0
     scheduler.missing_packages = lambda model: None
-    assert await scheduler.read_sessions(practice=True) == 3
-    assert practice.counts(learner)["written"] == 3
+    per = config.practice_per_signal
+    assert await scheduler.read_sessions(practice=True) == per
+    assert practice.counts(learner)["written"] == per
 
 
 def test_a_conversation_whose_earlier_turns_were_never_recorded_is_read_but_not_trained(store, monkeypatch):
@@ -2934,3 +2937,80 @@ async def test_an_unreadable_conversation_is_not_read_again_until_something_chan
     record_session(store, ask="and a third one")
     await scheduler.read_sessions()
     assert reading.pending(learner) == []
+
+
+def test_multi_compaction_chain_links_all_segments_and_skips_summaries_as_user_feedback(store):
+    from songe import lessons
+    from songe.reading import timeline
+    from songe.reading.rules import (
+        CLAUDE_COMPACT_PREFIX,
+        CLAUDE_COMPACT_TASK,
+        CLAUDE_SUMMARY,
+    )
+
+    sys_msg = {"role": "system", "content": "You are a helpful coding agent."}
+    u1 = {"role": "user", "content": "Fix the login timeout bug in auth.py."}
+    a1 = {"role": "assistant", "content": "Checking auth.py timeout handling."}
+    seg1 = [sys_msg, u1]
+    store.record("/v1/chat/completions", {"messages": seg1}, reply(a1))
+
+    compact_prompt = {
+        "role": "user",
+        "content": f"{CLAUDE_COMPACT_PREFIX}\n{CLAUDE_COMPACT_TASK} in detail.",
+    }
+    summary1_body = "1. Primary Request: Fix login timeout bug in auth.py. 2. Completed: Inspected auth.py."
+    store.record(
+        "/v1/chat/completions",
+        {"messages": seg1 + [a1, compact_prompt]},
+        reply({"role": "assistant", "content": f"<analysis>internal notes</analysis>\n<summary>{summary1_body}</summary>"}),
+    )
+
+    cont1_summary = {
+        "role": "user",
+        "content": f"<system-reminder>hook context</system-reminder>\n{CLAUDE_SUMMARY} that ran out of context.\n\n{summary1_body}",
+    }
+    a2 = {"role": "assistant", "content": "Continuing timeout fix in auth.py."}
+    u2 = {"role": "user", "content": "Also add a regression test for 30s timeouts."}
+    a3 = {"role": "assistant", "content": "Added regression test for 30s timeouts."}
+    store.record("/v1/chat/completions", {"messages": [sys_msg, cont1_summary]}, reply(a2))
+    store.record("/v1/chat/completions", {"messages": [sys_msg, cont1_summary, a2, u2]}, reply(a3))
+
+    summary2_body = "1. Primary Request: Fix login timeout bug and add 30s timeout test. 2. Completed: Added test."
+    store.record(
+        "/v1/chat/completions",
+        {"messages": [sys_msg, cont1_summary, a2, u2, a3, compact_prompt]},
+        reply({"role": "assistant", "content": f"<analysis>second pass</analysis>\n<summary>{summary2_body}</summary>"}),
+    )
+
+    cont2_summary = {
+        "role": "user",
+        "content": f"{CLAUDE_SUMMARY} that ran out of context.\n\n{summary2_body}",
+    }
+    u3 = {"role": "user", "content": "Always run pytest before committing."}
+    a4 = {"role": "assistant", "content": "Running pytest now."}
+    store.record("/v1/chat/completions", {"messages": [sys_msg, cont2_summary, u3]}, reply(a4))
+
+    store.reconstruct()
+    with store.connect() as db:
+        found = timeline.sessions(db)
+        assert len(found) == 1
+        (root, ids) = next(iter(found.items()))
+        assert len(ids) == 6
+        items = timeline.build(timeline.load(db, ids))
+        first_req = lessons.first_request(store, db, root, ids)
+
+    user_items = [i["content"] for i in items if i["kind"] == "user"]
+    checkpoints = [i["content"] for i in items if i["kind"] == "checkpoint"]
+    assert user_items == [
+        "Fix the login timeout bug in auth.py.",
+        "Also add a regression test for 30s timeouts.",
+        "Always run pytest before committing.",
+    ]
+    # The compaction requests stay in the timeline as checkpoints, as
+    # before (#391): linking must not move them. The continuations'
+    # summaries are checkpoints too, and none of them is a user item.
+    assert CLAUDE_COMPACT_TASK not in timeline.COMPACT
+    assert any(summary1_body in c for c in checkpoints)
+    assert any(summary2_body in c for c in checkpoints)
+    assert first_req == "Fix the login timeout bug in auth.py."
+

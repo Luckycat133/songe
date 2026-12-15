@@ -173,7 +173,7 @@ def catch_up(
             failed = json.loads((root / PENDING).read_text(encoding="utf-8"))
             if (
                 failed.get("version") == __version__
-                and time.time() - failed.get("failed_at", 0) < FAILED_RETRY_SECONDS
+                and 0 <= time.time() - failed.get("failed_at", 0) < FAILED_RETRY_SECONDS
             ):
                 _checked[key] = failed.get("notice")
                 return _checked[key]

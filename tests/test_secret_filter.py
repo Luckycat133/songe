@@ -91,3 +91,24 @@ def test_a_scene_stored_before_redaction_still_trains_without_the_keys(store):
     (step,) = trained(store, "sig-old")
     assert leaked(step) == []
     assert step["context"][1]["content"] == f"why does `git push` with {MARK} fail?"
+
+
+def test_npm_and_sendgrid_tokens_are_redacted():
+    from songe.redact import redact_secrets
+
+    npm = "npm_" + "a1B2c3D4e5" * 4
+    sendgrid = "SG." + "abcdefghij1234567890" + "." + "ABCDEFGHIJ0987654321klmnop"
+    out = redact_secrets(f"npm set //registry/:_authToken {npm} and key {sendgrid}")
+    assert npm not in out
+    assert sendgrid not in out
+    assert "SG." not in out
+
+
+def test_quoted_secret_with_spaces_is_redacted_whole():
+    from songe.redact import redact_secrets
+
+    assert redact_secrets('"password": "my secret phrase"') == '"password": "[REDACTED]"'
+    assert redact_secrets('export TOKEN="abc def123ghi" # note') == 'export TOKEN="[REDACTED]" # note'
+    # Code-like and empty quoted values are still left alone.
+    assert redact_secrets('api_key="os.environ"') == 'api_key="os.environ"'
+    assert redact_secrets('token: ""') == 'token: ""'

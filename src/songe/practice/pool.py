@@ -28,10 +28,42 @@ EXTRA_HELD_OUT = "extra_heldout"
 # up in one conversation only (ensure_note_heldout); kept out for good.
 EXTRA_HELD_OUT_SCENES = "extra_heldout_scenes"
 NOTE_SCENES = 3
+# Lessons the one-in-five share would hold out, trained instead because the
+# learner had no other lesson to train on (release_only_lesson); for good.
+RELEASED = "released_heldout"
 
 
-def held_out(signal_id, extra=()):
-    return signal_id in extra or int(digest(signal_id)[:8], 16) % HELD_OUT_SHARE == 0
+def held_out(signal_id, extra=(), released=()):
+    return signal_id in extra or (
+        signal_id not in released and int(digest(signal_id)[:8], 16) % HELD_OUT_SHARE == 0
+    )
+
+
+def split_sets(store):
+    """(lessons held out on demand, lessons released from the share)."""
+    return set(store.get(EXTRA_HELD_OUT) or []), set(store.get(RELEASED) or [])
+
+
+def release_only_lesson(store, signal_id):
+    """A learner's only lesson trains even when the one-in-five share would
+    hold it out: with no other lesson to train on, held out whole it left
+    nothing to train, ever (live, a project with one standing correction:
+    12 scenes kept, 0 to train). Its scenes are split instead: some stay out
+    for its note's test (ensure_note_heldout), the rest train. Decided when
+    its first kept scene is saved, and remembered. Returns whether released."""
+    extra, released = split_sets(store)
+    if signal_id in extra or signal_id in released or not held_out(signal_id):
+        return False
+    with store.connect() as db:
+        lessons = {
+            sig for (sig,) in db.execute(
+                "SELECT DISTINCT signal_id FROM practice WHERE model_id=? AND kept=1", (store.model_id,)
+            )
+        }
+    if any(not held_out(sig, extra, released) for sig in lessons - {signal_id}):
+        return False  # another lesson trains: this one tests
+    store.set(RELEASED, sorted(released | {signal_id}))
+    return True
 
 
 _TOOLS_DIGESTS = {}
@@ -71,7 +103,7 @@ def practice_steps(store, split="train"):
             " WHERE model_id=? AND kept=1 ORDER BY rowid",
             (store.model_id,),
         ).fetchall()
-    extra = set(store.get(EXTRA_HELD_OUT) or [])
+    extra, released = split_sets(store)
     out_scenes = set(store.get(EXTRA_HELD_OUT_SCENES) or [])
     waiting = not_admitted(store) if rows else set()
     steps = []
@@ -81,7 +113,7 @@ def practice_steps(store, split="train"):
         row = redact_secrets_value(json.loads(payload))
         if not row.get("messages"):
             continue
-        if (held_out(row["signal_id"], extra) or row["id"] in out_scenes) != (split == "held_out"):
+        if (held_out(row["signal_id"], extra, released) or row["id"] in out_scenes) != (split == "held_out"):
             continue
         if row["signal_id"] in waiting:
             continue
@@ -230,8 +262,8 @@ def held_out_lessons(store):
             " AND COALESCE(json_array_length(payload,'$.messages'), 0) > 0",
             (store.model_id,),
         ).fetchall()
-    extra = set(store.get(EXTRA_HELD_OUT) or [])
-    return {sig for (sig,) in rows if held_out(sig, extra)}
+    extra, released = split_sets(store)
+    return {sig for (sig,) in rows if held_out(sig, extra, released)}
 
 
 def ensure_heldout(store, need):
@@ -284,6 +316,7 @@ def ensure_note_heldout(store):
     for sig, scene in rows:
         by.setdefault(sig, []).append(scene)
     extra = list(store.get(EXTRA_HELD_OUT) or [])
+    released = set(store.get(RELEASED) or [])
     scenes = list(store.get(EXTRA_HELD_OUT_SCENES) or [])
     trained = set(store.get("trained_signals") or []) | set(store.get("absorbed_signals") or [])
     same, added = cluster_of(store), 0
@@ -291,7 +324,7 @@ def ensure_note_heldout(store):
         practised = sorted({
             mate for sig in lesson.get("signals") or [] for mate in same.get(sig, [sig]) if mate in by
         })
-        if any(held_out(sig, extra) for sig in practised):
+        if any(held_out(sig, extra, released) for sig in practised):
             continue
         fresh = [sig for sig in practised if sig not in trained]
         if not fresh:

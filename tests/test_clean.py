@@ -221,7 +221,8 @@ def test_schema_5_moves_saved_old_defaults_to_opsd_and_keeps_choices(tmp_path):
     )
     path.write_text(old, encoding="utf-8")
     config = Config.load(tmp_path)
-    assert (config.rank, config.lora_scale, config.learning_rate) == (64, 2.0, 5e-6)
+    # 1e-5 follows the default (5e-6 then; schema 7 moved it again).
+    assert (config.rank, config.lora_scale, config.learning_rate) == (64, 2.0, Config().learning_rate)
     assert (config.loss, config.vocab_clip) == ("forward_kl", 1.0)
     assert config.config_schema == Config.config_schema
     assert Config() == config

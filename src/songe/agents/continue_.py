@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .. import NAME
 from ..models.names import exposed
-from .base import Agent, YAMLSectionCodec
+from .base import Agent, YAMLSectionCodec, yaml12
 
 CONFIG = "config.yaml"
 CODEC = YAMLSectionCodec("models", "name")
@@ -149,6 +149,8 @@ class Continue(Agent):
     def on_songe(self, home):
         # The chat model picked in Continue, kept per profile in its global
         # context; with none picked, the first model in config.yaml.
+        import yaml
+
         here = folder(home)
         try:
             context = json.loads((here / "index/globalContext.json").read_text(encoding="utf-8"))
@@ -156,14 +158,24 @@ class Continue(Agent):
             context = {}
         profiles = context.get("selectedModelsByProfileId") if isinstance(context, dict) else None
         picked = [
-            chosen.get("chat")
+            chosen["chat"].strip()
             for chosen in (profiles.values() if isinstance(profiles, dict) else ())
-            if isinstance(chosen, dict) and chosen.get("chat")
+            if isinstance(chosen, dict)
+            and isinstance(chosen.get("chat"), str)
+            and chosen["chat"].strip()
         ]
         if picked:
-            return any(str(name).startswith(f"{NAME}/") for name in picked)
+            return any(name.startswith(f"{NAME}/") for name in picked)
         try:
-            models = list(CODEC.load((here / CONFIG).read_bytes()).get("models") or {})
-        except (OSError, ValueError):
+            document = yaml.load(
+                (here / CONFIG).read_text(encoding="utf-8"),
+                Loader=yaml12()[0],
+            )
+        except (OSError, ValueError, yaml.YAMLError):
             return False
-        return bool(models) and str(models[0]).startswith(f"{NAME}/")
+        models = document.get("models") if isinstance(document, dict) else None
+        if not isinstance(models, list) or not models:
+            return False
+        first = models[0]
+        name = first.get("name") if isinstance(first, dict) else None
+        return isinstance(name, str) and name.startswith(f"{NAME}/")

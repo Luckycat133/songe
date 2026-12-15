@@ -34,3 +34,10 @@ def test_a_hugging_face_cache_model_without_an_org_and_a_folder_called_snapshots
     assert public_name(windows) == "songe/gpt2"
     assert public_name("/Users/someone/models/snapshots") == "songe/snapshots"
     assert public_name("/Users/someone/backups/snapshots/Qwen3-8B") == "songe/Qwen3-8B"
+
+
+def test_windows_paths_and_trailing_separators_keep_only_the_model_segment():
+    assert public_name(r"C:\Users\someone\models\Qwen3-8B.gguf") == "songe/Qwen3-8B.gguf"
+    assert public_name(r"C:\Users\someone\models\Qwen3-8B" + "\\") == "songe/Qwen3-8B"
+    assert public_name("/models/Qwen3-8B/") == "songe/Qwen3-8B"
+    assert public_name("lmstudio-community/Qwen3-8B-GGUF/") == "songe/Qwen3-8B-GGUF"

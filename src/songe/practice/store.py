@@ -187,6 +187,10 @@ def save(store, row):
                 time.time(),
             ),
         )
+    if row["drop"] is None:
+        from .pool import release_only_lesson
+
+        release_only_lesson(store, row["signal_id"])
 
 
 def source(store, signal):

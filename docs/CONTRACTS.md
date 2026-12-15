@@ -780,7 +780,8 @@ status lines.
 // Train
 {
   "step": 7, "total": 19,                       // optimizer steps
-  "samples": {"practice": 66, "rehearsal": 8},
+  "samples": {"practice": 264, "rehearsal": 30,  // samples, every pass counted
+              "passes": 4},                       // over the Dream's scenes (absent: 1)
   "losses": [0.044, 0.061, …],                  // one per committed step
   "eta_seconds": 2080 | null,
   "peak_memory_gb": 10.1 | null

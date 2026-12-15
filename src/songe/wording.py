@@ -4,6 +4,13 @@ import math
 import re
 from datetime import datetime
 
+NOTHING_NEW_TONIGHT = "Nothing new to learn tonight"
+# A pressed Deep Dream after a turned-down one, with no new practice: its
+# scenes alone would be turned down again (practice.pool.untrained).
+NOTHING_NEW_SINCE_TURNED_DOWN = (
+    "Nothing new to practise since the last Dream was turned down · talk to your agent, then dream again"
+)
+
 TRAINING_SETTINGS = "Training settings"
 IGNORED_MODEL_SETTINGS = "Ignored per-model settings"
 # Measuring ran out of room on the graphics card (live #135: vLLM held most of
@@ -846,6 +853,15 @@ def dream_message(*, blocked=None, reading=0, unread="", wait=None):
         parts.append(f"training: {wait}")
     started = bool(reading) or wait is None
     return " · ".join(["Dream started" if started else "Nothing to read yet", *parts])
+
+
+def dream_retry_message(*, wait=None, changed=False):
+    """A press retrying a stopped rewind: requested, still waiting, or stale."""
+    if changed:
+        return "Deep Dream cannot resume · the saved Night no longer matches this model or its settings"
+    if wait is not None:
+        return f"Deep Dream not resumed · training: {wait}"
+    return "Deep Dream retry requested · continuing the saved Night"
 
 
 FLOW_HIDDEN = {"cycle", "done"}

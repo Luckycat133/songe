@@ -68,6 +68,7 @@ def torch_config(path, device="cpu"):
         token_chunk=2,
         accumulation=1,
         learning_rate=0.01,
+        passes=1,  # tests count optimizer units over one pass
     )
     config.torch_options = {"device": device, "force_cpu": True}
     return config

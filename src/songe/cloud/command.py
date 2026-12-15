@@ -102,7 +102,9 @@ def choose_model(args, current, provider, interactive):
         # Blank: the CLI's own default model.
         default = current.model if current.provider == provider else ""
         return ask(f"Model (blank for {agents.label(provider)}'s default)", default) if interactive else default
-    default = current.model or (catalog.RECOMMENDED if provider == "openrouter" else "")
+    default = (current.model if current.provider == provider else "") or (
+        catalog.RECOMMENDED if provider == "openrouter" else ""
+    )
     if not interactive:
         if default:
             return default

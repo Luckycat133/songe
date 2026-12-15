@@ -6,9 +6,10 @@ from that run's store and logs; "…" marks a cut.
 
 **Run.** Qwen3.8-27B-FP8 (`Qwen/Qwen3.8-27B-FP8`, official FP8 build) served
 by vLLM 0.34.0 on one NVIDIA RTX PRO 6000 Blackwell (96 GB). Songe `main` at
-c22031e, with main's Deep Dream settings (LoRA rank 64, learning rate 5e-6, at
-most 72 practice samples per Dream). Those settings are unchanged on `main`
-today. The run set `practice_per_signal = 60` (default 3); training was still
+c22031e, with main's Deep Dream settings then (LoRA rank 64, learning rate
+5e-6, at most 72 practice samples per Dream, one pass). `main` has since moved
+to the measured settings (learning rate 6e-5, 4 passes, 512-token answers,
+config schema 7). The run set `practice_per_signal = 60` (default 3 then, 8 now); training was still
 capped at 72 samples.
 
 **User.** A test user: 24 short chats, sent through Songe as a person would

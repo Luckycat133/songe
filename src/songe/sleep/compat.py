@@ -23,19 +23,27 @@ _applied = set()
 
 
 def _gated_delta():
-    module = sys.modules.get("mlx_lm.models.gated_delta")
-    if module is None or not hasattr(mx.fast, "gated_delta_update"):
+    if not hasattr(mx.fast, "gated_delta_update"):
         return False
-    if getattr(module.gated_delta_ops, "__songe__", False):
-        return True
+    patched = False
+    for name in ("mlx_lm.models.gated_delta", "mlx_lm.layers.recurrent"):
+        module = sys.modules.get(name)
+        if module is None or not hasattr(module, "gated_delta_ops"):
+            continue
+        if getattr(module.gated_delta_ops, "__songe__", False):
+            patched = True
+            continue
 
-    def gated_delta_ops(q, k, v, g, beta, state=None, mask=None):
-        y, final_state = mx.fast.gated_delta_update(q, k, v, g, beta, state, mask)[:2]
-        return y, final_state
+        def gated_delta_ops(q, k, v, g, beta, state=None, mask=None):
+            y, final_state = mx.fast.gated_delta_update(
+                q, k, v, g, beta, state, mask
+            )[:2]
+            return y, final_state
 
-    gated_delta_ops.__songe__ = True
-    module.gated_delta_ops = gated_delta_ops
-    return True
+        gated_delta_ops.__songe__ = True
+        module.gated_delta_ops = gated_delta_ops
+        patched = True
+    return patched
 
 
 def sdpa_with_sinks(queries, keys, values, scale, mask, sinks):
@@ -75,7 +83,10 @@ def sdpa_with_sinks(queries, keys, values, scale, mask, sinks):
 def _sinks():
     patched = False
     for name, module in list(sys.modules.items()):
-        if not name.startswith("mlx_lm.models.") or module is None:
+        if (
+            not name.startswith(("mlx_lm.models.", "mlx_lm.layers."))
+            or module is None
+        ):
             continue
         original = getattr(module, "scaled_dot_product_attention", None)
         if original is None or getattr(original, "__songe__", False):
@@ -102,12 +113,39 @@ def _sinkhorn():
     return True
 
 
+def _qwen4_exp():
+    """Stop gradients on integer token ids passed into Qwen4 NGramEmbedding under mx.checkpoint.
+
+    When a Qwen4 DecoderLayer with PLE (`ple_layer_ids`) is wrapped by MLX's
+    `grad_checkpoint`, the integer token `ids` passed into `NGramEmbedding` are
+    traced as checkpoint inputs and trigger `ValueError: [gather] Cannot
+    calculate VJP with respect to indices` during backward.
+    """
+    module = sys.modules.get("mlx_lm.models.qwen4_exp.layers")
+    if module is None:
+        return False
+    ngram_cls = getattr(module, "NGramEmbedding", None)
+    if ngram_cls is None:
+        return False
+    original = ngram_cls.__dict__.get("__call__")
+    if original is None or getattr(original, "__songe__", False):
+        return False
+
+    def ngram_call(self, ids, *args, _original=original, **kwargs):
+        return _original(self, mx.stop_gradient(ids), *args, **kwargs)
+
+    ngram_call.__songe__ = True
+    ngram_cls.__call__ = ngram_call
+    return True
+
+
 def apply():
     """Patch whatever the loaded model uses. Safe to call more than once."""
     for name, patch in (
         ("gated_delta", _gated_delta),
         ("attention_sinks", _sinks),
         ("sinkhorn", _sinkhorn),
+        ("qwen4_exp_stop_gradient", _qwen4_exp),
     ):
         if patch():
             _applied.add(name)

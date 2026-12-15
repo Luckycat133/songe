@@ -204,7 +204,11 @@ def flatten(messages) -> str:
     for m in messages:
         role, content = m.get("role") or "user", m.get("content")
         if isinstance(content, list):
-            content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
+            content = "\n".join(
+                p["text"]
+                for p in content
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            )
         text = str(content or "").strip()
         for call in m.get("tool_calls") or []:
             f = call.get("function") or call
@@ -316,6 +320,8 @@ def _codex(stdout: str, stderr: str, code: int, answer: Path) -> Reply:
         if kind == "turn.completed":
             usage, completed = event.get("usage") or usage, True
         elif kind in ("error", "turn.failed"):
+            if kind == "turn.failed":
+                completed = False
             detail = event.get("message") or event.get("error") or ""
             errors.append(detail.get("message", "") if isinstance(detail, dict) else str(detail))
     text = answer.read_text(encoding="utf-8", errors="replace") if answer.exists() else ""

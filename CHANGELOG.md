@@ -22,14 +22,25 @@ What changed in each release of Songe, from the pull requests merged into
 
 ### Learning
 - Pausing learning also stops background reading and practice preparation; foreground answers continue.
+- Long sessions compacted more than once stay linked as one conversation.
+- Reading a session no longer keeps repeating a request the model server refuses; it asks again without it and reads on.
+- Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
+- A Deep Dream interrupted while preparing its starting evaluation can be retried without replacing its saved Night.
 - Check: with Frontier distillation on, the answer in use gets one cloud
   verdict a Dream, not one per strength (#357); a first Dream reuses the
   original model's answers for its health measure (#361); cold references are
   sampled in batches (#345).
 - The page shows a Deep Dream's check progress, and names it when a press is
   refused (#387).
+- Matching lessons and notes against each other is much faster on large lesson
+  sets (#422).
 
 ### Machines and model servers
+- Long checks no longer leave memory held by the built-in model server piling up between rows, which could stop a Dream that was within its predicted memory.
+- Owned MLX model switches release the previous model before checking memory for the incoming model.
+- When the built-in model server fails to load, the error says what went wrong, including the server's last messages; if restoring the previous version fails too, the original problem is still shown.
+- When a new MLX model fails to warm up, Songe goes back to the previous
+  version instead of serving nothing until a restart.
 - Deep Dream disk space for NF4/FP4 checkpoints is budgeted from the original
   matrix shapes, not the packed ones (#386).
 - Captured records whose optional tool lists are null are read as empty

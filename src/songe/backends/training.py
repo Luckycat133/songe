@@ -11,28 +11,34 @@ from ..steps import digest, revision_id
 from ..storage import write_json
 
 
-def sample_plan(pool, anchors, fraction):
-    """One pass over the selected pool, interleaved with finite rehearsal.
+def sample_plan(pool, anchors, fraction, passes=1):
+    """`passes` passes over the selected pool, interleaved with finite rehearsal.
 
-    Rehearsal targets the configured share, cycling only the anchor set when
-    needed. A full rehearsal share means one pass over all available anchors
-    alongside the pool. An anchor never replaces a selected experience.
+    Rehearsal targets the configured share of every pass, cycling only the
+    anchor set when needed (later passes take the anchors after the earlier
+    ones'). A full rehearsal share means one pass over all available anchors
+    per pass over the pool. An anchor never replaces a selected experience.
+
+    Each entry names a pool index, so a scene trained in several passes is
+    the same step each time (its id is what is marked trained); its position
+    in the plan seeds a fresh answer each pass (train).
     """
     if not pool:
         return []
+    order = list(range(len(pool))) * max(1, passes)
     count = (
         0
         if not anchors
         else (
-            math.ceil(len(pool) * fraction / (1 - fraction))
+            math.ceil(len(order) * fraction / (1 - fraction))
             if fraction < 1
-            else len(anchors)
+            else len(anchors) * max(1, passes)
         )
     )
     plan, anchor = [], 0
-    for index in range(len(pool)):
+    for position, index in enumerate(order):
         plan.append((False, index))
-        while anchor < (index + 1) * count // len(pool):
+        while anchor < (position + 1) * count // len(order):
             plan.append((True, anchor % len(anchors)))
             anchor += 1
     return plan
@@ -81,7 +87,10 @@ def train(backend, pool, anchors, work, progress):
         plan = saved["samples"]
         accumulation = saved.get("accumulation", config.accumulation)
     else:
-        plan = sample_plan(pool, anchors, config.anchor_fraction)
+        # The saved plan fixes the passes too: a resumed run goes on mid-pass.
+        plan = sample_plan(
+            pool, anchors, config.anchor_fraction, getattr(config, "passes", 1)
+        )
         accumulation = config.accumulation
     write_json(plan_path, identity | {"samples": plan, "accumulation": accumulation})
     checkpoint = work / "checkpoint.json"

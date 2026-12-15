@@ -74,6 +74,18 @@ def test_linux_small_stall_over_a_small_median_is_not_critical():
     assert pressure(33.6e9, 46e9, 40.0, 0) == "critical"
 
 
+def test_linux_cached_nf4_load_stall_with_usable_headroom_is_a_warning():
+    # A real 31 GB cgroup reload was killed at this sample: cached weights
+    # caused reclaim stalls, with no swap or kernel OOM. Cache was already
+    # credited in available; PSI alone incorrectly made it fatal.
+    assert pressure(20_671_315_968, 30_999_998_464, 11.55, 0) == "warn"
+    # The same stall is still critical once the working set exceeds its room
+    # to grow; severe stalls and exhausted RAM retain their protection.
+    assert pressure(3e9, 31e9, 11.55, 0) == "critical"
+    assert pressure(20_671_315_968, 30_999_998_464, 40, 0) == "critical"
+    assert pressure(0, 31e9, 11.55, 0) == "critical"
+
+
 def test_linux_battery(tmp_path):
     battery = tmp_path / "class/power_supply/BAT0"
     battery.mkdir(parents=True)

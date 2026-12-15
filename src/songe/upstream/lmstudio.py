@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import shutil
 from pathlib import Path
 from urllib.parse import urlparse
@@ -70,12 +71,13 @@ class LMStudio:
         return loaded_lmstudio(lmstudio(folder=folder), self.config.lms, folder)
 
     async def ensure(self, version):
+        models_url = self.config.upstream_url.rstrip("/") + "/models"
         async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
             try:
-                response = await client.get(self.config.upstream_url + "/models")
+                response = await client.get(models_url)
             except httpx.ConnectError:
                 await self.command("server", "start")
-                response = await client.get(self.config.upstream_url + "/models")
+                response = await client.get(models_url)
             response.raise_for_status()
             # API membership alone says nothing about the underlying weights.
             await self.load(version)
@@ -101,16 +103,28 @@ class LMStudio:
             )
         return out.decode()
 
+    def _resolve_model_path(self, raw_path):
+        if not raw_path or not isinstance(raw_path, str):
+            return None
+        path = Path(raw_path)
+        if path.is_absolute():
+            return path.resolve()
+        return (Path(self.config.models_dir) / path).resolve()
+
     async def model_key(self, relative, timeout=30.0, interval=1.0):
         """LM Studio's key for a model folder. `lms load` takes keys, not paths
         (verified with lms 0.4.28), and a newly written folder appears in the
         index within a few seconds, keyed by its folder name."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        target = (Path(self.config.models_dir) / relative).resolve()
         while True:
             listing = json.loads(await self.command("ls", "--json") or "[]")
             for model in listing:
-                if Path(model.get("path", "")) == relative and model.get("modelKey"):
+                if (
+                    self._resolve_model_path(model.get("path")) == target
+                    and model.get("modelKey")
+                ):
                     if model.get("maxContextLength"):
                         self.max_contexts[model["modelKey"]] = int(
                             model["maxContextLength"]
@@ -140,7 +154,7 @@ class LMStudio:
         if identifier in running:
             # LM Studio refuses a second load under the same identifier.
             # Reuse it only if it is the same weights; never serve a stale one.
-            if Path(running[identifier]) != relative:
+            if self._resolve_model_path(running[identifier]) != artifact:
                 raise RuntimeError(
                     f"LM Studio already serves {identifier} from "
                     f"{running[identifier]}, not {relative}; model pointer was preserved"
@@ -310,21 +324,13 @@ class LMStudio:
         self.routes.pop(identifier, None)
         if (
             identifier in live
-            and (
-                Path(self.config.models_dir) / live[identifier].get("path", "")
-            ).resolve()
-            != artifact
+            and self._resolve_model_path(live[identifier].get("path")) != artifact
         ):
             raise RuntimeError(
                 f"LM Studio already serves {version['identifier']} from other weights; model pointer was preserved"
             )
         for model in sorted(live.values(), key=lambda m: m["identifier"] != identifier):
-            path = Path(model.get("path", ""))
-            if path.is_absolute():
-                matches = path.resolve() == artifact
-            else:
-                matches = (Path(self.config.models_dir) / path).resolve() == artifact
-            if matches:
+            if self._resolve_model_path(model.get("path")) == artifact:
                 self.routes[identifier] = model["identifier"]
                 if model["identifier"] not in getattr(
                     self, "owned", {}
@@ -365,11 +371,11 @@ class LMStudio:
         return self.routes.get(version["identifier"], version["identifier"])
 
     def matches_owned(self, model, version):
-        path = Path(self.config.models_dir) / model.get("path", "")
+        resolved = self._resolve_model_path(model.get("path"))
         reference = version.get("runtime_instance")
         return (
             bool(reference)
-            and path.resolve() == Path(version["artifact"]).resolve()
+            and resolved == Path(version["artifact"]).resolve()
             and reference == self.instance(model)
         )
 
@@ -438,15 +444,20 @@ class LMStudio:
                 continue
             # Prefer the runtime allocation when present; file size is only a
             # fallback estimate of reclaimable weights, never a fit exclusion.
-            size = model.get(
+            for field in (
                 "memoryBytes",
-                model.get(
-                    "loadedBytes",
-                    model.get("memoryUsageBytes", model.get("sizeBytes", 0)),
-                ),
-            )
-            if isinstance(size, (int, float)):
-                total += max(0, int(size))
+                "loadedBytes",
+                "memoryUsageBytes",
+                "sizeBytes",
+            ):
+                size = model.get(field)
+                if (
+                    isinstance(size, (int, float))
+                    and not isinstance(size, bool)
+                    and math.isfinite(size)
+                ):
+                    total += max(0, int(size))
+                    break
         return total
 
     async def running(self):
@@ -472,7 +483,7 @@ class LMStudio:
             return
         live = await self.live_owned()
         if identifier not in self.owned or identifier not in live:
-            return
+            return True
         if self.matches_owned(live[identifier], owned):
             if still is not None and not still():
                 owned.pop("reclaim", None)  # no longer being released
@@ -481,6 +492,7 @@ class LMStudio:
             async with self.sdk() as client:
                 await client.llm.unload(identifier)
             self.forget(identifier)
+        return True
 
     async def close(self):
         await close_owned(self)

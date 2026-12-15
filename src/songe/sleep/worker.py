@@ -767,14 +767,23 @@ def run(
             lambda: {
                 "anchor_fraction": backend.config.anchor_fraction,
                 "accumulation": policy_config.accumulation,
+                # A Dream trains its scenes `passes` times (config.passes);
+                # the pool stays one entry per scene, so its ids are what is
+                # marked trained, and the plan repeats them (sample_plan).
+                "passes": config.passes if config.learning == "dreams" else 1,
             },
         )
-        backend.config = replace(backend.config, **policy)
+        backend.config = replace(backend.config, **{"passes": 1} | policy)
         journal.phase = "train"
         from ..backends.training import sample_plan
 
         samples = len(
-            sample_plan(pool, training_anchors, backend.config.anchor_fraction)
+            sample_plan(
+                pool,
+                training_anchors,
+                backend.config.anchor_fraction,
+                backend.config.passes,
+            )
         )
         previous_progress = journal.load("train-progress", {"completed": 0})
         sample_seconds = step_seconds / config.accumulation
@@ -817,7 +826,12 @@ def run(
             record["losses"] = json.loads(progress_file.read_text(encoding="utf-8")).get(
                 "losses", []
             )
-        record["samples"] = {"practice": len(pool), "rehearsal": max(0, samples - len(pool))}
+        practice_samples = len(pool) * backend.config.passes
+        record["samples"] = {
+            "practice": practice_samples,
+            "rehearsal": max(0, samples - practice_samples),
+            "passes": backend.config.passes,
+        }
         record["practice_revisions"] = store.get("practice_revisions", {}) | {
             s["id"]: revision_id(s) for s in pool
         }

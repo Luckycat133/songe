@@ -41,11 +41,10 @@ def read_json(path):
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        return JSON.load(path.read_bytes())
+    except NotEditable as exc:
         raise NotPlainJSON(
-            f"{path} has comments or trailing commas · remove them, "
-            "or add the Songe provider by hand (songe init --show-diff)"
+            f"{path}: {exc} · add the Songe provider by hand (songe init --show-diff)"
         ) from None
 
 
@@ -94,11 +93,15 @@ def proposed(config, home=None, default=None, opencode_v2=False, root=None):
             original = path.read_bytes() if path.exists() else None
             try:
                 if path.suffix == ".jsonc":
-                    raise NotEditable(path)
+                    raise NotEditable("it has comments")
                 loaded.append((path, codec, original, codec.load(original)))
             except NotEditable as exc:
-                # JSON files keep their usual note; other codecs say why.
-                why = str(exc) if codec is not JSON or "UTF-8" in str(exc) else "it has comments"
+                # JSON parse errors keep their short note; other reasons say why.
+                why = (
+                    "it has comments"
+                    if codec is JSON and str(exc).startswith("it has comments")
+                    else str(exc)
+                )
                 skipped = (path, why)
                 break
         if skipped:
@@ -230,10 +233,10 @@ def migrate(config, root, *, update_agents=True):
             continue
         original = path.read_bytes()
         try:
-            data = json.loads(original)
-        except json.JSONDecodeError:
-            # The user's own edit (e.g. comments) is never rewritten; the
-            # service keeps running and leaves this file as it is.
+            data = JSON.load(original)
+        except NotEditable:
+            # The user's own edit (e.g. comments or another shape) is never
+            # rewritten; the service keeps running and leaves this file as it is.
             continue
         written = json.loads(record["written"])
         # A changed endpoint/provider belongs to the user now.

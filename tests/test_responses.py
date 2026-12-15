@@ -512,3 +512,69 @@ async def test_until_disconnect_cancels_the_work():
     with pytest.raises(ClientDisconnect):
         await until_disconnect(Leaving(), work())
     assert cancelled == [True]
+
+
+def test_stream_preserves_multibyte_utf8_split_across_chunks():
+    """Multi-byte UTF-8 characters (em-dash, CJK, emoji) split across TCP
+    chunks must decode losslessly instead of turning into U+FFFD."""
+    text = "Hello — 你好 🚀"
+    wire = b"".join(
+        b"data: " + json.dumps(c, ensure_ascii=False).encode("utf-8") + b"\n\n"
+        for c in (delta(role="assistant", content=text), delta("stop"))
+    ) + b"data: [DONE]\n\n"
+    translator = StreamTranslator("songe/test", {})
+    translator.start()
+    # Feed one byte at a time so every multi-byte sequence is split across calls.
+    out = b"".join(translator.feed(wire[i : i + 1]) for i in range(len(wire)))
+    out += translator.end()
+    found = events(out)
+    assert "".join(
+        e["delta"] for e in found if e["type"] == "response.output_text.delta"
+    ) == text
+    assert found[-1]["type"] == "response.completed"
+    assert found[-1]["response"]["output"][0]["content"][0]["text"] == text
+
+
+def test_stream_handles_crlf_delimiters_split_across_chunks():
+    """CRLF SSE frame separators split between \\r and \\n across chunks must
+    still delimit events cleanly."""
+    wire = b"".join(
+        b"data: " + json.dumps(c).encode("utf-8") + b"\r\n\r\n"
+        for c in (delta(role="assistant", content="Hi"), delta("stop"))
+    ) + b"data: [DONE]\r\n\r\n"
+    translator = StreamTranslator("songe/test", {})
+    translator.start()
+    # Feed 1 byte at a time so every \r and \n arrive in separate chunks.
+    out = b"".join(translator.feed(wire[i : i + 1]) for i in range(len(wire)))
+    out += translator.end()
+    found = events(out)
+    assert "".join(
+        e["delta"] for e in found if e["type"] == "response.output_text.delta"
+    ) == "Hi"
+    assert found[-1]["type"] == "response.completed"
+
+
+def test_stream_flushes_trailing_done_and_usage_without_final_blank_line():
+    """Servers that close EOF after a single trailing newline on the final
+    event or [DONE] must still complete with the final usage instead of failing."""
+    wire = (
+        b"data: " + json.dumps(delta(role="assistant", content="Done")).encode("utf-8") + b"\n\n"
+        + b"data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                  "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}).encode("utf-8") + b"\n"
+    )
+    translator = StreamTranslator("songe/test", {})
+    translator.start()
+    out = translator.feed(wire) + translator.end()
+    found = events(out)
+    assert found[-1]["type"] == "response.completed"
+    assert found[-1]["response"]["usage"]["total_tokens"] == 7
+
+    wire_done_only = (
+        b"data: " + json.dumps(delta(role="assistant", content="Ok")).encode("utf-8") + b"\n\n"
+        + b"data: [DONE]\n"
+    )
+    translator2 = StreamTranslator("songe/test", {})
+    translator2.start()
+    out2 = translator2.feed(wire_done_only) + translator2.end()
+    found2 = events(out2)
+    assert found2[-1]["type"] == "response.completed"

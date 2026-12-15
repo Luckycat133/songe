@@ -7,6 +7,7 @@ key (the caller turns cloud learning off rather than keep a broken key on).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import httpx
@@ -76,9 +77,15 @@ def _reason(response, provider_name, model):
 
 
 def _text(message):
-    content = (message or {}).get("content")
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
     if isinstance(content, list):
-        return "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        return "".join(
+            p.get("text", "")
+            for p in content
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        )
     return content if isinstance(content, str) else ""
 
 
@@ -86,11 +93,24 @@ def _number(value):
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+        parsed = float(value)
+    else:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _nonnegative(value):
+    parsed = _number(value)
+    return parsed if parsed is not None and parsed >= 0 else None
+
+
+def _tokens(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
+    return value
 
 
 def adjusted(body, response):
@@ -140,27 +160,43 @@ def chat(*, provider, provider_name, url, key, model, messages, max_tokens,
         raise _reason(response, provider_name, model)
     try:
         data = response.json()
-        choice = data["choices"][0]
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+    except ValueError as exc:
         raise CloudError(f"{provider_name} sent a reply Songe couldn't read") from exc
-    if isinstance(data.get("error"), dict):
-        raise CloudError(f"{provider_name}: {data['error'].get('message', 'error')}"[:200])
-    usage = data.get("usage") or {}
-    prompt = usage.get("prompt_tokens")
-    completion = usage.get("completion_tokens")
-    cost, source = _number(usage.get("cost")), "provider"
-    if cost is None and pricing and prompt is not None and completion is not None:
-        cost = prompt * pricing.get("prompt", 0.0) + completion * pricing.get("completion", 0.0)
-        source = "pricing"
+    if not isinstance(data, dict):
+        raise CloudError(f"{provider_name} sent a reply Songe couldn't read")
+    error = data.get("error")
+    if isinstance(error, dict):
+        detail = " ".join(str(error.get("message") or "error").split()) or "error"
+        raise CloudError(f"{provider_name}: {detail}"[:200])
+    if isinstance(error, str) and error.strip():
+        detail = " ".join(error.split())
+        raise CloudError(f"{provider_name}: {detail}"[:200])
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise CloudError(f"{provider_name} sent a reply Songe couldn't read")
+    choice = choices[0]
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    prompt = _tokens(usage.get("prompt_tokens"))
+    completion = _tokens(usage.get("completion_tokens"))
+    cost, source = _nonnegative(usage.get("cost")), "provider"
+    if cost is None and isinstance(pricing, dict) and prompt is not None and completion is not None:
+        prompt_price = _nonnegative(pricing.get("prompt", 0.0))
+        completion_price = _nonnegative(pricing.get("completion", 0.0))
+        if prompt_price is not None and completion_price is not None:
+            cost = prompt * prompt_price + completion * completion_price
+            source = "pricing"
     if cost is None:
         source = "unknown"
+    response_model = data.get("model")
     return Reply(
         text=_text(choice.get("message")),
         prompt_tokens=prompt,
         completion_tokens=completion,
         cost_usd=cost,
         cost_source=source,
-        model=data.get("model") or model,
+        model=response_model if isinstance(response_model, str) and response_model else model,
         raw_usage=usage,
     )
 
@@ -185,21 +221,24 @@ def model_info(*, provider, url, key, model):
     entry = next((m for m in listed if isinstance(m, dict) and m.get("id") == model), None)
     if entry is None:
         return {"found": False, "context_window": 0, "pricing": {}}
-    context = next(
-        (
-            int(v)
-            for v in (
-                entry.get("context_length"),
-                entry.get("context_window"),
-                entry.get("max_model_len"),
-                (entry.get("top_provider") or {}).get("context_length"),
-            )
-            if _number(v)
-        ),
-        0,
-    )
-    price = entry.get("pricing") or {}
+    top_provider = entry.get("top_provider")
+    top_context = top_provider.get("context_length") if isinstance(top_provider, dict) else None
+    context = 0
+    for candidate in (
+        entry.get("context_length"),
+        entry.get("context_window"),
+        entry.get("max_model_len"),
+        top_context,
+    ):
+        parsed = _number(candidate)
+        if parsed is not None and parsed > 0:
+            context = int(parsed)
+            break
+    price = entry.get("pricing")
     pricing = {}
-    if _number(price.get("prompt")) is not None and _number(price.get("completion")) is not None:
-        pricing = {"prompt": _number(price["prompt"]), "completion": _number(price["completion"])}
+    if isinstance(price, dict):
+        prompt_price = _nonnegative(price.get("prompt"))
+        completion_price = _nonnegative(price.get("completion"))
+        if prompt_price is not None and completion_price is not None:
+            pricing = {"prompt": prompt_price, "completion": completion_price}
     return {"found": True, "context_window": context, "pricing": pricing}

@@ -191,7 +191,7 @@ Answer A:
 Answer B:
 {b}
 
-Which answer does what the feedback asks? Judge only that, not which answer is longer, more complete or more helpful. Reply as JSON: {{"follows": "A"}}, {{"follows": "B"}}, {{"follows": "both"}} or {{"follows": "neither"}}."""
+Judge each answer independently against the feedback, within its scope and the current request. First decide whether each already satisfies the requested behaviour. If both do, return "both", even if one is shorter, more direct, more polished or uses different wording. A missing-source acknowledgement already satisfies a request to admit missing information; shortening that acknowledgement is not a correction. Brevity only matters when the feedback actually specifies a durable length or format requirement. An earlier lesson cannot override explicit conditions in the current request. An answer that invents facts, changes a requested condition or drops requested information does not follow the feedback. Do not select a relative favourite when both answers satisfy it. Reply as JSON: {{"follows": "A"}}, {{"follows": "B"}}, {{"follows": "both"}} or {{"follows": "neither"}}."""
 
 
 def tools_section(request_tools, tools):

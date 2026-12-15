@@ -284,7 +284,15 @@ def practice_wait(config, store, supported):
         if held < test_minimum(config):
             return f"collecting test moments · {held} of {test_minimum(config)} needed to check updates"
         waiting = len(untrained(scoped, kept))
-        if scoped.get("dream_stopped"):
+        if stopped := scoped.get("dream_stopped"):
+            if stopped.get("reason") == "nothing_new":
+                from .wording import NOTHING_NEW_TONIGHT
+
+                return NOTHING_NEW_TONIGHT
+            if stopped.get("reason") == "turned_down":
+                from .wording import NOTHING_NEW_SINCE_TURNED_DOWN
+
+                return NOTHING_NEW_SINCE_TURNED_DOWN
             # The user's Dream gave up: say so, not "ready to learn".
             return "your Deep Dream stopped before training · see the note"
         if store.get("requested_model") == model["id"]:

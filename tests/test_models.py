@@ -1630,6 +1630,21 @@ def test_llama_swap_commands_keep_windows_paths():
     assert discovery.command_flag(command, "-m", windows=True) == r"C:\models\qwen.gguf"
     quoted = r'"C:\llama\llama-server.exe" --model "C:\My Models\qwen.gguf"'
     assert discovery.command_flag(quoted, "--model", windows=True) == r"C:\My Models\qwen.gguf"
+    equals_quoted = r'"C:\llama\llama-server.exe" --model="C:\My Models\qwen.gguf" --ctx-size="16384"'
+    assert discovery.command_flag(equals_quoted, "-m", "--model", windows=True) == r"C:\My Models\qwen.gguf"
+    assert discovery.command_flag(equals_quoted, "-c", "--ctx-size", windows=True) == "16384"
+    unquoted_apostrophe = r"llama-server.exe --model C:\Users\O'Brien\qwen.gguf"
+    assert discovery.command_flag(unquoted_apostrophe, "--model", windows=True) == r"C:\Users\O'Brien\qwen.gguf"
+    equals_apostrophe = r"llama-server.exe --model=C:\Users\O'Brien\qwen.gguf"
+    assert discovery.command_flag(equals_apostrophe, "--model", windows=True) == r"C:\Users\O'Brien\qwen.gguf"
+    leading_apostrophe = r"llama-server.exe --model 'temp.gguf"
+    assert discovery.command_flag(leading_apostrophe, "--model", windows=True) == r"'temp.gguf"
+    assert discovery.command_flag("x --ctx-size=4096 -m 'a b.gguf'", "-m", "--model", windows=True) == "a b.gguf"
+    apostrophe = r'''llama-server.exe --model="C:\Users\O'Brien\qwen.gguf"'''
+    assert discovery.command_flag(apostrophe, "--model", windows=True) == r"C:\Users\O'Brien\qwen.gguf"
+    assert discovery.command_flag('llama-server.exe --model="C:\\unclosed', "--model", windows=True) is None
+    overridden = r'llama-server.exe -c 4096 --ctx-size="16384"'
+    assert discovery.command_flag(overridden, "-c", "--ctx-size", windows=True) == "16384"
     assert discovery.command_flag(command, "-m", windows=False) != r"C:\models\qwen.gguf"
 
 
@@ -2017,3 +2032,32 @@ async def test_requests_for_the_edited_model_reach_its_weights(learners):
     assert response.status_code == 200
     assert ensured == [("smaller", str(path))]
     assert seen == [(53937, str(path))]
+
+
+async def test_a_press_is_armed_when_the_dream_only_has_to_measure_first(learners, monkeypatch):
+    """Measuring the teacher's longer reading is a step the Dream takes by
+    itself before training (memory_wait asks for it), not a reason it cannot
+    train: a press is armed, not told to wait and then ended with a note once
+    practice is written. A real wait for memory still blocks."""
+    import songe.pipeline as pipeline
+    import songe.schedule as schedule
+
+    config, store = learners
+    registry.support(store, "first", "trainable")
+    scheduler = ModelScheduler(
+        config, store, SimpleNamespace(park=lambda *a: None), platform=SimpleNamespace()
+    )
+    probes = schedule.Probes(available=True, thermal=0, power=schedule.Power(ac=True))
+    monkeypatch.setattr(schedule, "probe", lambda platform=None: probes)
+    monkeypatch.setattr(schedule, "heldout_short", lambda *a: False)
+    monkeypatch.setattr(schedule, "snapshot", lambda *a: None)
+    monkeypatch.setattr("songe.memory.TrainingPlatform", lambda *a: None)
+    monkeypatch.setattr("songe.sleep.calibration_state.needs_growth", lambda *a: False)
+    monkeypatch.setattr(pipeline, "next_update", lambda store: {"stage": "ready"})
+    monkeypatch.setattr(scheduler, "candidates", lambda asking=None: [{"id": "first"}])
+    monkeypatch.setattr(scheduler, "memory_wait", lambda *a, **k: "Measuring memory for longer conversations")
+    assert await scheduler.training_wait("first") is None
+    monkeypatch.setattr(
+        scheduler, "memory_wait",
+        lambda *a, **k: "Waiting for memory: smallest calibrated work does not fit · 3.0 GB free, needs 9.0 GB")
+    assert (await scheduler.training_wait("first")).startswith("waiting for memory")

@@ -278,3 +278,140 @@ def test_first_load_has_room_for_an_agents_prompt(
     }
     asyncio.run(lms.load(base))
     assert lms.contexts == [expected]
+
+
+async def test_unload_return_values_for_completed_pending_and_gone(tmp_path):
+    lms = FakeLMS(tmp_path)
+    version = {
+        "artifact": str(tmp_path / "songe/granite/night-1"),
+        "identifier": "songe/granite/night-1",
+    }
+    await lms.load(version)
+
+    # Completed unload returns True and removes the claim.
+    assert await lms.unload(version) is True
+    assert "songe/granite/night-1" not in lms.owned
+
+    # Pending claim marks reclaim and returns a non-False value so callers
+    # like release_press_load do not spin-retry before the load finishes.
+    lms.owned["songe/granite/night-1"] = dict(version, pending=True)
+    assert await lms.unload(version) is not False
+    assert lms.owned["songe/granite/night-1"]["reclaim"] is True
+
+    # Claim missing from live listing is no longer loaded: returns True.
+    lms.owned["songe/granite/night-1"] = dict(
+        version, runtime_instance="instance-stale", pending=False
+    )
+    assert await lms.unload(version) is True
+
+
+async def test_release_press_load_with_pending_lmstudio_claim_completes_once(
+    config, store, tmp_path
+):
+    from songe.schedule import ModelScheduler
+
+    unload_calls = 0
+
+    class CountingLMS(FakeLMS):
+        async def unload(self, version, still=None):
+            nonlocal unload_calls
+            unload_calls += 1
+            return await super().unload(version, still=still)
+
+    lms = CountingLMS(tmp_path)
+    lms.store = store
+    version = {
+        "artifact": str(tmp_path / "songe/granite/night-1"),
+        "identifier": "songe/granite/night-1",
+    }
+    lms.owned = {"songe/granite/night-1": dict(version, pending=True)}
+    scheduler = ModelScheduler(config, store, lms)
+    scheduler.press_loads["songe/granite/night-1"] = {
+        "version": version,
+        "used": False,
+    }
+
+    await scheduler.release_press_load("songe/granite/night-1")
+    assert unload_calls == 1
+    assert scheduler.press_loads == {}
+    assert lms.owned["songe/granite/night-1"]["reclaim"] is True
+    assert lms.owned["songe/granite/night-1"]["pending"] is True
+
+
+async def test_loaded_bytes_skips_null_bool_and_nonfinite_size_fields(tmp_path):
+    lms = FakeLMS(
+        tmp_path,
+        running=[
+            {
+                "identifier": "m-null-fallback",
+                "path": "songe/granite/a",
+                "instanceReference": "ref-a",
+                "memoryBytes": None,
+                "loadedBytes": 4096,
+            },
+            {
+                "identifier": "m-bool-and-nan",
+                "path": "songe/granite/b",
+                "instanceReference": "ref-b",
+                "memoryBytes": True,
+                "loadedBytes": float("nan"),
+                "memoryUsageBytes": float("inf"),
+                "sizeBytes": 2048,
+            },
+        ],
+    )
+    lms.loaded = {"m-null-fallback", "m-bool-and-nan"}
+    assert await lms.loaded_bytes() == 6144
+
+
+async def test_null_and_absolute_paths_handled_without_type_error(tmp_path):
+    artifact = (tmp_path / "songe/granite/night-1").resolve()
+
+    class AbsPathLMS(FakeLMS):
+        async def command(self, *args):
+            if args[:2] == ("ls", "--json"):
+                return json.dumps(
+                    [
+                        {"modelKey": "bad-null", "path": None},
+                        {"modelKey": "night-1", "path": str(artifact)},
+                    ]
+                )
+            return await super().command(*args)
+
+    lms = AbsPathLMS(
+        tmp_path,
+        running=[
+            {"identifier": "other-null", "path": None, "instanceReference": "ref-0"},
+            {
+                "identifier": "songe/granite/night-1",
+                "path": str(artifact),
+                "instanceReference": "ref-1",
+            },
+        ],
+    )
+    version = {"artifact": str(artifact), "identifier": "songe/granite/night-1"}
+    assert await lms.resident(version) is True
+    assert lms.matches_owned(lms.ps[0], version) is False
+    assert (
+        lms.matches_owned(
+            lms.ps[1], version | {"runtime_instance": "ref-1"}
+        )
+        is True
+    )
+    assert await lms.model_key(Path("songe/granite/night-1"), timeout=0.05) == "night-1"
+
+
+async def test_load_matches_absolute_running_path_when_resident_misses(tmp_path):
+    artifact = (tmp_path / "songe/granite/night-1").resolve()
+
+    class LateRunningLMS(FakeLMS):
+        async def resident(self, version):
+            return False
+
+    lms = LateRunningLMS(
+        tmp_path,
+        running=[{"identifier": "songe/granite/night-1", "path": str(artifact)}],
+    )
+    version = {"artifact": str(artifact), "identifier": "songe/granite/night-1"}
+    await lms.load(version)
+    assert not [c for c in lms.calls if c[0] == "load"]

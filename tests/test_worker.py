@@ -57,7 +57,11 @@ class Backend:
     def train(self, pool, anchors, work, progress):
         from songe.backends.training import sample_plan
 
-        total = len(sample_plan(pool, anchors, self.config.anchor_fraction))
+        total = len(
+            sample_plan(
+                pool, anchors, self.config.anchor_fraction, self.config.passes
+            )
+        )
         budget = (total + self.config.accumulation - 1) // self.config.accumulation
         type(self).initial_adapters.append(self.weight)
         checkpoint = work / "fake-checkpoint.json"

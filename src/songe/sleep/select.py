@@ -45,7 +45,9 @@ def bounded_batch(pool, config, seconds, step_seconds, *, pending=None, whole=Fa
 
     whole (learning = "dreams"): plan the Dream over all of it, up to
     slice_limit. Training resumes from checkpoints in later idle gaps, so the
-    first gap's length must not decide how much a Dream learns."""
+    first gap's length must not decide how much a Dream learns. The limit
+    counts scenes: with config.passes the plan is that many times longer and
+    still pauses at any optimizer step and resumes mid-pass."""
     limit = config.slice_limit
     if whole:
         pass

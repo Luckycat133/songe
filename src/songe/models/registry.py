@@ -244,8 +244,40 @@ def bring_to_front(store, model):
     store.set(ORDER_KEY, [model, *order])
 
 
+SETTINGS_SCHEMA_KEY = "model_settings_schema"
+
+
+def follow_new_defaults(store):
+    """A model's saved settings hold every MODEL_FIELDS value it was saved
+    with, chosen or not, so a saved copy of an old default would outrank a
+    new one. Once per schema (config.py), copies of OLD_DEFAULTS_7 are
+    dropped and the installation's value applies; nothing sets a model's
+    response window but that copy, so no user choice is lost."""
+    from ..config import OLD_DEFAULTS_7
+
+    if store.get(SETTINGS_SCHEMA_KEY, 0) >= 7:
+        return
+    for row in entries(store):
+        saved = row["config"]
+        stale = {
+            k for k, old in OLD_DEFAULTS_7.items()
+            if k in MODEL_FIELDS and saved.get(k) == old
+        }
+        if stale:
+            with store.connect() as db:
+                db.execute(
+                    "UPDATE models SET config=? WHERE id=?",
+                    (
+                        json.dumps({k: v for k, v in saved.items() if k not in stale}),
+                        row["id"],
+                    ),
+                )
+    store.set(SETTINGS_SCHEMA_KEY, 7)
+
+
 def migrate(config, store):
     """Keep legacy ids, pointers, adapters, watermarks and undo in place."""
+    follow_new_defaults(store)
     for row in entries(store):
         from . import ModelRef
         from .library import is_embedding

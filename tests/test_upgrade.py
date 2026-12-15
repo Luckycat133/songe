@@ -707,3 +707,26 @@ def test_converter_toolkit_is_never_taken_for_the_service_installation(
     assert service.definition()[0][0] == sys.executable
     assert not any(argv[1:3] == ["-m", "pip"] for argv, kwargs in calls)
     assert "failed" not in (message or "") + capsys.readouterr().out
+
+
+def test_catch_up_retries_when_failed_at_is_in_the_future(tmp_path):
+    root, config, service, calls, run = installed(
+        tmp_path, Systemd, ".service", private=False, version=__version__
+    )
+    (root / upgrade.PENDING).write_text(
+        json.dumps(
+            {
+                "version": __version__,
+                "failed_at": upgrade.time.time() + 3600,
+                "notice": "old error",
+            }
+        ),
+        encoding="utf-8",
+    )
+    replies = iter([state("0.1.0a1", instance="old"), state()])
+    message = upgrade.catch_up(
+        root, config, service=service, run=run, read_state=lambda: next(replies)
+    )
+    assert message is None
+    assert calls, "future failed_at from clock rollback must not suppress upgrade"
+    assert not (root / upgrade.PENDING).exists()

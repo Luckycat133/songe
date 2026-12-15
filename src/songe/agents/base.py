@@ -25,11 +25,14 @@ class JSONCodec:
         # Never rewrite JSONC as JSON or silently discard an unparseable
         # config; an empty file or one with a BOM is left alone too.
         try:
-            return json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
         except UnicodeDecodeError:
             raise NotEditable("it is not UTF-8") from None
         except json.JSONDecodeError:
             raise NotEditable("it has comments or trailing commas") from None
+        if not isinstance(data, dict):
+            raise NotEditable("it is not a JSON object")
+        return data
 
     def dump(self, data):
         return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()

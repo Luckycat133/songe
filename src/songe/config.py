@@ -15,6 +15,16 @@ def data_dir(root=None) -> Path:
     return platform_data_dir(root)
 
 
+# Defaults before config_schema 7. A saved config (every field is written)
+# or a model's saved settings holding these follows the new defaults.
+OLD_DEFAULTS_7 = {
+    "learning_rate": 5e-6,
+    "response_tokens": 128,
+    "hindsight_tokens": 512,
+    "practice_per_signal": 3,
+}
+
+
 @dataclass
 class Config:
     exposed_models: list[str] = field(default_factory=list)
@@ -42,16 +52,19 @@ class Config:
     # Context each model is actually served with, by public name, as reported
     # by the model server (LM Studio's per-model setting). Agents follow it.
     served_contexts: dict = field(default_factory=dict)
-    rank: int = 64  # OPSD: LoRA rank 64, alpha 128, lr 5e-6
+    rank: int = 64  # OPSD: LoRA rank 64, alpha 128
     lora_scale: float = 2.0  # alpha / rank (OPSD: 128 / 64)
     # What a cycle trains on (docs/CONTRACTS.md, Learning cycle). "dreams":
     # read sessions into signals, write practice scenes, train on those; real
     # conversations never enter training. "hindsight": train on real steps.
     learning: str = "dreams"
     # Practice scenes written per signal. Variants differ (sampled, and told
-    # to differ), so one lesson is practised in more than one situation; the
-    # research run used 3, and about a quarter of scenes pass every check.
-    practice_per_signal: int = 3
+    # to differ), so one lesson is practised in more than one situation.
+    # About a quarter of written scenes pass every check, and the runs that
+    # moved held-out tasks had about 5 kept scenes per lesson (frontier
+    # research, 2026-11-30); 3 left most lessons with none or one. Each
+    # scene costs a few local-model calls in idle gaps, before a Dream.
+    practice_per_signal: int = 8
     # Quick Dream (quick.py): lessons in the prompt, at most this many; it
     # runs after this much quiet (not every pause) and reads the newest
     # unread conversations for at most this long, leaving the rest to Deep.
@@ -92,14 +105,30 @@ class Config:
     # example_noise_samples moments.
     example_margin: float = 0.0
     example_noise_samples: int = 5
-    learning_rate: float = 5e-6
+    # Measured (frontier research, Qwen3.8-27B, 2026-11-26/12-02): at OPSD's
+    # 5e-6, 1 or 3 passes left held-out tasks where they were (16 of 108);
+    # at 6e-5 with 4 passes they moved (19, then 25-27 after a second Dream).
+    learning_rate: float = 6e-5
     accumulation: int = 4  # Fixed samples per optimizer step; processed serially.
     # Backpropagation limit for C(X) + response, independent of teacher length.
     # 0 uses context_window as the policy ceiling; calibration targets real C(X).
     max_sequence: int = 0
-    config_schema: int = 6
-    response_tokens: int = 128
-    hindsight_tokens: int = 512
+    config_schema: int = 7
+    # The trained answer's window. 128 missed the action a lesson is about on
+    # 16 of 40 sampled scenes (a commit command after some text) and clipped
+    # it on 7; the measured runs used 512. Sizing reserves it in full and
+    # calibration measures it (calibration_state.policy_key).
+    response_tokens: int = 512
+    # The teacher's note. At 512 a long lesson with its reference was cut
+    # (its last message keeps half); the measured runs used 2048.
+    hindsight_tokens: int = 2048
+    # Times a Deep Dream (learning = "dreams") trains its pool of practice,
+    # new scenes and replayed ones alike, each time with a fresh answer and
+    # rehearsal keeping its share. One pass at the measured learning rate
+    # barely moved the trained habit; 4 moved held-out tasks, and 8 in one
+    # run did no better (frontier research, 2026-11-30). Hindsight cycles
+    # train once: replay across cycles plays that role there.
+    passes: int = 4
     teacher_chunk: int = 512  # Frozen forward prefill; never a context truncation.
     min_train: int = 32  # initial pool support; user policy, not a significance test
     # Separate test conversations the gate needs before it decides. The gate
@@ -115,7 +144,8 @@ class Config:
     # still too few to gate drift on.
     min_drift: int = 10
     # Most practice in one cycle: per slice under hindsight, per Dream under
-    # dreams (a Dream's plan covers all untrained practice up to this).
+    # dreams (a Dream's plan covers all untrained practice up to this). It
+    # counts scenes; a Dream trains each of them `passes` times.
     slice_limit: int = 72
     general_drift_limit: float = 0.05  # nats/token KL budget; exp(.05) likelihood ratio
     gate_confidence: float = 0.95  # two-sided paired bootstrap interval
@@ -220,6 +250,13 @@ class Config:
         # Schema 6: 2 held-out conversations was too few to decide on.
         if data.get("config_schema", 1) < 6 and data.get("min_heldout") == 2:
             data.pop("min_heldout")
+        # Schema 7 follows the measured Deep Dream runs (learning rate, answer
+        # and note windows, scenes per lesson); saved copies of the old
+        # defaults follow the new ones, explicit choices survive.
+        if data.get("config_schema", 1) < 7:
+            for key, old in OLD_DEFAULTS_7.items():
+                if data.get(key) == old:
+                    data.pop(key)
         if "config_schema" in data:
             data["config_schema"] = cls.config_schema  # migrations run once
         # The old 10-minute default is retired; saved copies of it follow the new one.
@@ -317,6 +354,7 @@ class Config:
             "example_limit",
             "example_noise_samples",
             "slice_limit",
+            "passes",
         ):
             if getattr(self, key) < 1:
                 raise ValueError(f"{key} must be positive")
@@ -400,7 +438,7 @@ TRAINING_KEYS = (
     "rank", "lora_scale", "learning_rate", "accumulation", "loss", "vocab_clip",
     "beta", "teacher_top_k", "max_sequence", "response_tokens",
     "hindsight_tokens", "teacher_chunk", "token_chunk",
-    "anchor_fraction", "replay_fraction",
+    "anchor_fraction", "replay_fraction", "passes",
     "min_heldout", "min_drift", "general_drift_limit", "gate_confidence",
     "repetition_ngram", "wake_scales",
 )

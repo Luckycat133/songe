@@ -268,7 +268,11 @@ def _preview(messages):
     for message in reversed(messages):
         content = message.get("content")
         if isinstance(content, list):
-            content = " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+            content = " ".join(
+                p["text"]
+                for p in content
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            )
         if isinstance(content, str) and content.strip():
             return " ".join(content.split())
     return ""
@@ -372,7 +376,7 @@ def complete(store, messages, *, purpose, max_tokens=1024, temperature=0.0, drea
     if not state:
         raise Unavailable(state.reason)
     settings = load(store)
-    key, _ = keys.load(store.root)
+    key = None if settings.agent else keys.load(store.root)[0]
     try:
         return _send(store, settings, key, messages, purpose=purpose, max_tokens=max_tokens,
                      temperature=temperature, dream=dream)
@@ -563,9 +567,14 @@ def update(store, changes: dict) -> tuple[CloudSettings, ProbeResult | None]:
         if not isinstance(new_key, str) or not new_key.strip():
             raise ValueError("api_key: the key, as text")
         new_key = new_key.strip()
-    connection_changed = new_key is not None or any(
+    target_changed = any(
         getattr(candidate, k) != getattr(current, k) for k in CONNECTION
     )
+    connection_changed = new_key is not None or target_changed
+    if target_changed:
+        # Pricing and context learned for the old provider/model must not
+        # carry into the probe or saved settings for the new target.
+        candidate.context_window, candidate.pricing = 0, {}
     result = None
     if candidate.enabled and (not current.enabled or connection_changed):
         if not accepted(candidate):
@@ -603,7 +612,7 @@ def update(store, changes: dict) -> tuple[CloudSettings, ProbeResult | None]:
 def test(store) -> ProbeResult:
     """The Test button: probe the saved settings and keep the result."""
     settings = load(store)
-    key, _ = keys.load(store.root)
+    key = None if settings.agent else keys.load(store.root)[0]
     result = probe(store, settings, key)
     current = load(store)
     current.last_test = {"ok": result.ok, "message": result.message, "at": time.time()}
@@ -622,7 +631,7 @@ def forget_key(store) -> None:
     keys.delete(store.root)
     current = load(store)
     current.key_store, current.key_tail = "", ""
-    if current.enabled:
+    if current.enabled and not current.agent:
         current.enabled, current.off_reason = False, "the API key was removed"
     save(store, current)
 

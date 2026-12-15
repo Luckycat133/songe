@@ -307,6 +307,8 @@
     "outcome": "tool feedback"
   },
   "dream_stopped": {
+    "nothing_new": "Nothing new to learn tonight",
+    "turned_down": "Nothing new to practise since the last Dream was turned down · talk to your agent, then dream again",
     "practice": "Deep Dream stopped in practice · the model kept failing to answer",
     "reading": "Deep Dream stopped while reading · {detail}",
     "training": "Deep Dream stopped before training · {detail}",
@@ -472,6 +474,7 @@
     "stopped": "At step {step} of {total} · resumes here"
   },
   "train_samples": "{steps} · {practice} practice + {rehearsal} rehearsal",
+  "train_passes": " · {passes} passes",
   "loss_line": "loss {first} → {last} over {steps}",
   "loss_label": "Training loss by step",
   "chip_reworded": "reworded",

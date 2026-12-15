@@ -55,7 +55,8 @@ class Pi(Agent):
 
     @staticmethod
     def folder(home):
-        return Path(os.environ.get("PI_CODING_AGENT_DIR", str(home / ".pi/agent")))
+        value = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+        return Path(value) if value else home / ".pi/agent"
 
     def files(self, home):
         folder = self.folder(home)

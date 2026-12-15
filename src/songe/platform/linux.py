@@ -31,13 +31,17 @@ def pressure(
     """PSI is relative to this instance's recent median (not machine-size rules).
 
     Relative doubling marks warning. Critical needs four times the median and
-    at least critical_psi: a small median makes any small stall a quadrupling.
-    Available RAM at zero is always critical. A zero PSI history is
-    bootstrapped by its first sample.
+    at least critical_psi. When the working set could double into available
+    RAM, raise that floor by the same ratio: reclaiming clean file cache can
+    stall a loader while most of its RAM remains available. Severe stalls
+    still count as critical. Available RAM at zero is always critical.
     """
     if total <= 0 or available <= 0:
         return "critical"
-    if psi >= critical_psi and (baseline <= 0 or psi >= baseline * critical_ratio):
+    floor = critical_psi * (
+        critical_ratio if available > total - available else 1
+    )
+    if psi >= floor and (baseline <= 0 or psi >= baseline * critical_ratio):
         return "critical"
     if baseline > 0 and psi >= baseline * warn_ratio:
         return "warn"

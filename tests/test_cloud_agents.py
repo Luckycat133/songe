@@ -435,3 +435,27 @@ def test_a_remembered_path_that_disappears_is_looked_for_again(store, fakes, mon
     settings.agent_path = str(tmp_path / "gone" / "claude")
     cloud.save(store, settings)
     assert cloud.complete(store, [{"role": "user", "content": "x"}], purpose="judge").text
+
+
+def test_complete_handles_null_text_parts_in_preview_and_flatten(store, fakes):
+    turn_on(store)
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": None}, {"type": "text", "text": "hello"}]}
+    ]
+    reply = cloud.complete(store, messages, purpose="judge")
+    assert reply.text
+    rows = ledger.calls(store)
+    assert rows and rows[-1]["preview"] == "hello"
+
+
+def test_codex_keeps_completed_answer_on_nonzero_exit_but_rejects_late_turn_failed(tmp_path):
+    answer = tmp_path / "answer.txt"
+    answer.write_text("completed answer", encoding="utf-8")
+    completed_line = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 3}})
+
+    reply = agents._codex(completed_line, "", 1, answer)
+    assert reply.text == "completed answer"
+
+    failed_after = completed_line + "\n" + json.dumps({"type": "turn.failed", "message": "aborted late"})
+    with pytest.raises(agents.CloudError, match="aborted late"):
+        agents._codex(failed_after, "", 0, answer)

@@ -182,7 +182,7 @@ def learned_sessions(store, now=None):
     "Oldest" is the session's newest request: the one used longest ago goes
     first."""
     from .models import registry
-    from .practice.pool import EXTRA_HELD_OUT, held_out
+    from .practice.pool import held_out, split_sets
     from .practice.store import LESSON_TYPES, cluster_of
     from .reading import timeline
     from .reading.store import signals
@@ -240,7 +240,7 @@ def learned_sessions(store, now=None):
         trained = set(learner.get("trained_signals") or []) | set(
             learner.get("absorbed_signals") or []
         )
-        extra = set(learner.get(EXTRA_HELD_OUT) or [])
+        extra, released = split_sets(learner)
         cluster = cluster_of(learner)
         open_sessions = set()
         for s in signals(learner, types=("success",)):
@@ -252,7 +252,7 @@ def learned_sessions(store, now=None):
             members = cluster.get(s["id"], [s["id"]])
             written = any(m in practised for m in members)
             finished = written and (
-                held_out(s["id"], extra) or not any(m in kept for m in members)
+                held_out(s["id"], extra, released) or not any(m in kept for m in members)
             )
             if not finished:
                 open_sessions.add(s.get("session"))

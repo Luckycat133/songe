@@ -115,12 +115,14 @@ def test_default_calibration_compact_hf_template_and_partial_retry(
     with pytest.raises(RuntimeError, match="child failed"):
         calibrate.calibrate(config, tmp_path, (256,))
     assert Store(tmp_path).get("calibration")["rows"]
-    assert Config.load(tmp_path).response_tokens == 128
+    assert Config.load(tmp_path).response_tokens == Config().response_tokens
     rows = calibrate.calibrate(config, tmp_path, (256,))
     assert rows[0]["sequence"] < 128
     saved = Config.load(tmp_path)
-    assert saved.calibration_available and saved.response_tokens == 128
-    assert saved.max_sequence == saved.context_window and 128 in calls
+    assert saved.calibration_available and saved.response_tokens == Config().response_tokens
+    # The longest answer a 256-token probe holds beside its prompt (250 of
+    # the 512-token window) is measured; training waits for a longer probe.
+    assert saved.max_sequence == saved.context_window and max(calls) == 250
     saved.validate()
 
 

@@ -351,7 +351,7 @@ def test_a_plain_scene_is_kept_when_its_note_changes_the_answer(store, monkeypat
     judged = [p for p, name in zip(writer.prompts, writer.asked, strict=True) if name == "changes"]
     assert len(judged) == 6 and all("I use uv, not pip." in p for p in judged)
     # Asked what the feedback asks, not which answer is the better one.
-    assert all("Judge only that, not which answer is longer" in p for p in judged)
+    assert all("Judge each answer independently" in p for p in judged)
     assert "Answer A:\npip install it" in judged[0] and "Answer A:\nuv add it" in judged[1]
 
 

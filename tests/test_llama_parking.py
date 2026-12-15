@@ -94,3 +94,30 @@ async def test_parking_waits_past_grace_after_forced_stop(tmp_path, monkeypatch)
     ]
     assert server.finished.is_set()
     assert server.process is None and server.watcher is None
+
+
+async def test_stopping_owned_vllm_waits_for_its_engine_on_linux(tmp_path, monkeypatch):
+    """Songe's own vLLM holds the GPU in its EngineCore child, which can
+    outlive `vllm serve`. Live (A100): restarting serving right after a stop
+    read "VRAM available 15.67 GB of 80 GB". Stopping waits for it."""
+    config = Config(upstream="vllm")
+    server = supervisor.VLLMServer(config, tmp_path)
+    server.platform = SimpleNamespace(name="linux")
+    server.process = SimpleNamespace(pid=123, returncode=None, wait=AsyncMock())
+    engine = object()
+    waited = []
+
+    def wait_procs(processes, timeout=None):
+        waited.append(processes)
+        return processes, []
+
+    monkeypatch.setattr(
+        psutil, "Process", lambda pid: SimpleNamespace(children=lambda *, recursive: [engine])
+    )
+    monkeypatch.setattr(psutil, "wait_procs", wait_procs)
+    monkeypatch.setattr(supervisor, "terminate", lambda process: None)
+
+    await server.stop()
+
+    assert waited == [[engine]]
+    assert server.process is None

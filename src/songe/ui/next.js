@@ -674,6 +674,7 @@ function stageDetail(c, s) {
     case 'read': return p ? `${countOf(p.done, p.total, 'conversations')} · ${plural(c.read.signals.total, 'signals')}` : '';
     case 'practice': return c.practice.written ? fill(W.did.kept, {kept: c.practice.kept, scenes: plural(c.practice.written, 'scenes')}) : '';
     case 'train': return s.state === 'done' ? fill(W.train_samples, {steps: plural(c.train.total, 'steps'), practice: c.train.samples.practice, rehearsal: c.train.samples.rehearsal})
+        + (c.train.samples.passes > 1 ? fill(W.train_passes, {passes: c.train.samples.passes}) : '')
       // Step 0 is a real position (the first step is running), not "nothing".
       : s.state !== 'ahead' && c.train.total ? meta(fill(W.step_of, {step: c.train.step || 0, total: c.train.total}), s.state === 'now' && s.eta_seconds != null && left(s.eta_seconds)) : '';
     case 'check': return p?.done ? countOf(p.done, p.total, p.unit || 'checks') : '';

@@ -27,7 +27,7 @@ import json
 import time
 
 from . import lessons, quick
-from .practice.pool import EXTRA_HELD_OUT, EXTRA_HELD_OUT_SCENES
+from .practice.pool import EXTRA_HELD_OUT, EXTRA_HELD_OUT_SCENES, release_only_lesson
 from .reading import store as reading
 
 FROM = "inherited_from"
@@ -184,6 +184,13 @@ def import_lessons(store):
     store.set(reading.SAME, same)
     store.set(EXTRA_HELD_OUT, sorted(extra))
     store.set(EXTRA_HELD_OUT_SCENES, sorted(extra_scenes))
+    # Copied rows bypass practice.store.save: an imported only lesson trains
+    # here too, rather than sit held out whole with nothing to train.
+    with store.connect() as db:
+        practised = sorted({sig for (sig,) in db.execute(
+            "SELECT DISTINCT signal_id FROM practice WHERE model_id=? AND kept=1", (store.model_id,))})
+    for sig in practised:
+        release_only_lesson(store, sig)
     store.set(HISTORY, history)
     return {"lessons": total, "models": names}
 

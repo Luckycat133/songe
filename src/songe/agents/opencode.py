@@ -8,6 +8,11 @@ from ..models.names import exposed
 from .base import JSON, Agent, NotEditable
 
 
+def _env_dir(var, fallback):
+    value = os.environ.get(var, "").strip()
+    return Path(value) if value else fallback
+
+
 def context_for(config, model):
     """The context the model server really serves this model with."""
     return int(
@@ -128,7 +133,7 @@ class OpenCode(Agent):
 
     @staticmethod
     def folder(home):
-        return Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config"))) / "opencode"
+        return _env_dir("XDG_CONFIG_HOME", home / ".config") / "opencode"
 
     def files(self, home):
         folder = self.folder(home)
@@ -166,10 +171,7 @@ class OpenCode(Agent):
 
     def binding(self, home):
         path = self.folder(home) / "opencode.json"
-        state = (
-            Path(os.environ.get("XDG_STATE_HOME", str(home / ".local/state")))
-            / "opencode/model.json"
-        )
+        state = _env_dir("XDG_STATE_HOME", home / ".local/state") / "opencode/model.json"
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):

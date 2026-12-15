@@ -44,6 +44,24 @@ def provision_endpoint(config):
     config.server_owned = True
 
 
+def llama_cpp_server(command):
+    """llama-server, or llama.cpp's single `llama` binary running `llama serve`
+    (alias `server`), which is all its own installer puts on PATH."""
+    name = Path(command[0]).name.lower() if command else ""
+    return name in {"llama-server", "llama-server.exe"} or (
+        name in {"llama", "llama.exe"} and command[1:2] in (["serve"], ["server"])
+    )
+
+
+def llama_cpp_command():
+    """How to start llama.cpp's server when the user's command is unknown."""
+    if found := shutil.which("llama-server"):
+        return [found]
+    if found := shutil.which("llama"):
+        return [found, "serve"]
+    return ["llama-server"]
+
+
 def listening_server(config):
     """Identify the exact local server process, never a process by name alone."""
     import psutil
@@ -55,7 +73,7 @@ def listening_server(config):
         try:
             command = process.info["cmdline"] or []
             allowed = bool(command) and (
-                Path(command[0]).name.lower() in {"llama-server", "llama-server.exe"}
+                llama_cpp_server(command)
                 if config.upstream == "llamacpp"
                 else ("mlx_lm" in command or "mlx_lm.server" in command)
                 if config.upstream == "mlx"
@@ -116,6 +134,12 @@ class LlamaServer:
             else 0
         )
 
+    def waits_for_descendants(self):
+        """Whether stopping waits for the server's own children as well as
+        the group leader: they can still hold the model's memory after the
+        leader has exited."""
+        return self.platform.name == "darwin" and self.config.upstream == "llamacpp"
+
     async def stop(self):
         if self.process is None:
             return
@@ -125,7 +149,7 @@ class LlamaServer:
             process = self.process
             grace = self.config.guard_grace_seconds
             children = []
-            if self.platform.name == "darwin" and self.config.upstream == "llamacpp":
+            if self.waits_for_descendants():
                 with contextlib.suppress(psutil.NoSuchProcess):
                     children = psutil.Process(process.pid).children(recursive=True)
 
@@ -167,15 +191,19 @@ class LlamaServer:
             raise RuntimeError(
                 "The upstream port belongs to a user process. Stop it or select a separate endpoint before Songe starts its own server"
             )
-        command = self.config.server_command or [
-            shutil.which("llama-server") or "llama-server"
-        ]
+        command = self.config.server_command or llama_cpp_command()
         # Retain the user's runtime arguments, replacing the binding and LoRA
         # slots that this supervisor owns. No shell or arbitrary code executes.
         argv, index = [command[0]], 1
+        # -hf names the user's model by repo; Songe's --model must win.
         options = {
             "-m",
             "--model",
+            "-hf",
+            "-hfr",
+            "--hf-repo",
+            "-hff",
+            "--hf-file",
             "--alias",
             "-a",
             "--host",
@@ -271,6 +299,13 @@ class LlamaServer:
 
 class VLLMServer(LlamaServer):
     """Enable local LoRA updates on Songe's own vLLM server."""
+
+    def waits_for_descendants(self):
+        # The wrapper waits only for `vllm serve`; the GPU is held by its
+        # EngineCore child, which can outlive it while it tears down. Admitting
+        # the next start (or a Dream) before it is gone reads the card as full
+        # (live, A100: "VRAM available 15.67 GB of 80 GB" restarting serving).
+        return True
 
     async def restart(self, version):
         await self.stop()

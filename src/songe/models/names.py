@@ -8,10 +8,10 @@ from ..steps import digest
 def public_name(model):
     if model.startswith("songe/"):
         return model
-    last = model.rsplit("/", 1)[-1]
+    parts = re.split(r"[\\/]", model.rstrip("/\\"))
+    last = parts[-1]
     # A Hugging Face cache path ends in .../models--Org--Name/snapshots/<commit>:
     # its last part is a commit hash, the model's name is two parts up.
-    parts = re.split(r"[\\/]", model.rstrip("/\\"))
     if (
         len(parts) >= 3
         and parts[-2] == "snapshots"

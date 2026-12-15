@@ -64,7 +64,7 @@ To isolate every test or manual experiment, use `songe --data-dir /explicit/path
 
 ## Learning controls
 
-The TOML config exposes LoRA rank (default 64), learning rate, gradient accumulation, sequence and response budgets, selection counts, minimum data sizes, drift threshold, the loss (`forward_kl` by default, `reverse_kl`, or generalized JSD with `loss = "jsd"` and `beta`), and optional teacher top-k with an aggregate tail probability. Calibration must succeed before training; no unmeasured throughput estimates are substituted. Do not mutate the original model folder after initialization: weights and tokenizer define the base for every cycle.
+The TOML config exposes LoRA rank (default 64), learning rate (default 6e-5), passes over a Deep Dream's scenes (`passes`, default 4), gradient accumulation, sequence and response budgets, selection counts, minimum data sizes, drift threshold, the loss (`forward_kl` by default, `reverse_kl`, or generalized JSD with `loss = "jsd"` and `beta`), and optional teacher top-k with an aggregate tail probability. Calibration must succeed before training; no unmeasured throughput estimates are substituted. Do not mutate the original model folder after initialization: weights and tokenizer define the base for every cycle.
 
 New conversations wait unassigned; once there is enough data, about 20% of them (at least `min_heldout`) are held out, drawn across the kinds of feedback present, and a settled split never changes. Branches keep the root split. Histories that cannot be linked after compaction are excluded rather than risk split leakage. Multimodal exchanges remain proxy-compatible but are excluded from text-only training. Hindsight is token-bounded; student and teacher retain identical context and tools. Short or malformed examples are skipped.
 
@@ -129,8 +129,9 @@ Old calibration data is upgraded in an idle guarded child.
 If the smallest useful measured configuration does not fit, the status explains
 RAM, device memory and the margin. Conversion and serving retain live guards.
 Cycles have no daily duration or calibrated step/scoring cap. Scoring covers
-all new, unscored training experience. Training makes one pass over the selected
-new pool plus deterministic old-data replay and finite anchor rehearsal, then
+all new, unscored training experience. Training makes one pass (a Deep Dream: `passes`,
+default 4) over the selected new pool plus deterministic old-data replay and
+finite anchor rehearsal, then
 runs the held-out gate, scale selection and swap. Without new learnable data it
 waits; completed rejected rebuilds also wait for new evidence or a changed
 request. Calibration records optimizer/score costs for slice planning and ETA

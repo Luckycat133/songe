@@ -812,6 +812,173 @@ def test_a_model_that_refuses_max_tokens_or_temperature_is_asked_again(monkeypat
     assert "max_completion_tokens" in seen[-1] and "temperature" not in seen[-1]
 
 
+def test_http_200_error_envelope_without_choices_reports_provider_error(store, provider, monkeypatch):
+    """OpenRouter and compatible gateways can return HTTP 200 with an error object and no choices."""
+    turn_on(store)
+    monkeypatch.setattr(
+        client,
+        "TRANSPORT",
+        httpx.MockTransport(
+            lambda r: httpx.Response(200, json={"error": {"message": "upstream overloaded", "code": 503}})
+        ),
+    )
+    with pytest.raises(cloud.Unavailable) as caught:
+        cloud.complete(store, [{"role": "user", "content": "x"}], purpose="note")
+    assert caught.value.reason == "OpenRouter: upstream overloaded"
+    assert ledger.calls(store)[-1]["error"] == "OpenRouter: upstream overloaded"
+
+
+def test_malformed_choice_message_or_usage_stays_within_cloud_error(monkeypatch):
+    """Unexpected JSON shapes in HTTP 200 replies must raise CloudError or degrade safely."""
+    for payload in (
+        [],
+        {"choices": []},
+        {"choices": [None]},
+        {"choices": ["bad"]},
+    ):
+        monkeypatch.setattr(
+            client, "TRANSPORT", httpx.MockTransport(lambda r, body=payload: httpx.Response(200, json=body))
+        )
+        with pytest.raises(client.CloudError, match="couldn't read"):
+            client.chat(
+                provider="openrouter",
+                provider_name="OpenRouter",
+                url="https://openrouter.ai/api/v1",
+                key="k",
+                model="m",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=16,
+            )
+
+    monkeypatch.setattr(
+        client,
+        "TRANSPORT",
+        httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": [
+                                    {"type": "text", "text": "ok"},
+                                    {"type": "image_url", "text": None},
+                                ]
+                            }
+                        }
+                    ],
+                    "usage": ["unexpected"],
+                },
+            )
+        ),
+    )
+    reply = client.chat(
+        provider="openrouter",
+        provider_name="OpenRouter",
+        url="https://openrouter.ai/api/v1",
+        key="k",
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+    )
+    assert reply.text == "ok" and reply.cost_usd is None and reply.cost_source == "unknown"
+
+    monkeypatch.setattr(
+        client,
+        "TRANSPORT",
+        httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": "not-a-dict"}],
+                    "usage": {"prompt_tokens": True, "completion_tokens": "bad"},
+                },
+            )
+        ),
+    )
+    reply = client.chat(
+        provider="custom",
+        provider_name="custom",
+        url="https://llm.example.com/v1",
+        key="k",
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        pricing={"prompt": 1e-6, "completion": 2e-6},
+    )
+    assert reply.text == "" and reply.prompt_tokens is None and reply.completion_tokens is None
+    assert reply.cost_usd is None and reply.cost_source == "unknown"
+
+
+def test_nonfinite_or_negative_provider_cost_does_not_bypass_budget(store, provider, monkeypatch):
+    """NaN, Infinity, or negative provider costs must never poison ledger totals or remaining budget."""
+    import math
+
+    turn_on(store, budget_usd=0.5)
+    before = cloud.remaining(store)
+    for bad_cost in ("NaN", "Infinity", "-1"):
+        monkeypatch.setattr(
+            client,
+            "TRANSPORT",
+            httpx.MockTransport(
+                lambda r, c=bad_cost: httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "ok"}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": c},
+                    },
+                )
+            ),
+        )
+        reply = cloud.complete(store, [{"role": "user", "content": "x"}], purpose="note")
+        assert reply.cost_source == "pricing"
+        assert math.isfinite(reply.cost_usd) and reply.cost_usd > 0
+    after = cloud.remaining(store)
+    assert math.isfinite(after) and after < before
+
+
+def test_model_info_handles_negative_prices_decimal_context_and_non_dict_fields(monkeypatch):
+    """OpenRouter dynamic-price sentinels (-1), decimal context strings, and malformed fields stay safe."""
+    models_payload = {
+        "data": [
+            {
+                "id": "openrouter/auto",
+                "context_length": "128000.0",
+                "pricing": {"prompt": "-1", "completion": "-1"},
+                "top_provider": "none",
+            },
+            {
+                "id": "custom/fallback",
+                "context_length": "NaN",
+                "context_window": 32768,
+                "pricing": "free",
+            },
+            {
+                "id": "openrouter/free",
+                "context_length": 64000,
+                "pricing": {"prompt": "0", "completion": "0"},
+            },
+        ]
+    }
+    monkeypatch.setattr(
+        client,
+        "TRANSPORT",
+        httpx.MockTransport(lambda r: httpx.Response(200, json=models_payload)),
+    )
+    auto = client.model_info(
+        provider="openrouter", url="https://openrouter.ai/api/v1", key=None, model="openrouter/auto"
+    )
+    assert auto == {"found": True, "context_window": 128000, "pricing": {}}
+    fallback = client.model_info(
+        provider="openrouter", url="https://openrouter.ai/api/v1", key=None, model="custom/fallback"
+    )
+    assert fallback == {"found": True, "context_window": 32768, "pricing": {}}
+    free = client.model_info(
+        provider="openrouter", url="https://openrouter.ai/api/v1", key=None, model="openrouter/free"
+    )
+    assert free == {"found": True, "context_window": 64000, "pricing": {"prompt": 0.0, "completion": 0.0}}
+
+
 def test_a_night_key_for_a_clock_near_zero():
     """Windows' localtime refuses negative times; tests run with a fake clock."""
     from songe.cloud.ledger import night_key

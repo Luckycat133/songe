@@ -136,6 +136,12 @@ class Backend:
     def _text_model(self):
         return getattr(self.model, "language_model", self.model)
 
+    def _hidden_model(self):
+        inner = self._text_model().model
+        if not callable(inner) and callable(getattr(inner, "language_model", None)):
+            return inner.language_model
+        return inner
+
     def prefix_state(self, ids):
         """Read ids with no gradient, in chunks; keep only the model state.
 
@@ -153,7 +159,7 @@ class Backend:
         try:
             for start in range(0, len(ids), self.config.teacher_chunk):
                 self.check()
-                self._text_model().model(
+                self._hidden_model()(
                     self.mx.array([ids[start : start + self.config.teacher_chunk]]),
                     cache=cache,
                 )
@@ -201,7 +207,7 @@ class Backend:
         return out
 
     def hidden(self, ids):
-        return self._text_model().model(self.mx.array([ids]))
+        return self._hidden_model()(self.mx.array([ids]))
 
     def teacher_hidden(self, prompt, y, teacher=None):
         """Frozen, cached prefill; keep hidden states only for response positions.
@@ -222,7 +228,7 @@ class Backend:
             for start in range(0, len(ids), self.config.teacher_chunk):
                 self.check()
                 end = min(len(ids), start + self.config.teacher_chunk)
-                hidden = self._text_model().model(
+                hidden = self._hidden_model()(
                     mx.array([ids[start:end]]), cache=cache
                 )
                 mx.eval(hidden, [c.state for c in cache])
@@ -240,14 +246,15 @@ class Backend:
 
     def head(self, hidden):
         model = self._text_model()
+        text_args = getattr(model.args, "text", model.args)
         # All supported families use a tied embedding or an explicit lm_head.
         tied = getattr(
             model,
             "tie_word_embeddings",
-            getattr(model.args, "tie_word_embeddings", not hasattr(model, "lm_head")),
+            getattr(text_args, "tie_word_embeddings", not hasattr(model, "lm_head")),
         )
         logits = (
-            model.model.embed_tokens.as_linear(hidden)
+            self._hidden_model().embed_tokens.as_linear(hidden)
             if tied
             else model.lm_head(hidden)
         )
@@ -488,13 +495,29 @@ class Backend:
         # Hindsight steps learn from this cycle's teacher; general anchors keep
         # the original base as teacher, with no hindsight.
         teacher_context = self.teacher() if step.get("hindsight") else self.base()
-        teacher_h = self.teacher_hidden(teacher_prompt, y, teacher_context)
-        with self.base():
-            teacher_logits = [
-                mx.stop_gradient(self.head(teacher_h[:, s:e])) for s, e in spans
-            ]
-            mx.eval(teacher_logits)
-        del teacher_h
+        teacher_h = mx.stop_gradient(self.teacher_hidden(teacher_prompt, y, teacher_context))
+        # When the output head has no LoRA adapters (the standard case), keep
+        # only compact teacher hidden states (~1-2 MB) and compute teacher
+        # logits chunk-by-chunk inside checkpointed head_divergence rather than
+        # holding full (response_tokens x vocab_size) float32 logits (~380 MB).
+        text_model = self._text_model()
+        head_modules = (
+            getattr(text_model, "lm_head", None),
+            getattr(getattr(text_model, "model", None), "embed_tokens", None),
+            getattr(
+                getattr(getattr(text_model, "model", None), "language_model", None),
+                "embed_tokens",
+                None,
+            ),
+        )
+        stream_teacher = not any(m is not None and hasattr(m, "lora_a") for m in head_modules)
+        if not stream_teacher:
+            with self.base():
+                teacher_logits = [
+                    mx.stop_gradient(self.head(teacher_h[:, s:e])) for s, e in spans
+                ]
+                mx.eval(teacher_logits)
+            del teacher_h
         self.check()
 
         split = min(
@@ -507,12 +530,17 @@ class Backend:
         def hidden():
             ids = mx.array([tail + y[:-1]])
             cache = self.frozen(state) if state is not None else None
-            return self._text_model().model(ids, cache=cache)[:, positions]
+            return self._hidden_model()(ids, cache=cache)[:, positions]
 
-        def head_divergence(hidden, teacher):
+        def head_divergence(hidden_chunk, teacher_chunk):
+            teacher = (
+                mx.stop_gradient(self.head(teacher_chunk))
+                if stream_teacher
+                else teacher_chunk
+            )
             return divergence(
                 mx,
-                self.head(hidden),
+                self.head(hidden_chunk),
                 teacher,
                 config.loss,
                 config.beta,
@@ -525,10 +553,16 @@ class Backend:
         def loss_fn(model):
             states = hidden()
             total = 0.0
-            for (s, e), teacher in zip(spans, teacher_logits, strict=True):
-                total = total + checkpointed(states[:, s:e], teacher) * (
-                    (e - s) / len(y)
-                )
+            if stream_teacher:
+                for s, e in spans:
+                    total = total + checkpointed(states[:, s:e], teacher_h[:, s:e]) * (
+                        (e - s) / len(y)
+                    )
+            else:
+                for (s, e), teacher in zip(spans, teacher_logits, strict=True):
+                    total = total + checkpointed(states[:, s:e], teacher) * (
+                        (e - s) / len(y)
+                    )
             return total
 
         # Recurrent architectures select differentiable operations only in

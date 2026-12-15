@@ -317,3 +317,136 @@ async def test_older_vllm_refusing_max_tokens_is_asked_for_what_the_prompt_leave
         # A prompt longer than the window is still given up.
         assert (await reader.ask(f"a long session ({wording})", {"type": "object"}, "review")).get("gave_up")
         await reader.close()
+
+
+async def test_a_server_that_refuses_reasoning_effort_is_asked_without_it(store):
+    """Qwen4's Jinja template raises on reasoning_effort='none' (supported:
+    xhigh, high, low, off), which MLX-VLM surfaces as HTTP 500. Reader learns
+    to drop reasoning_effort for that (url, model) while keeping
+    chat_template_kwargs.enable_thinking=False."""
+    sent = []
+
+    def server(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(500, json={
+                "detail": "An unexpected error occurred: Unexpected reasoning effort none. "
+                          "Supported efforts are xhigh, high, low and off."
+            })
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"messages": ["hi"]})}}],
+            "usage": {"completion_tokens": 6},
+        })
+
+    reading_client.NO_REASONING_EFFORT.clear()
+    try:
+        transport = httpx.MockTransport(server)
+        reader = reading_client.Reader(store, "http://qwen4/v1", "qwen4", server="mlx",
+                                       client=httpx.AsyncClient(transport=transport))
+        answer = await reader.ask("write variants", {"type": "object"}, "dream")
+        assert answer == {"messages": ["hi"]}
+        assert ["reasoning_effort" in b for b in sent] == [True, False]
+        assert sent[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+        # reply(think=False) also remembers the refusal and omits reasoning_effort.
+        reply = await reader.reply([{"role": "user", "content": "hello"}], max_tokens=32, think=False)
+        assert reply["finished"] and "reasoning_effort" not in sent[-1]
+        await reader.close()
+        # A later Reader for the same (url, model) omits reasoning_effort up front.
+        again = reading_client.Reader(store, "http://qwen4/v1", "qwen4", server="mlx",
+                                      client=httpx.AsyncClient(transport=transport))
+        await again.ask("another question", {"type": "object"}, "dream")
+        assert "reasoning_effort" not in sent[-1]
+        await again.close()
+        # Unrelated HTTP 500s still raise without being swallowed.
+        import pytest
+        def broken(request):
+            return httpx.Response(500, json={"detail": "CUDA out of memory"})
+        failing = reading_client.Reader(store, "http://broken/v1", "m", server="mlx",
+                                        client=httpx.AsyncClient(transport=httpx.MockTransport(broken)))
+        with pytest.raises(httpx.HTTPStatusError):
+            await failing.ask("will fail", {"type": "object"}, "dream")
+        assert ("http://broken/v1", "m") not in reading_client.NO_REASONING_EFFORT
+        await failing.close()
+    finally:
+        reading_client.NO_REASONING_EFFORT.clear()
+
+
+
+async def test_reply_through_send_still_caps_to_the_window_and_strips_refused_switches(store):
+    """reply() goes through send(), so the window cap and the remembered
+    refusals apply there too, not only to the reader's own questions:
+    a known window lowers the reply's token cap up front, a refusal
+    naming a smaller window lowers it on the retry, and a server that
+    refused the thinking budget never gets that field from fitted()."""
+    sent = []
+
+    def ok(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": "hi"}}],
+            "usage": {"completion_tokens": 2},
+        })
+
+    primed = ("http://small-window/v1", "small")
+    reading_client.NO_REASONING_EFFORT.add(primed)
+    reading_client.NO_BUDGET.add(primed)
+    reading_client.WINDOW[primed] = 64
+    try:
+        reader = reading_client.Reader(
+            store, primed[0], primed[1], server="vllm",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(ok)),
+        )
+        reply = await reader.reply(
+            [{"role": "user", "content": "hello"}], max_tokens=4096, think=False
+        )
+        assert reply["finished"]
+        assert sent[-1]["max_tokens"] == 64
+        assert "reasoning_effort" not in sent[-1]
+        assert "thinking_token_budget" not in sent[-1]
+        assert sent[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+        # fitted() is the step send() runs first: the budget field a
+        # reader question carries is stripped once refused, here too.
+        fitted = reader.fitted({"thinking_token_budget": 1024, "max_tokens": 8})
+        assert "thinking_token_budget" not in fitted
+        await reader.close()
+
+        # A window first named by refusing a reply lowers the retry.
+        def over_window(request):
+            body = json.loads(request.content)
+            sent.append(body)
+            if "reasoning_effort" in body:
+                return httpx.Response(500, json={
+                    "detail": "Unexpected reasoning effort none. "
+                              "Supported efforts are xhigh, high, low and off."
+                })
+            if body["max_tokens"] > 64:
+                return httpx.Response(400, json={"error": {"message": (
+                    "max_tokens=4096 cannot be greater than max_model_len=64")}})
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "hi"}}],
+                "usage": {"completion_tokens": 2},
+            })
+
+        sent.clear()
+        reader = reading_client.Reader(
+            store, "http://reply-window/v1", "small", server="mlx",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(over_window)),
+        )
+        reply = await reader.reply(
+            [{"role": "user", "content": "hello"}], max_tokens=4096, think=False
+        )
+        assert reply["finished"]
+        # First refused for the reasoning switch, then for the window,
+        # then answered with no more than the window.
+        assert sent[-1]["max_tokens"] == 64
+        assert "reasoning_effort" not in sent[-1]
+        assert reading_client.WINDOW[("http://reply-window/v1", "small")] == 64
+        assert ("http://reply-window/v1", "small") in reading_client.NO_REASONING_EFFORT
+        await reader.close()
+    finally:
+        reading_client.NO_REASONING_EFFORT.discard(primed)
+        reading_client.NO_REASONING_EFFORT.discard(("http://reply-window/v1", "small"))
+        reading_client.NO_BUDGET.discard(primed)
+        reading_client.WINDOW.pop(primed, None)
+        reading_client.WINDOW.pop(("http://reply-window/v1", "small"), None)

@@ -607,14 +607,18 @@ def initialize(args, root):
             ref, config.artifact_kind, platform, root
         )
     if config.upstream in {"llamacpp", "vllm", "mlx"} and not commands:
-        from .upstream.supervisor import listening_server, provision_endpoint
+        from .upstream.supervisor import (
+            listening_server,
+            llama_cpp_command,
+            provision_endpoint,
+        )
 
         if not config.server_owned:
             server = listening_server(config) if config.upstream != "mlx" else None
             if server:
                 config.server_command = server.cmdline()
             if config.upstream == "llamacpp" and not config.server_command:
-                config.server_command = [shutil.which("llama-server") or "llama-server"]
+                config.server_command = llama_cpp_command()
             provision_endpoint(config)
     v2 = False
     if shutil.which("opencode"):
