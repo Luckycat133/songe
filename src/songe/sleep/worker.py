@@ -1496,10 +1496,15 @@ def run(
 
         def scale_destination(scale):
             suffix = ".gguf" if kind.startswith("gguf-") else ""
+            short_name = (
+                config.public_model.split("/", 1)[1]
+                if "/" in config.public_model
+                else config.public_model
+            )
             return (
                 Path(config.models_dir)
                 / config.publisher
-                / f"{config.public_model.split('/', 1)[1].replace('/', '-')}-night-{night}-scale-{scale}{suffix}"
+                / f"{short_name.replace('/', '-')}-night-{night}-scale-{scale}{suffix}"
                 if config.upstream == "lmstudio"
                 else work / f"scale-{scale}-artifact{suffix}"
             )

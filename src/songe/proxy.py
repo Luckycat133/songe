@@ -358,7 +358,7 @@ def model_catalog(config, store):
         if public in seen:
             continue
         seen.add(public)
-        row = {"id": public, "object": "model", "owned_by": "songe", "root": raw}
+        row = {"id": public, "object": "model", "owned_by": "songe"}
         registered = registry.find(store, raw)
         context = (registered["config"].get("context_window") if registered
                    else config.context_window if raw == primary else None)
@@ -609,7 +609,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                 refs = ()
                 if (
                     model == requested
-                    and requested.startswith("songe/")
+                    and not is_alias
                     and not await asyncio.to_thread(registry.find, store, requested)
                 ):
                     # A Songe name nobody registered: a model downloaded
@@ -624,7 +624,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                     except Exception:
                         logger.warning("library_lookup_failed", exc_info=True)
                         ref = None
-                    model, refs = (ref.serving_id, (ref,)) if ref else (None, ())
+                    model, refs = (ref.serving_id, (ref,)) if ref else ((None if requested.startswith("songe/") else model), ())
                     if model is None:
                         # Passed on as asked (the server answers 404), not
                         # served by the primary model's version.

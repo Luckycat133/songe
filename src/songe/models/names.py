@@ -7,7 +7,7 @@ from ..steps import digest
 
 def public_name(model):
     if model.startswith("songe/"):
-        return model
+        model = model[len("songe/"):]
     last = model.rsplit("/", 1)[-1]
     # A Hugging Face cache path ends in .../models--Org--Name/snapshots/<commit>:
     # its last part is a commit hash, the model's name is two parts up.
@@ -19,7 +19,7 @@ def public_name(model):
     ):
         last = parts[-3].split("--", 2)[-1]
     name = re.sub(r"[^a-zA-Z0-9._-]+", "-", last).strip("-")
-    return f"songe/{name or 'local'}"
+    return name or "local"
 
 
 def catalog(config, store=None):
@@ -38,7 +38,10 @@ def catalog(config, store=None):
     for model in config.exposed_models:
         # Saved names are public ones; the primary's own must not come back
         # as a second model (a serve-only install has no public_model).
-        if model not in {config.public_model, primary_alias} and model not in result.values():
+        if (
+            model not in {config.public_model, primary_alias, primary, f"songe/{primary_alias}"}
+            and model not in result.values()
+        ):
             result.setdefault(model, public_name(model))
     if primary:
         result[primary] = primary_alias

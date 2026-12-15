@@ -42,7 +42,7 @@ def test_idempotent_init_preserves_custom_name_and_backend(tmp_path, monkeypatch
         launchd_target=tmp_path / "launchd.plist",
     )
     initialize(args, root)
-    assert Config.load(root).public_model == "songe/chosen-name"
+    assert Config.load(root).public_model == "chosen-name"
     assert Config.load(root).upstream == "mlx"
     assert args.launchd_target.exists()
 
@@ -125,7 +125,7 @@ def test_training_status_shows_the_workers_values_and_their_sources(
     command = ["--data-dir", str(root), "status", "--training"]
     assert main(command) == 0
     out = capsys.readouterr().out
-    assert "Training settings · songe/second" in out
+    assert "Training settings · second" in out
     lines = [line.split() for line in out.splitlines()]
     assert ["learning_rate", "installation", json.dumps(expected.learning_rate)] in lines
     assert ["accumulation", "per-model", str(expected.accumulation)] in lines
@@ -135,9 +135,9 @@ def test_training_status_shows_the_workers_values_and_their_sources(
     )
     assert "Ignored per-model settings · vocab_clip" in out
 
-    assert main(command + ["songe/first"]) == 0
+    assert main(command + ["first"]) == 0
     out = capsys.readouterr().out
-    assert "Training settings · songe/first" in out
+    assert "Training settings · first" in out
     assert ["accumulation", "per-model", "3"] in [
         line.split() for line in out.splitlines()
     ]
@@ -878,7 +878,7 @@ def test_init_again_offers_a_model_downloaded_since(tmp_path, monkeypatch):
     assert cli.main([*argv, "--yes"]) == 0
     agents.migrate(Config.load(root), root, update_agents=False)  # as the service does
     before = exposed(Config.load(root))
-    assert sorted(before) == ["songe/chosen-latest", "songe/other-latest"]
+    assert sorted(before) == ["chosen-latest", "other-latest"]
     newer = tmp_path / "newer.gguf"
     newer.write_bytes(b"")
     found.append(ModelRef("ollama", "LFM2.5-24B:latest", "gguf", newer, "lfm2"))
@@ -887,7 +887,7 @@ def test_init_again_offers_a_model_downloaded_since(tmp_path, monkeypatch):
         agents, "proposed", lambda config, **kw: offered.append(exposed(config)) or []
     )
     assert cli.main([*argv, "--yes"]) == 0
-    assert sorted(offered[-1]) == sorted([*before, "songe/LFM2.5-24B-latest"])
+    assert sorted(offered[-1]) == sorted([*before, "LFM2.5-24B-latest"])
     assert sorted(exposed(Config.load(root))) == sorted(offered[-1])
     assert registry.find(Store(root), "LFM2.5-24B:latest")
     assert Config.load(root).base_identifier == "chosen:latest"

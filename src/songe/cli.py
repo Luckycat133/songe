@@ -570,16 +570,16 @@ def initialize(args, root):
     config.models_dir = str(folder)
     config.model_ref = asdict(ref) | {"path": str(ref.path)}
     config.base_identifier = ref.serving_id
+    from .models.names import public_name
+
     name = args.name or (
-        config.public_model.partition("/")[2]
+        config.public_model.removeprefix(f"{PROVIDER}/")
         if config.model
-        else re.sub(r"[^a-zA-Z0-9._-]+", "-", ref.serving_id.rsplit("/", 1)[-1]).strip(
-            "-"
-        )
+        else public_name(ref.serving_id)
     )
     if not re.fullmatch(r"[a-zA-Z0-9._-]+", name):
         raise ValueError("Model name: letters, digits, ., _, -")
-    config.public_model = f"{PROVIDER}/{name}"
+    config.public_model = name
     config.artifact_kind = candidate_kind(replace(config, artifact_kind=""), platform)
     # Only an earlier install's history is read before the user accepts;
     # a first init creates nothing until then (#72).

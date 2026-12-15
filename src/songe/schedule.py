@@ -3347,14 +3347,17 @@ class ModelScheduler(Scheduler):
         """A model already loaded on the server; reviewing never loads one."""
         from .models import registry
 
+        from .models.names import catalog
+
         items = await self.loaded_listing()
         if items is None:
             return self.installation_config.base_identifier or None
         ids = {r["id"] for r in registry.entries(self.installation_store)}
+        public_ids = set(catalog(self.installation_config, self.installation_store).values())
         for item in items:
             identifier = item.get("identifier")
             if item.get("type", "llm") == "llm" and (
-                identifier in ids or str(identifier).startswith("songe/")
+                identifier in ids or identifier in public_ids or str(identifier).startswith("songe/")
             ):
                 return identifier
         return None

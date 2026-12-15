@@ -408,25 +408,25 @@ def test_name_collisions_keep_distinct_models(config, store):
 
     config.exposed_models = ["first/model", "second/model"]
     config.base_identifier = "first/model"
-    config.public_model = "songe/model"
+    config.public_model = "model"
     aliases = catalog(config)
     assert len(set(aliases.values())) == 2
-    assert aliases["first/model"] == "songe/model"
+    assert aliases["first/model"] == "model"
     agents.migrate(config, store.root, update_agents=False)
     assert set(config.exposed_models) == set(aliases.values())
 
 
 def test_serve_only_install_lists_each_model_once(config):
     # Seen with Ollama when its files are not readable: init saved the public
-    # names, and the primary came back as "songe/smollm2-135m-96cda480" too.
+    # names, and the primary came back as "smollm2-135m-96cda480" too.
     from songe.models.names import catalog, exposed
 
     config.model, config.model_ref = "", {}
-    config.public_model = "songe/local"
+    config.public_model = "local"
     config.base_identifier = "smollm2:135m"
-    config.exposed_models = ["songe/smollm2-135m", "songe/qwen1.5b-latest"]
-    assert sorted(exposed(config)) == ["songe/qwen1.5b-latest", "songe/smollm2-135m"]
-    assert catalog(config)["smollm2:135m"] == "songe/smollm2-135m"
+    config.exposed_models = ["smollm2-135m", "qwen1.5b-latest"]
+    assert sorted(exposed(config)) == ["qwen1.5b-latest", "smollm2-135m"]
+    assert catalog(config)["smollm2:135m"] == "smollm2-135m"
 
 
 def test_migration_keeps_user_edited_legacy_entry(config, store, tmp_path):
@@ -463,9 +463,9 @@ async def test_secondary_public_alias_routes_without_new_learner(config, store):
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
         ) as proxy:
             listing = (await proxy.get("/v1/models")).json()["data"]
-            assert {m["id"] for m in listing} == {config.public_model, "songe/other"}
+            assert {m["id"] for m in listing} == {config.public_model, "other"}
             response = await proxy.post(
-                "/v1/chat/completions", json={"model": "songe/other", "messages": []}
+                "/v1/chat/completions", json={"model": "other", "messages": []}
             )
             assert response.status_code == 200
     assert seen == ["publisher/other"]
@@ -515,7 +515,7 @@ def test_init_loaded_alias_exposes_one_weight_name(tmp_path, monkeypatch):
     from songe.log import Store
 
     installed = Config.load(root)
-    assert installed.public_model == "songe/Qwen3.5-4B-MLX-4bit"
+    assert installed.public_model == "Qwen3.5-4B-MLX-4bit"
     assert installed.exposed_models == [installed.public_model]
     assert [m["id"] for m in registry.entries(Store(root))] == [raw.serving_id]
 
@@ -568,7 +568,7 @@ def test_init_picks_the_loaded_model_over_alphabetical_order(tmp_path, monkeypat
             ]
         )
         cli.initialize(args, root)
-        assert Config.load(root).public_model == "songe/Qwen3.5-4B-MLX-4bit"
+        assert Config.load(root).public_model == "Qwen3.5-4B-MLX-4bit"
 
 
 def test_init_follows_the_servers_key_between_two_downloads_of_one_model(
@@ -658,7 +658,7 @@ async def test_a_model_added_after_start_answers_to_its_songe_name(
         ) as proxy:
             response = await proxy.post(
                 "/v1/chat/completions",
-                json={"model": "songe/qwen3-1.7b", "messages": []},
+                json={"model": "qwen3-1.7b", "messages": []},
             )
             assert response.status_code == 200
             missing = await proxy.post(
@@ -670,4 +670,4 @@ async def test_a_model_added_after_start_answers_to_its_songe_name(
     ids = {row["id"] for row in registry.entries(store)}
     assert "songe/qwen3-1.7b" not in ids and "songe/not-downloaded" not in ids
     row = registry.find(store, "qwen3:1.7b")
-    assert row["config"]["public_model"] == "songe/qwen3-1.7b"
+    assert row["config"]["public_model"] == "qwen3-1.7b"

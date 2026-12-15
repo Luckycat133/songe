@@ -284,3 +284,13 @@ def test_switching_and_cold_load_race_resolve_current_store_version(profile):
         dual.finish_chat()
         assert not dual.chat_slot.locked() and dual.active == 0
     asyncio.run(run())
+
+
+def test_served_model_announces_unprefixed_name(profile, tmp_path):
+    binding, _ = profile
+    served = {**binding, 'served_model': 'qwen4-35b-a3b'}
+    command = OwnedSplash(None, tmp_path, '/old/splash', None)._command(served)
+    idx = command.index('--served-model-name')
+    assert command[idx + 1] == 'qwen4-35b-a3b'
+    assert '--announce-served-name' in command
+    assert command[-2:] == ['--burst-edit', 'on']

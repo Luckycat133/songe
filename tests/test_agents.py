@@ -131,13 +131,13 @@ def test_local_default_routes_through_songe_and_cloud_stays(config):
     from songe.agents.opencode import configure
 
     config.exposed_models = ["Qwen3.5-4B-MLX-4bit", "LFM3-1.7B-MLX-4bit"]
-    config.public_model = "songe/Qwen3.5-4B-MLX-4bit"
+    config.public_model = "Qwen3.5-4B-MLX-4bit"
     # A local default moves to the Songe version of the same model (live:
     # init made a model the machine could not train the default instead).
     qwen = configure({"model": "lmstudio/qwen3.5-4b-mlx", "small_model": "lmstudio/lfm3-1.7b"}, config)
-    assert qwen["model"] == "songe/songe/Qwen3.5-4B-MLX-4bit"
+    assert qwen["model"] == "songe/Qwen3.5-4B-MLX-4bit"
     assert qwen["small_model"] == "lmstudio/lfm3-1.7b"  # titles are untouched
-    assert configure({"model": "lmstudio/lfm3-1.7b"}, config)["model"] == "songe/songe/LFM3-1.7B-MLX-4bit"
+    assert configure({"model": "lmstudio/lfm3-1.7b"}, config)["model"] == "songe/LFM3-1.7B-MLX-4bit"
     # A local model Songe does not offer, or no default at all, is left as it is.
     assert configure({"model": "lmstudio/bonsai-27b"}, config)["model"] == "lmstudio/bonsai-27b"
     assert "model" not in configure({}, config)
@@ -149,7 +149,7 @@ def test_local_default_routes_through_songe_and_cloud_stays(config):
         "model": "mine/qwen3.5-4b",
         "provider": {"mine": {"options": {"baseURL": "http://127.0.0.1:8080/v1"}}},
     }
-    assert configure(custom, config)["model"] == "songe/songe/Qwen3.5-4B-MLX-4bit"
+    assert configure(custom, config)["model"] == "songe/Qwen3.5-4B-MLX-4bit"
     assert configure(custom, config, default=False)["model"] == "mine/qwen3.5-4b"
 
 
@@ -620,20 +620,20 @@ def test_aider_drops_a_renamed_models_metadata_but_keeps_its_endpoint(tmp_path, 
     metadata = home / ".aider.model.metadata.json"
     root = tmp_path / "songe"
     root.mkdir()
-    config.exposed_models = ["songe/test", "songe/other", "songe/third"]
+    config.exposed_models = ["test", "other", "third"]
     agents.apply(agents.proposed(config, home), root)
     data = json.loads(metadata.read_text(encoding="utf-8"))
-    data["openai/songe/third"]["max_output_tokens"] = 1000  # the user's edit
+    data["openai/third"]["max_output_tokens"] = 1000  # the user's edit
     metadata.write_text(json.dumps(data), encoding="utf-8")
-    config.exposed_models = ["songe/renamed"]
+    config.exposed_models = ["renamed"]
     assert len(agents.refresh_limits(config, home, root=root)) == 2
     names = agents.load(settings).keys()
-    assert {"openai/songe/other", "openai/songe/third", "openai/songe/renamed"} <= names
+    assert {"openai/other", "openai/third", "openai/renamed"} <= names
     for name in names:
         assert agents.load(settings)[name]["extra_params"]["api_base"] == "http://127.0.0.1:7613/v1"
     kept = json.loads(metadata.read_text(encoding="utf-8"))
-    assert "openai/songe/other" not in kept
-    assert "openai/songe/third" in kept and "openai/songe/renamed" in kept
+    assert "openai/other" not in kept
+    assert "openai/third" in kept and "openai/renamed" in kept
     assert agents.restore(root) == []
     assert not settings.exists()
 

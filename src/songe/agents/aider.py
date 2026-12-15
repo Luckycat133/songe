@@ -74,7 +74,7 @@ class Aider(Agent):
         # ~/.aider.conf.yml) would go to OpenAI instead of failing locally.
         return (
             Path(path).name == METADATA
-            and str(key).startswith(PREFIX)
+            and str(key).startswith("openai/")
             and key not in {model_name(public) for public in exposed(config)}
         )
 

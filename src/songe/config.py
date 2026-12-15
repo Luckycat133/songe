@@ -21,7 +21,7 @@ class Config:
     exposed_models: list[str] = field(default_factory=list)
     model_key: str = ""
     model: str = ""
-    public_model: str = f"{NAME}/local"
+    public_model: str = "local"
     base_identifier: str = ""
     upstream: str = "lmstudio"
     upstream_url: str = "http://127.0.0.1:1234/v1"
@@ -360,9 +360,14 @@ class Config:
         ):
             if getattr(self, key) <= 0:
                 raise ValueError(f"{key} must be positive")
-        prefix, _, name = self.public_model.partition("/")
-        if prefix != NAME or not name:
-            raise ValueError("public_model must start with songe/")
+        if (
+            not isinstance(self.public_model, str)
+            or not self.public_model
+            or self.public_model != self.public_model.strip()
+            or self.public_model.startswith("-")
+            or any(ord(char) < 32 or ord(char) == 127 for char in self.public_model)
+        ):
+            raise ValueError("public_model must be a non-empty valid model identifier")
 
     def save(self, root: Path | None = None):
         self.validate()

@@ -128,6 +128,8 @@ def read_bindings(filename, native_url):
         result[raw] = {"model": model, "artifact": artifact, "draft": draft,
                        "port": port, "fused_manifest": fused, "fusion": dict(fusion),
                        "persistent_cache": persistent_cache}
+        if "served_model" in row:
+            result[raw]["served_model"] = _identifier(row["served_model"])
         for option in ("native_lora", "burst_edit"):
             if option in row:
                 if type(row[option]) is not bool:
@@ -330,6 +332,9 @@ class OwnedSplash:
         command = [binding.get("splash_binary", self.binary), "serve", "--model", binding["model"], "--model-dir", binding["artifact"],
                    "--draft-model", binding["draft"], "--port", str(binding["port"]),
                    "--max-concurrent-requests", "1"]
+        served_model = binding.get("served_model")
+        if served_model and served_model != binding["model"]:
+            command += ["--served-model-name", served_model, "--announce-served-name"]
         if persistent:
             command.append("--persistent-cache")
         if binding.get("learned"):
