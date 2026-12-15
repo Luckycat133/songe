@@ -208,6 +208,8 @@ def source(store, signal):
 
 
 def project_name(scene):
+    if not isinstance(scene, dict):
+        return "project"
     name = re.sub(r"[^a-z0-9-]+", "-", str(scene.get("project") or "").lower()).strip("-")
     return name[:40] or "project"
 
@@ -227,6 +229,8 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
         examples=json.dumps(P.TEMPLATE),
     )
     scene = await reader.ask(prompt, P.scene_schema(request.get("tools"), tools), "dream", temperature=0.8, max_tokens=4000)
+    if not isinstance(scene, dict):
+        scene = {"error": "malformed scene"}
     row = {
         "id": f"{signal['id']}#v{variant}",
         "signal_id": signal["id"],
@@ -263,7 +267,10 @@ def asked(request):
     right before the answer their feedback is about."""
     from ..steps import CONTINUED
 
-    for message in reversed(request.get("messages") or []):
+    raw_messages = request.get("messages") if isinstance(request, dict) else None
+    for message in reversed(raw_messages) if isinstance(raw_messages, list) else []:
+        if not isinstance(message, dict):
+            continue
         said = timeline.text(message.get("content")).strip()
         if message.get("role") == "user" and said and not said.startswith(CONTINUED):
             return said
@@ -286,6 +293,8 @@ def answered(store, signal):
     except (TypeError, ValueError):
         return ""
     message = timeline.response_message(response) or {}
+    if not isinstance(message, dict):
+        message = {}
     return timeline.text(message.get("content")).strip()
 
 
@@ -317,7 +326,8 @@ async def like_messages(reader, request, count, answer=""):
         got = await reader.ask(
             prompt, P.LIKE_SCHEMA, "dream", temperature=0.8, max_tokens=300 + 150 * n
         )
-        for text in got.get("messages") or []:
+        raw_messages = got.get("messages") if isinstance(got, dict) else None
+        for text in raw_messages if isinstance(raw_messages, list) else []:
             text = text.strip() if isinstance(text, str) else ""
             if text and text.lower() not in seen:
                 seen.add(text.lower())

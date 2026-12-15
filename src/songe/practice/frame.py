@@ -31,27 +31,42 @@ ROOT = "/tmp/work"  # used only when the logged prompt names no working director
 def frame_from_request(request, project):
     """System prompt and tools of a logged request, moved to a new folder.
     A request without a system message (a plain chat client) gives none."""
-    first = (request.get("messages") or [{}])[0]
+    raw_messages = request.get("messages")
+    first = raw_messages[0] if isinstance(raw_messages, list) and raw_messages else {}
+    if not isinstance(first, dict):
+        first = {}
     system = (first.get("content") or "") if first.get("role") == "system" else ""
-    if not isinstance(system, str):
-        system = "\n".join(p.get("text", "") for p in system if isinstance(p, dict))
+    if isinstance(system, list):
+        system = "\n".join(
+            str(p.get("text", "") or "") for p in system if isinstance(p, dict)
+        )
+    elif not isinstance(system, str):
+        system = ""
     # A sibling of the real project folder, so paths look like the user's own.
     found = re.search(r"(?:Working directory|Workspace root folder): (\S+)", system)
     parent = str(PurePosixPath(found.group(1)).parent) if found else ROOT
     workdir = f"{parent.rstrip('/')}/{project}"
     system = re.sub(r"(Working directory: )\S+", lambda m: m.group(1) + workdir, system)
     system = re.sub(r"(Workspace root folder: )\S+", lambda m: m.group(1) + workdir, system)
-    return {"system": system, "tools": request.get("tools") or [], "workdir": workdir}
+    raw_tools = request.get("tools")
+    return {"system": system, "tools": raw_tools if isinstance(raw_tools, list) else [], "workdir": workdir}
 
 
 def tool_names(tools):
-    return {t["function"]["name"] for t in tools if "function" in t}
+    if not isinstance(tools, list):
+        return set()
+    return {t["function"]["name"] for t in tools
+            if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")}
 
 
 def tool_schema(tools, name):
+    if not isinstance(tools, list):
+        return None
     for t in tools:
-        if t.get("function", {}).get("name") == name:
-            return t["function"].get("parameters") or {}
+        if isinstance(t, dict) and isinstance(t.get("function"), dict) \
+                and t["function"].get("name") == name:
+            parameters = t["function"].get("parameters")
+            return parameters if isinstance(parameters, dict) else {}
     return None
 
 
@@ -73,7 +88,12 @@ class Workspace:
 
     def __init__(self, workdir, files):
         self.workdir = workdir
-        self.files = {self.rel(f["path"]): f["content"] for f in files if f.get("path")}
+        self.files = {}
+        if isinstance(files, list):
+            for f in files:
+                if isinstance(f, dict) and f.get("path"):
+                    content = f.get("content")
+                    self.files[self.rel(f["path"])] = content if isinstance(content, str) else str(content or "")
 
     def rel(self, path):
         path = str(path or "").strip()
@@ -182,9 +202,13 @@ WRITES = ("write", "write_file", "create_file")
 
 
 def generic_args(step):
+    if not isinstance(step, dict):
+        return {}
     given = step.get("args") or {}
     if isinstance(given, list):  # name/value pairs
-        given = {a.get("name"): a.get("value") for a in given}
+        given = {a.get("name"): a.get("value") for a in given if isinstance(a, dict)}
+    if not isinstance(given, dict):
+        return {}
     return {k: v for k, v in given.items() if v not in (None, "")}
 
 
@@ -205,6 +229,8 @@ def translate(step, names, ws):
     pi has bash but no grep, glob or shell, so `grep def main src/` becomes
     bash `grep -rn 'def main' src`, its output computed from the files as
     grep would print it. None when the agent has nothing equivalent."""
+    if not isinstance(step, dict):
+        return None
     name, args = step.get("tool"), generic_args(step)
     shell = own_tool(names, SHELLS, r"bash|shell|terminal")
     path = args.get("path") or ""
@@ -249,7 +275,7 @@ def coerce(value, spec):
     already has a type (the teacher's own call) is kept as it is."""
     if not isinstance(value, str):
         return value
-    kind = (spec or {}).get("type")
+    kind = (spec if isinstance(spec, dict) else {}).get("type")
     if kind == "integer":
         return int(value)
     if kind == "number":
@@ -278,10 +304,13 @@ def build_path(dream, frame):
     practised even when doing it right takes a step or two first (the steps
     before it are context, never trained: see practice.pool.practice_steps).
     Nothing is run. (messages, problems, files, contexts)."""
+    if not isinstance(dream, dict):
+        dream = {}
     messages, problems, ws = _build(dream, frame)
     tools = frame["tools"]
     names = tool_names(tools)
-    steps = [s for s in dream.get("right_steps") or [] if isinstance(s, dict)]
+    raw_steps = dream.get("right_steps")
+    steps = [s for s in raw_steps if isinstance(s, dict)] if isinstance(raw_steps, list) else []
     contexts, walked = [], copy.deepcopy(messages)
     for n, step in enumerate(steps[:-1], 1):
         if str(step.get("tool") or "").strip().lower() in ("", "none", "null"):
@@ -318,23 +347,33 @@ def build_scene(dream, frame):
 
 
 def _build(dream, frame):
+    if not isinstance(dream, dict):
+        dream = {}
     tools, problems = frame["tools"], []
     names = tool_names(tools)
     ws = Workspace(frame["workdir"], dream.get("files") or [])
     messages = [{"role": "system", "content": frame["system"]}] if frame["system"] else []
-    messages.append({"role": "user", "content": dream.get("request") or ""})
-    if not (dream.get("request") or "").strip():
+    request = dream.get("request")
+    request = request if isinstance(request, str) else ""
+    messages.append({"role": "user", "content": request})
+    if not request.strip():
         problems.append("no user request")
-    steps = list(dream.get("steps") or [])
+    raw_steps = dream.get("steps")
+    steps = [s for s in raw_steps if isinstance(s, dict)] if isinstance(raw_steps, list) else []
     moment = dream.get("moment")
+    if not isinstance(moment, dict):
+        moment = None
     for n, step in enumerate(steps, 1):
         add_step(messages, problems, ws, tools, names, step, f"step {n}")
     if moment:
         if moment.get("kind") == "user_message":
-            if not (moment.get("user_message") or "").strip():
+            user_message = moment.get("user_message")
+            user_message = user_message if isinstance(user_message, str) else ""
+            if not user_message.strip():
                 problems.append("moment: no user message")
-            messages.append({"role": "assistant", "content": moment.get("agent_said") or ""})
-            messages.append({"role": "user", "content": moment.get("user_message") or ""})
+            agent_said = moment.get("agent_said")
+            messages.append({"role": "assistant", "content": agent_said if isinstance(agent_said, str) else ""})
+            messages.append({"role": "user", "content": user_message})
         else:
             # A failing call is allowed here: an error can be the moment.
             add_step(messages, problems, ws, tools, names, moment.get("step") or {}, "moment", may_fail=True)
@@ -342,6 +381,9 @@ def _build(dream, frame):
 
 
 def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
+    if not isinstance(step, dict):
+        problems.append(f"{label}: malformed step")
+        return
     name = step.get("tool")
     if str(name or "").strip().lower() in ("", "none", "null"):
         return  # no call at this step (live: tool "none"): skipped, not a failure
@@ -353,12 +395,16 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
             problems.append(f"{label}: no tool named {name!r}")
             return
         name, translated = step["tool"], True
-    schema = tool_schema(tools, name)
-    props = schema.get("properties") or {}
+    schema = tool_schema(tools, name) or {}
+    props = schema.get("properties")
+    props = props if isinstance(props, dict) else {}
     args = {}
     given = step.get("args") or {}
     if isinstance(given, list):  # name/value pairs
-        given = {a.get("name"): a.get("value") for a in given}
+        given = {a.get("name"): a.get("value") for a in given if isinstance(a, dict)}
+    if not isinstance(given, dict):
+        problems.append(f"{label}: args is not an object")
+        given = {}
     given = dict(given)
     raw = given.pop("json", None)
     if raw not in (None, ""):
@@ -393,14 +439,16 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
         try:
             args[key] = coerce(value, props[key])
         except (ValueError, TypeError):
-            problems.append(f"{label}: {name}.{key} is not a valid {props[key].get('type')}")
+            kind = props[key].get("type") if isinstance(props[key], dict) else None
+            problems.append(f"{label}: {name}.{key} is not a valid {kind}")
     # A code tool given a command, or a shell given code, gets it in the
     # field it takes (live: 134 execute steps "missing code", the code
     # written as command).
     for want, have in (("code", "command"), ("command", "code")):
         if want in props and want not in args and given.get(have):
             args[want] = given[have]
-    for key in schema.get("required") or []:
+    required = schema.get("required")
+    for key in required if isinstance(required, list) else []:
         if key not in args:
             problems.append(f"{label}: {name} is missing required argument {key!r}")
     if translated and name not in COMPUTED:

@@ -598,6 +598,87 @@ def test_a_scene_calls_the_agents_own_tools_with_json_arguments():
     assert any("not a JSON object" in p for p in build(scene, {"system": "", "tools": tools, "workdir": "/w"})[1])
 
 
+@pytest.mark.parametrize("scene", ["junk", 7, ["junk"]], ids=["str-scene", "int-scene", "list-scene"])
+def test_a_scene_in_the_wrong_shape_is_dropped_not_crashed(store, scene):
+    """Live: a scene written as a string (or a number) raised
+    AttributeError/TypeError inside the writer, burning its retry waits
+    instead of dropping the scene like any other unbuilt one."""
+    rows, _ = written(store, scene)
+    assert len(rows) == 1
+    assert rows[0]["drop"] == "built" and rows[0]["problems"] == ["malformed scene"]
+
+
+@pytest.mark.parametrize("scene", [
+    SCENE | {"steps": 7},
+    SCENE | {"steps": ["junk"]},
+    SCENE | {"files": 7},
+    SCENE | {"files": ["junk"]},
+    SCENE | {"files": [{"content": "x"}]},
+    SCENE | {"right_steps": 7},
+    SCENE | {"right_steps": ["junk"]},
+    SCENE | {"moment": "junk"},
+    SCENE | {"moment": {"kind": "tool_result", "step": "junk", "agent_said": "", "user_message": ""}},
+    SCENE | {"steps": [{"say": "", "tool": "shell", "args": 7, "output": ""}]},
+    SCENE | {"steps": [{"say": "", "tool": "shell", "args": ["junk"], "output": ""}]},
+    SCENE | {"request": 7},
+], ids=["steps-int", "steps-str-entry", "files-int", "files-str-entry", "files-no-path",
+        "right-steps-int", "right-steps-str-entry", "moment-str", "moment-step-str",
+        "args-int", "args-list-of-str", "request-int"])
+def test_malformed_scene_fields_do_not_crash_writing(store, scene):
+    """A string where a step/file/moment belongs (AttributeError: 'str'
+    object has no attribute 'get') or a number where a list belongs
+    (TypeError: 'int' object is not iterable) degrades to a dropped or
+    trimmed scene, written and saved like any other, with no retry wait."""
+    rows, _ = written(store, scene)
+    assert len(rows) == 1
+
+
+def test_like_messages_tolerate_a_malformed_messages_field():
+    class Raw(FakeReader):
+        def __init__(self, payload):
+            super().__init__()
+            self.payload = payload
+
+        async def ask(self, prompt, schema, name, *, temperature=0, max_tokens=None):
+            return self.payload
+
+    assert asyncio.run(practice.like_messages(Raw({"messages": 7}), CHAT_REQUEST, 1)) == []
+    assert asyncio.run(practice.like_messages(Raw("junk"), CHAT_REQUEST, 1)) == []
+    assert asyncio.run(practice.like_messages(Raw({"messages": ["ok", 7, None, {"x": 1}]}),
+                                              CHAT_REQUEST, 1)) == ["ok"]
+
+
+def test_walk_helpers_tolerate_malformed_tool_calls():
+    from songe.practice.checks import whole
+    from songe.practice.frame import build_path
+    from songe.practice.walk import arguments, due, first, is_the_step, simulated
+
+    shell_step = {"tool": "shell", "args": {"command": "ls"}}
+    assert arguments("junk") == {} and arguments({"arguments": 7}) == {}
+    assert first("junk", "command") == ""
+    assert due("junk") == "" and due({"tool": "shell", "args": "junk"}) == ""
+    assert is_the_step({"tool_calls": "junk", "content": "x"}, shell_step) is False
+    assert is_the_step({"tool_calls": ["junk"], "content": "x"}, shell_step) is False
+    assert is_the_step({"tool_calls": 7, "content": "x"}, shell_step) is False
+    assert is_the_step("junk", shell_step) is False
+    assert is_the_step({"tool_calls": [], "content": 7}, {"tool": ""}) is False
+    assert whole({"text": "x", "tool_calls": ["junk"]}) == '["x", []]'
+    assert whole({"text": "x", "tool_calls": 7}) == '["x", []]'
+    assert practice.project_name("junk") == "project" and practice.project_name(7) == "project"
+    assert practice.asked({"messages": 7}) == ""
+    assert practice.asked({"messages": ["junk", {"role": "user", "content": "hi"}]}) == "hi"
+
+    class Raw(FakeReader):
+        async def ask(self, prompt, schema, name, *, temperature=0, max_tokens=None):
+            return "junk"
+
+    assert asyncio.run(simulated(Raw(), [], {}, "ls")) == ""
+    frame = {"system": "", "tools": [], "workdir": "/tmp/work/x"}
+    messages, problems, files, _ = build_path(
+        {"request": 7, "files": 7, "steps": "junk", "moment": "junk", "right_steps": 7}, frame)
+    assert problems == ["no user request"] and files == {} and messages[0]["content"] == ""
+
+
 def test_an_agent_without_file_tools_is_told_its_scenes_use_its_own():
     from songe.practice.prompts import tools_section
 

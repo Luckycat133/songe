@@ -21,6 +21,7 @@ What changed in each release of Songe, from the pull requests merged into
   was given (#354).
 
 ### Learning
+- A practice scene the model writes in the wrong shape (a word where a step belongs, a number where a list belongs) is dropped instead of crashing the scene writer and burning its retries.
 - Long sessions compacted more than once stay linked as one conversation.
 - Reading a session no longer keeps repeating a request the model server refuses; it asks again without it and reads on.
 - Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.

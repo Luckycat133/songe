@@ -56,9 +56,13 @@ FAMILIES = {"git", "npm", "pnpm", "yarn", "cargo", "uv", "pip", "python", "pytho
 
 
 def arguments(call):
+    if not isinstance(call, dict):
+        return {}
     raw = call.get("arguments")
     if isinstance(raw, dict):
         return raw
+    if not isinstance(raw, str):
+        return {}
     try:
         value = json.loads(raw or "{}")
     except ValueError:
@@ -67,6 +71,8 @@ def arguments(call):
 
 
 def first(args, *names):
+    if not isinstance(args, dict):
+        return ""
     return next((str(args[n]) for n in names if args.get(n) not in (None, "")), "")
 
 
@@ -98,6 +104,8 @@ def due(intended):
     question ("the `git commit` command", "writing config.py", "a reply to
     the user, with no tool call"), at the grain is_the_step checks; "" when
     the step says too little to name."""
+    if not isinstance(intended, dict):
+        return ""
     tool = str(intended.get("tool") or "").strip()
     given = intended.get("args") or {}
     if tool.lower() in ("", "none", "null"):
@@ -117,13 +125,20 @@ def is_the_step(answer, intended):
     """Whether an answer is the scene's last right step: the same kind of
     call (a shell command of the same family, a write of the same file, the
     same tool), or a reply when that step is a reply."""
+    if not isinstance(intended, dict) or not isinstance(answer, dict):
+        return False
     tool = str(intended.get("tool") or "").strip()
-    calls = answer.get("tool_calls") or []
+    raw_calls = answer.get("tool_calls")
+    calls = raw_calls if isinstance(raw_calls, list) else []
     if tool.lower() in ("", "none", "null"):
-        return not calls and bool((answer.get("content") or "").strip())
+        content = answer.get("content")
+        return not calls and isinstance(content, str) and bool(content.strip())
     if not calls:
         return False
-    call, args = calls[0], arguments(calls[0])
+    call = calls[0]
+    if not isinstance(call, dict):
+        return False
+    args = arguments(call)
     name = call.get("name") or ""
     given = intended.get("args") or {}
     command = re.sub(r"\s+", " ", first(args, "command", "cmd", "script"))
@@ -151,7 +166,7 @@ async def simulated(reader, messages, files, command):
         "simulate",
         max_tokens=800,
     )
-    return str(answer.get("output") or "")
+    return str(answer.get("output") or "") if isinstance(answer, dict) else ""
 
 
 async def walk(reader, scene, note, frame, messages, ws):
@@ -160,7 +175,10 @@ async def walk(reader, scene, note, frame, messages, ws):
     "reached" when the last action is the step the lesson is about."""
     from ..sleep.prompts import practice_messages
 
-    right = [s for s in scene.get("right_steps") or [] if isinstance(s, dict)]
+    if not isinstance(scene, dict):
+        return [], [], "no right steps"
+    raw_steps = scene.get("right_steps")
+    right = [s for s in raw_steps if isinstance(s, dict)] if isinstance(raw_steps, list) else []
     if not right:
         return [], [], "no right steps"
     intended, tools = right[-1], frame["tools"]
@@ -170,20 +188,26 @@ async def walk(reader, scene, note, frame, messages, ws):
         answer = await reader.reply(
             practice_messages(context, note, tools=True), max_tokens=WALK_TOKENS, think=False, tools=tools
         )
-        actions.append({"content": answer.get("content") or "", "tool_calls": answer.get("tool_calls") or []})
+        if not isinstance(answer, dict):
+            answer = {}
+        content = answer.get("content")
+        content = content if isinstance(content, str) else ""
+        raw_calls = answer.get("tool_calls")
+        calls = raw_calls if isinstance(raw_calls, list) else []
+        actions.append({"content": content, "tool_calls": calls})
         if is_the_step(answer, intended):
             return contexts, actions, "reached"
-        calls = answer.get("tool_calls") or []
         if not calls:
             return contexts, actions, "replied before the step"
         if n == WALK_STEPS:
             break
         call = calls[0]
-        args, name = arguments(call), call.get("name") or ""
+        args = arguments(call)
+        name = call.get("name") or "" if isinstance(call, dict) else ""
         output = ""
         if is_shell(name) and name not in COMPUTED:
             output = await simulated(reader, context, ws.files, first(args, "command", "cmd", "script"))
-        step = {"say": answer.get("content") or "", "tool": name, "args": args, "output": output}
+        step = {"say": content, "tool": name, "args": args, "output": output}
         before = len(problems)
         add_step(context, problems, ws, tools, names, step, f"walk step {n + 1}", may_fail=True)
         if len(problems) > before:

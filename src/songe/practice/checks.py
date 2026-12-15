@@ -249,7 +249,11 @@ async def two_answers(row, reader, context=None, tools=None):
 
 def acted(answer):
     """An answer as the judge sees it: its text and its tool calls."""
-    return {"text": answer["content"], "tool_calls": answer.get("tool_calls") or []}
+    if not isinstance(answer, dict):
+        return {"text": "", "tool_calls": []}
+    raw_calls = answer.get("tool_calls")
+    return {"text": answer["content"] if isinstance(answer.get("content"), str) else "",
+            "tool_calls": raw_calls if isinstance(raw_calls, list) else []}
 
 
 def whole(answer):
@@ -259,9 +263,15 @@ def whole(answer):
     the same are the same."""
     from ..sleep.judged import visible
 
-    calls = [((c.get("function") or c).get("name"), (c.get("function") or c).get("arguments"))
-             for c in answer["tool_calls"]]
-    return json.dumps([visible(answer["text"] or "").strip(), calls], sort_keys=True)
+    raw_calls = answer.get("tool_calls") if isinstance(answer, dict) else None
+    calls = []
+    for c in raw_calls if isinstance(raw_calls, list) else []:
+        if not isinstance(c, dict):
+            continue
+        fn = c.get("function") if isinstance(c.get("function"), dict) and c.get("function") else c
+        calls.append((fn.get("name"), fn.get("arguments")))
+    text = answer.get("text") if isinstance(answer, dict) else ""
+    return json.dumps([visible(text or "").strip(), calls], sort_keys=True)
 
 
 async def changes(row, signal, reader, *, agent=False):
@@ -299,7 +309,10 @@ async def changes(row, signal, reader, *, agent=False):
         # answer that is still looking around says nothing about how it does
         # that step (live: kept because the teacher committed and the student
         # had not yet, dropped because the teacher looked at the log first).
-        intended = (row["scene"].get("right_steps") or [{}])[-1]
+        raw_steps = row["scene"].get("right_steps") if isinstance(row.get("scene"), dict) else None
+        intended = raw_steps[-1] if isinstance(raw_steps, list) and raw_steps else {}
+        if not isinstance(intended, dict):
+            intended = {}
         if not (is_the_step(plain, intended) and is_the_step(taught, intended)):
             return False, why | {"changes": "not both at the step"}, taught
     # The user's own words when there are any: the lesson is a model's
@@ -340,10 +353,18 @@ async def check(row, signal, items, reader, lessons, *, plain=False):
     """The check results of one scene, its drop code (None when kept) and why.
     plain: a plain chat's scene (see the module docstring)."""
     scene, c = row["scene"], {}
+    if not isinstance(scene, dict):
+        scene = {"error": "malformed scene"}
     c["built"] = "error" not in scene and not row.get("problems")
     messages = row.get("messages") or []
     c["decision"] = bool(messages) and messages[-1]["role"] in ("user", "tool")
-    files = {f["path"]: f["content"] for f in scene.get("files") or [] if isinstance(f, dict)}
+    raw_files = scene.get("files")
+    files = {}
+    if isinstance(raw_files, list):
+        for f in raw_files:
+            if isinstance(f, dict) and isinstance(f.get("path"), str):
+                content = f.get("content")
+                files[f["path"]] = content if isinstance(content, str) else str(content or "")
     files.update(row.get("final_files") or {})
     errors = [e for p, t in files.items() if (e := parse_error(p, t or ""))]
     c["parses"] = not errors

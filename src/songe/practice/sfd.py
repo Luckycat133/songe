@@ -88,8 +88,10 @@ def enabled(store):
 def calls_of(calls):
     """Tool calls as (name, arguments text), whichever shape they come in."""
     out = []
-    for c in calls or []:
-        f = c.get("function") or c
+    for c in calls if isinstance(calls, list) else []:
+        if not isinstance(c, dict):
+            continue
+        f = c.get("function") if isinstance(c.get("function"), dict) and c.get("function") else c
         args = f.get("arguments")
         out.append((f.get("name"), args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)))
     return out
@@ -269,7 +271,10 @@ async def attach(store, reader, row, lesson, state):
         return False
     context = at_step(row)
     tools = row.get("tools") or []
-    intended = ((row.get("scene") or {}).get("right_steps") or [{}])[-1]
+    raw_steps = (row.get("scene") if isinstance(row.get("scene"), dict) else {}).get("right_steps")
+    intended = raw_steps[-1] if isinstance(raw_steps, list) and raw_steps else {}
+    if not isinstance(intended, dict):
+        intended = {}
     try:
         answer = await asyncio.to_thread(cloud_answer, store, context, tools, lesson, due(intended))
     except cloud.Unavailable as exc:
