@@ -65,6 +65,27 @@ def retry_wait(count):
     return min(RETRY_FIRST_SECONDS * 2 ** max(count - 1, 0), RETRY_MAX_SECONDS)
 
 
+def calibration_still_needed(config, store):
+    """Whether measuring still has to run (or run again) for this model: not
+    yet available, nothing measured, or the saved measurement no longer
+    covers today's examples (needs_growth: the measuring policy changed
+    under it). The budget the measuring child saved counts as available:
+    the parent copies it into its config only after note_progress. With no
+    config, only the measured rows can answer."""
+    saved = store.get("calibration") or {}
+    measured = any("host_peak_bytes" in r for r in saved.get("rows", []))
+    if config is None:
+        return not measured
+    available = config.calibration_available or bool(
+        (saved.get("budget") or {}).get("calibration_available")
+    )
+    if not available or not measured:
+        return True
+    from .sleep.calibration_state import needs_growth
+
+    return needs_growth(config, store)
+
+
 @dataclass
 class Probes:
     ac: bool | None = False
@@ -838,12 +859,27 @@ class Scheduler:
             >= max(60.0, self.idle_threshold_seconds)
         )
 
-    def note_progress(self):
+    def note_progress(self, *, calibration_clean=False):
         """A run that did nothing (it found no room, or nothing to do) is not
         started again at once: each start loads the model, and may unload the
         agent's. The wait doubles until a run does work or new conversations
         arrive; being interrupted by a request does not count."""
-        if self.calibrating or self.cancelled_at is not None:
+        if self.cancelled_at is not None:
+            return
+        if self.calibrating:
+            # Measuring's slices do no training work, so units_done says
+            # nothing. A measuring run that finished cleanly yet ends still
+            # needing measuring (live: exit 0 thirty times while
+            # needs_growth stayed true) is an empty run and backs off like
+            # any other; one that clears the need clears the wait with it,
+            # so training follows at once. A failed or memory-stopped
+            # measuring run keeps its own waits (failures, memory hold).
+            if not calibration_clean:
+                return
+            if calibration_still_needed(self.config, self.store):
+                self._record_empty_run()
+            else:
+                self.store.set("empty_runs", None)
             return
         last = self.store.last_slice() or {}
         if last.get("units_done"):
@@ -853,6 +889,9 @@ class Scheduler:
             # It was working and ran out of time, not idle: the next slice
             # is sized longer (measured_step_seconds), not delayed.
             return
+        self._record_empty_run()
+
+    def _record_empty_run(self):
         count = (self.store.get("empty_runs") or {}).get("count", 0) + 1
         self.store.set(
             "empty_runs",
@@ -910,7 +949,11 @@ class Scheduler:
         if err is not None:
             err.close()
             self.worker_err = None
-        self.note_progress()
+        self.note_progress(
+            calibration_clean=bool(
+                self.calibrating and code == 0 and self.memory_stop_sample is None
+            )
+        )
         self.guard_stop.set()
         if self.guard_task:
             await self.guard_task
@@ -1180,7 +1223,7 @@ class Scheduler:
         ):
             self.reason = "Waiting before the next work slice"
             return
-        if not requested and not upgrade_calibration and self.empty_run_wait():
+        if not requested and self.empty_run_wait():
             self.reason = "Waiting before the next work slice"
             return
         failures = self.store.get("failures") or {}
@@ -2045,6 +2088,7 @@ class ModelScheduler(Scheduler):
             pressed.set("dream_stopped", None)
             pressed.set("dream_growth", None)
             pressed.set("dream_capacity_edges", None)
+            pressed.set("dream_calibration_no_progress", None)
             pressed.set("memory_wait", None)
             pressed.set("dream_memory_waits", None)
             self.installation_store.set("requested_model", model)
@@ -2053,6 +2097,7 @@ class ModelScheduler(Scheduler):
         pressed.set("dream_stopped", None)
         pressed.set("dream_growth", None)
         pressed.set("dream_capacity_edges", None)
+        pressed.set("dream_calibration_no_progress", None)
         pressed.set("memory_wait", None)
         pressed.set("dream_memory_waits", None)
         wait = await self.training_wait(model)
@@ -2904,6 +2949,7 @@ class ModelScheduler(Scheduler):
             learner.set("memory_wait", None)
             learner.set("dream_memory_waits", None)
             learner.set("dream_capacity_edges", None)
+            learner.set("dream_calibration_no_progress", None)
             return  # It is under way: unfinished nights resume on their own.
 
         from .sleep.calibration_state import can_train
@@ -2997,6 +3043,28 @@ class ModelScheduler(Scheduler):
                 final = row.get("support") == "unsupported" and row.get("reason")
                 stop(DEVICE_FULL if full else final or "measuring what this machine can train did not finish")
             else:
+                config_for = getattr(self, "config_for", None)
+                config = (
+                    config_for(model)
+                    if callable(config_for)
+                    else getattr(self, "config", None)
+                )
+                if calibration_still_needed(config, learner):
+                    # Measuring finished cleanly yet the model still needs
+                    # measuring (live: thirty clean finishes while
+                    # needs_growth stayed true, training never started):
+                    # ask again a few times, then end with the note instead
+                    # of looping.
+                    retries = (learner.get("dream_calibration_no_progress") or 0) + 1
+                    learner.set("dream_calibration_no_progress", retries)
+                    if retries > CAPACITY_EDGES:
+                        learner.set("dream_calibration_no_progress", None)
+                        stop("it finished measuring what this machine can train "
+                             "several times, but the model still needs measuring, "
+                             "so it could not start training")
+                        return
+                else:
+                    learner.set("dream_calibration_no_progress", None)
                 again()
         else:
             outcome = learner.get("worker_outcome") or {}
