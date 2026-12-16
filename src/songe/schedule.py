@@ -3583,6 +3583,25 @@ class ModelScheduler(Scheduler):
                 if read:
                     logger.info("read_and_practice %s with %s", read, identifier)
                 done += read
+                if read and practice and only is None and not quick:
+                    # An automatic pass must not spend hours preparing the
+                    # next model's practice while a model is already ready
+                    # to train (live: the first model finished practice at
+                    # 04:15 and waited all night behind the second's).
+                    # next_model is tick's own gate: a candidate tick would
+                    # actually start (enough kept practice, calibration
+                    # growth, or measuring), never a premature yield.
+                    try:
+                        ready = await self.next_model()
+                    except asyncio.CancelledError:
+                        raise  # The service is stopping.
+                    except Exception:
+                        logger.warning("yield_check_failed", exc_info=True)
+                        ready = None
+                    finally:
+                        self.active_model = None
+                    if ready is not None:
+                        return done
             return done
         except Exception as exc:  # Reading waits for the next gap; serving goes on.
             self.reading_failed_at = time.monotonic()

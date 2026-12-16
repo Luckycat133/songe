@@ -877,6 +877,65 @@ async def test_idle_reading_uses_the_learners_own_loaded_model(config, store, mo
     assert practice.counts(learner)["written"] == per
 
 
+def two_loaded_models(config, store, monkeypatch):
+    """Two enabled models, both loaded, each with the same two unread
+    conversations to read and practise. Calibrated, so a model with enough
+    kept practice (Scheduler.enough) is one tick would train."""
+    config.learning = "dreams"
+    registry.migrate(config, store)
+    registry.observe(config, store, "learner")
+    registry.observe(config, store, "other")
+    registry.set_learning(store, "learner", "all")
+    registry.set_learning(store, "other", "all")
+    # Calibrated per model (register saves calibration_available=False): only
+    # then does next_model gate on enough kept practice, not on measuring.
+    # Every entry, including the legacy base model migrate registers.
+    for row in registry.entries(store):
+        measured = registry.model_config(config, store, row["id"])
+        measured.calibration_available = True
+        registry.save_config(measured, store)
+    record_session(store)
+    record_session(store, ask="fix the other failing test")
+    return scheduler_for(config, store, monkeypatch, loaded=["learner", "other"])
+
+
+async def test_idle_practice_yields_to_a_ready_model_before_preparing_the_next(
+    config, store, monkeypatch
+):
+    """Live: the first model finished its practice and was ready to train,
+    yet the idle pass went on to write hours of practice for the second
+    model first, starving the first model's Deep Dream all night."""
+    from songe.practice import store as practice
+
+    scheduler, asked = two_loaded_models(config, store, monkeypatch)
+    await scheduler.read_sessions(practice=True)
+    assert practice.counts(store.scoped("learner"))["written"] > 0
+    assert practice.counts(store.scoped("other"))["written"] == 0
+    assert {model for model, _ in asked} == {"learner"}
+    assert scheduler.active_model is None
+    # Training can start for it at once, when tick next chooses.
+    assert await scheduler.next_model() == "learner"
+
+
+async def test_idle_practice_goes_on_to_the_next_model_when_none_is_ready(
+    config, store, monkeypatch
+):
+    """No premature yield: a model whose kept practice is not yet enough to
+    train does not stop the pass; the next model still gets its practice."""
+    from songe.practice import store as practice
+
+    scheduler, asked = two_loaded_models(config, store, monkeypatch)
+
+    async def not_enough():
+        return False
+
+    scheduler.enough = not_enough
+    await scheduler.read_sessions(practice=True)
+    assert practice.counts(store.scoped("learner"))["written"] > 0
+    assert practice.counts(store.scoped("other"))["written"] > 0
+    assert {model for model, _ in asked} == {"learner", "other"}
+
+
 async def test_a_deep_dreams_reading_writes_the_notes_before_practice(config, store, monkeypatch):
     """Only a Quick Dream wrote the prompt lessons. A Deep Dream that read
     conversations no Quick Dream had read (pressed early, or a backlog) wrote
@@ -3143,3 +3202,68 @@ def test_review_success_contradicted_by_user_correction():
     assert successes[0]["item"] == 2
     assert successes[0]["confirmed"] is False
     assert successes[0]["contradicted_by"] == "the user's correction"
+
+
+def test_opencode_background_result_notifications_are_not_user_feedback():
+    """OpenCode sends finished background work as a user-role message whose
+    system prompt says these are harness input, not the user speaking
+    ("You are an AI agent running in OpenCode, a coding agent harness...
+    Background work is reported as harness input: user-role messages
+    containing <background-result> XML."). Fixture sanitized from a real
+    recorded OpenCode session: kind/id/state/command attributes, a
+    multiline body, no personal paths."""
+    import asyncio
+
+    from songe.reading.extract import read_session
+
+    background = (
+        '<background-result kind="shell" id="sh_2405cad7e001m6iOr35iFvfAU5" '
+        'state="completed" command="pytest -q">\n3 passed in 0.42s\n\n</background-result>'
+    )
+
+    class RecorderModel:
+        def __init__(self):
+            self.calls = []
+
+        async def ask(self, prompt, schema, kind):
+            self.calls.append((kind, prompt))
+            if kind == "classify":
+                return {
+                    "parts": [
+                        {
+                            "says_something_is_wrong": False,
+                            "kind": "feedback",
+                            "type": "approval",
+                            "text": "Thanks, that looks fine.",
+                        }
+                    ]
+                }
+            if kind == "turn":
+                return {"standing": "no", "kind": "task", "wish": ""}
+            return {}
+
+    def items(message):
+        return [
+            {"kind": "user", "content": "Run the tests."},
+            {"kind": "action", "step": 1, "exchange": 1, "text": "Running tests.", "tool_calls": []},
+            {"kind": "user", "content": message},
+            {"kind": "action", "step": 2, "exchange": 2, "text": "Done.", "tool_calls": []},
+        ]
+
+    # The whole user message is the harness notification: not classified.
+    model = RecorderModel()
+    found = asyncio.run(read_session("s-opencode-background", items(background), [], model))
+    assert model.calls == []
+    assert found == []
+
+    # The user's own words alongside the tag are still classified, with the
+    # notification stripped from what the model is shown.
+    model = RecorderModel()
+    message = f"{background}\nThanks, that looks fine."
+    found = asyncio.run(read_session("s-opencode-background", items(message), [], model))
+    classify = [prompt for kind, prompt in model.calls if kind == "classify"]
+    assert len(classify) == 1
+    assert "Thanks, that looks fine." in classify[0]
+    assert "background-result" not in classify[0]
+    assert "3 passed" not in classify[0]
+    assert [(s["type"], s["text"]) for s in found] == [("approval", "Thanks, that looks fine.")]
