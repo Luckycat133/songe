@@ -679,6 +679,21 @@ def test_walk_helpers_tolerate_malformed_tool_calls():
     assert problems == ["no user request"] and files == {} and messages[0]["content"] == ""
 
 
+def test_walk_tolerates_non_dict_tool_call():
+    from songe.practice.frame import Workspace
+    from songe.practice.walk import walk
+
+    class NonDictToolCall(FakeReader):
+        async def reply(self, messages, *, max_tokens=2048, think=None, tools=()):
+            return {"content": "", "tool_calls": ["bash"]}
+
+    frame = {"system": "", "tools": [{"type": "function", "function": {"name": "bash"}}], "workdir": "/tmp/work/x"}
+    scene = {"right_steps": [{"tool": "shell", "args": {"command": "ls"}}]}
+    messages = [{"role": "user", "content": "list files"}]
+    _, actions, end = asyncio.run(walk(NonDictToolCall(), scene, "note", frame, messages, Workspace("/tmp/work/x", [])))
+    assert actions and end.startswith("not reached")
+
+
 def test_an_agent_without_file_tools_is_told_its_scenes_use_its_own():
     from songe.practice.prompts import tools_section
 

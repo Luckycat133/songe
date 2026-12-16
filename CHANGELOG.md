@@ -21,10 +21,11 @@ What changed in each release of Songe, from the pull requests merged into
   was given (#354).
 
 ### Learning
-- A practice scene the model writes in the wrong shape (a word where a step belongs, a number where a list belongs) is dropped instead of crashing the scene writer and burning its retries.
+- An idle Deep Dream pass stops preparing the next model's practice once a model has enough kept practice to train, so its training starts instead of waiting behind hours of preparation for the other models.
 - Measuring that ends cleanly but still leaves the model needing measuring no longer loops: an automatic run backs off like any empty run, and a pressed Deep Dream stops with a note saying it could not start training.
 - Long sessions compacted more than once stay linked as one conversation.
 - Reading a session no longer keeps repeating a request the model server refuses; it asks again without it and reads on.
+- OpenCode `<background-result>` notifications are harness messages, not user feedback; your own words beside one are still read.
 - Claude Code compaction prompts, continued summaries and system reminders are kept out of user rules.
 - A Deep Dream interrupted while preparing its starting evaluation can be retried without replacing its saved Night.
 - Check: with Frontier distillation on, the answer in use gets one cloud
@@ -37,6 +38,7 @@ What changed in each release of Songe, from the pull requests merged into
   sets (#422).
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
+- A practice scene the model writes in the wrong shape (a word where a step belongs, a number where a list belongs) is dropped instead of crashing the scene writer and burning its retries.
 
 ### Machines and model servers
 - Long checks no longer leave memory held by the built-in model server piling up between rows, which could stop a Dream that was within its predicted memory.

@@ -203,7 +203,7 @@ async def walk(reader, scene, note, frame, messages, ws):
             break
         call = calls[0]
         args = arguments(call)
-        name = call.get("name") or "" if isinstance(call, dict) else ""
+        name = (call.get("name") or "") if isinstance(call, dict) else ""
         output = ""
         if is_shell(name) and name not in COMPUTED:
             output = await simulated(reader, context, ws.files, first(args, "command", "cmd", "script"))
