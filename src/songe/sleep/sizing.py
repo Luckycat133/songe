@@ -238,15 +238,70 @@ def learn_peak(store, stop):
     saved = store.get("calibration") or {}
     factor = saved.get(key) or 1.0
     # The trigger fires on the way up; allow a tenth more than was seen.
-    saved[key] = round(min(3.0, max(factor, factor * observed * 1.1 / predicted)), 3)
+    # Cap host peak_correction below a self-deadlock ceiling: a transient burst
+    # must never inflate the envelope past idle RAM and lock out future slices
+    # (preventing relax_peak from ever running).
+    upper = 3.0
+    if key == "peak_correction":
+        total = (saved.get("memory_baseline") or {}).get("total")
+        host_rows = [
+            r["host_peak_bytes"]
+            for r in saved.get("rows", [])
+            if isinstance(r.get("host_peak_bytes"), (int, float))
+            and r["host_peak_bytes"] > 0
+        ]
+        upper = 1.25
+        if total and host_rows:
+            upper = min(upper, max(1.10, (total * 0.60) / max(host_rows)))
+    step_cap = factor * 1.20 if key == "peak_correction" else upper
+    raw_next = factor * observed * 1.1 / predicted
+    saved[key] = round(min(upper, step_cap, max(factor, raw_next)), 3)
     store.set("calibration", saved)
     return saved[key]
+
+
+def relax_peak(store, observed_bytes, raw_predicted_bytes):
+    """Gradually relax a stale host peak_correction after clean completed slices
+    prove actual footprint stays well below the inflated envelope."""
+    if not observed_bytes or not raw_predicted_bytes or raw_predicted_bytes <= 0:
+        return None
+    saved = store.get("calibration") or {}
+    factor = saved.get("peak_correction") or 1.0
+    if factor <= 1.0:
+        return None
+    target = max(1.0, (observed_bytes * 1.05) / raw_predicted_bytes)
+    if target >= factor:
+        return None
+    relaxed = round((factor + target) / 2.0, 3)
+    if relaxed <= 1.02:
+        saved.pop("peak_correction", None)
+        store.set("calibration", saved)
+        return 1.0
+    if relaxed < factor:
+        saved["peak_correction"] = relaxed
+        store.set("calibration", saved)
+        return relaxed
+    return None
 
 
 def choose_size(config, calibration, sample, pressure_data):
     if sample.pressure == "critical":
         return None
-    calibration = corrected(calibration)
+    result = _choose_size(config, corrected(calibration), sample, pressure_data)
+    if result is not None:
+        return result
+    # Never let a stale host peak_correction > 1.0 permanently lock out a model
+    # whose raw calibrated envelope fits comfortably in free RAM.
+    if isinstance(calibration, dict) and (calibration.get("peak_correction") or 1.0) > 1.0:
+        raw_cal = dict(calibration)
+        raw_cal.pop("peak_correction", None)
+        return _choose_size(config, corrected(raw_cal), sample, pressure_data)
+    return None
+
+
+def _choose_size(config, calibration, sample, pressure_data):
+    if sample.pressure == "critical":
+        return None
     rows = [
         r
         for r in (calibration or {}).get("rows", [])

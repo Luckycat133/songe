@@ -698,6 +698,7 @@ def guard(
     prediction_error_bytes=0,
     device_prediction_error_bytes=0,
     projection=True,
+    on_rss=None,
 ):
     """Block until exit, polling RAM/VRAM; callbacks receive measured Memory.
 
@@ -796,6 +797,9 @@ def guard(
                 if hasattr(platform, "process_bytes")
                 else None
             )
+            if rss is not None and on_rss is not None:
+                with contextlib.suppress(Exception):
+                    on_rss(rss)
             if initial_rss is None and rss is not None:
                 initial_rss = rss
             swapped = (
@@ -946,20 +950,26 @@ def guard(
                 rule = "process_paging"
             elif paging and sustained_paging(paging, now):
                 rule = "attributed_paging"
-            elif need is not None and memory.available - need < margin:
+            elif (
+                need is not None
+                and memory.available - need < margin
+                and (memory.pressure != "normal" or memory.available < 3 * margin)
+            ):
                 rule = "predicted_margin"
             # Past its prediction (and its error), a child may grow by as
             # much again as it has overrun so far. It stops when the room left
             # would not hold twice that; an overrun of a few percent with room
             # to spare is no danger (live: 7.0 GB over 6.7 GB with 147 GB
             # free, 10.5 GB over 9.9 GB with 23.8 GB of the card free; each
-            # stop cost a reload).
+            # stop cost a reload). Also skip speculative kills when pressure is
+            # normal and at least 3x margin RAM is still genuinely free.
             elif (
                 predicted_peak_bytes is not None
                 and rss is not None
                 and rss > predicted_peak_bytes + prediction_error_bytes
                 and memory.available - margin
                 < 2 * (rss - predicted_peak_bytes)
+                and (memory.pressure != "normal" or memory.available < 3 * margin)
             ):
                 rule = "prediction_exceeded"
             elif any(

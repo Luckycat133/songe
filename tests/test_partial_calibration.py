@@ -849,10 +849,11 @@ def test_a_slice_that_outgrew_its_prediction_resizes_the_next(config, store):
             },
         }
     }
-    assert learn_peak(store, stop) == 1.375
+    # Host peak_correction step growth is capped at 1.20x per stop (raw 1.375 -> 1.2).
+    assert learn_peak(store, stop) == 1.2
     scaled = corrected(store.get("calibration"))
-    assert scaled["rows"][0]["host_peak_bytes"] == 13_750
-    assert scaled["teacher_rows"][0]["host_peak_bytes"] == 11_000
+    assert scaled["rows"][0]["host_peak_bytes"] == 12_000
+    assert scaled["teacher_rows"][0]["host_peak_bytes"] == 9_600
     assert learn_peak(store, {"stop_reason": {"rule": "memory_margin"}}) is None
     # The live record nests the first alarm under observed["trigger"].
     store.set("calibration", store.get("calibration") | {"peak_correction": 1.0})
@@ -862,7 +863,7 @@ def test_a_slice_that_outgrew_its_prediction_resizes_the_next(config, store):
             "observed": {"trigger": stop["stop_reason"]["trigger"]},
         }
     }
-    assert learn_peak(store, nested) == 1.375
+    assert learn_peak(store, nested) == 1.2
 
 
 def test_a_slice_that_outgrew_its_gpu_prediction_resizes_the_next(config, store):

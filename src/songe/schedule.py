@@ -974,6 +974,18 @@ class Scheduler:
                         "stop",
                         "used more memory than measured · next run is sized for it",
                     )
+        elif (
+            code == 0
+            and not self.calibrating
+            and not self.exporting
+            and getattr(self, "guard_peak_rss", 0) > 0
+            and getattr(self, "guard_raw_host", 0) > 0
+        ):
+            last_slice = self.store.last_slice() or {}
+            if last_slice.get("units_done"):
+                from .sleep.sizing import relax_peak
+
+                relax_peak(self.store, self.guard_peak_rss, self.guard_raw_host)
         self.process = None
         self.exporting = False
         if self.calibrating:
@@ -1511,6 +1523,18 @@ class Scheduler:
                     except Exception:
                         logger.exception("memory_alarm_persistence_failed")
 
+                self.guard_peak_rss = 0
+                cal_factor = (
+                    (self.store.get("calibration") or {}).get("peak_correction") or 1.0
+                )
+                self.guard_raw_host = (
+                    int(host / cal_factor) if host and cal_factor > 0 else 0
+                )
+
+                def track_rss(rss_bytes):
+                    if rss_bytes > self.guard_peak_rss:
+                        self.guard_peak_rss = rss_bytes
+
                 self.guard_task = asyncio.create_task(
                     asyncio.to_thread(
                         guard,
@@ -1535,6 +1559,7 @@ class Scheduler:
                         else 0,
                         stop=self.guard_stop,
                         on_sample=self.observe_memory,
+                        on_rss=track_rss,
                         # Measuring what fits: real limits stop it, not a
                         # projection of the weights loading.
                         projection=not self.calibrating,

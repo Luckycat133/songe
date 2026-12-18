@@ -144,7 +144,7 @@ def test_prediction_remaining_need_reserves_learned_margin(monkeypatch):
         baseline=baseline,
         rss=[GB],
         predicted_peak_bytes=5 * GB,
-        margin=GB,
+        margin=2 * GB,
         events=True,
     )
     first = events[0][1].stop_reason
