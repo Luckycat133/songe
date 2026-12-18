@@ -12,7 +12,7 @@ import json
 import re
 
 from songe import cloud
-from songe.sleep import judged, evaluate
+from songe.sleep import evaluate, judged
 
 
 class Reply:

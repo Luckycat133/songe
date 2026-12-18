@@ -331,8 +331,9 @@ def asked_up_front(store, steps, before, after):
     comparing the pair. When there is more than one batch, the batches are
     asked concurrently (at most four at a time), each mapped back to its own
     items so a moment's two verdicts line up exactly."""
-    from .. import cloud
     from concurrent.futures import ThreadPoolExecutor
+
+    from .. import cloud
 
     if store is None or not batched(store):
         return {}
@@ -351,7 +352,7 @@ def asked_up_front(store, steps, before, after):
     got = {}
     if len(calls) > 1:
         with ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
-            for batch, found in zip(calls, pool.map(lambda b: _batch_verdicts(store, b), calls)):
+            for batch, found in zip(calls, pool.map(lambda b: _batch_verdicts(store, b), calls), strict=True):
                 for (s, side, _), value in zip(batch, found, strict=True):
                     got.setdefault(s["id"], [None, None])[side] = value
     else:

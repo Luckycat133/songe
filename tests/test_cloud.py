@@ -54,7 +54,7 @@ class Provider:
             # A batched judge call: one verdict per item.
             items = re.split(r"^### Item (\d+)\n", content, flags=re.M)
             out = []
-            for n, body_ in zip(items[1::2], items[2::2], strict=True):
+            for n, _body in zip(items[1::2], items[2::2], strict=True):
                 say = self.verdicts[self.answered % len(self.verdicts)]
                 self.answered += 1
                 out.append({"id": int(n), "follows": say})
