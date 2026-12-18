@@ -266,12 +266,9 @@ Answer:
 
 
 def batched(store):
-    """Whether this Dream's cloud judge answers many items in one call: an
-    agent CLI provider that may be asked now."""
-    from .. import cloud
-
-    use, _ = cloud_judge(store)
-    return bool(use) and cloud.load(store).agent
+    """Whether this Dream's cloud judge answers many items in one call: any
+    cloud provider that may be asked now (HTTP API as well as agent CLIs)."""
+    return bool(cloud_judge(store)[0])
 
 
 def item_for(n, step, answer):
@@ -309,19 +306,33 @@ def cloud_verdicts(store, asks):
     return [got.get(n) for n in range(1, len(asks) + 1)]
 
 
+def _batch_verdicts(store, batch):
+    """One batch's cloud verdicts, or a cloud.Unavailable for every item when
+    the batch can't be asked."""
+    from .. import cloud
+
+    try:
+        return cloud_verdicts(store, [(s, answer) for s, _, answer in batch])
+    except cloud.Unavailable as exc:
+        return [exc] * len(batch)
+
+
 def asked_up_front(store, steps, before, after):
     """{moment id: (verdict on the answer in use, on the candidate's), or
     the reason the cloud model couldn't be asked} for these moments, asked
     in batches (BATCH answers, BATCH_CHARS at most); {} when the cloud judge
-    is not a coding-agent CLI (outcome asks one answer per call itself).
+    is not usable (outcome asks one answer per call itself).
 
     Order: every moment's first answer, then every moment's second, the side
     alternating by moment (in use, candidate, in use, ...). A moment's two
     answers are then as far apart as the list allows (never side by side
     with two moments or more, in separate calls with BATCH or more), and a
     position says nothing about which version wrote it: nothing invites
-    comparing the pair."""
+    comparing the pair. When there is more than one batch, the batches are
+    asked concurrently (at most four at a time), each mapped back to its own
+    items so a moment's two verdicts line up exactly."""
     from .. import cloud
+    from concurrent.futures import ThreadPoolExecutor
 
     if store is None or not batched(store):
         return {}
@@ -338,13 +349,16 @@ def asked_up_front(store, steps, before, after):
         calls[-1].append((s, side, answer))
         size += length
     got = {}
-    for batch in calls:
-        try:
-            found = cloud_verdicts(store, [(s, answer) for s, _, answer in batch])
-        except cloud.Unavailable as exc:
-            found = [exc] * len(batch)
-        for (s, side, _), value in zip(batch, found, strict=True):
-            got.setdefault(s["id"], [None, None])[side] = value
+    if len(calls) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
+            for batch, found in zip(calls, pool.map(lambda b: _batch_verdicts(store, b), calls)):
+                for (s, side, _), value in zip(batch, found, strict=True):
+                    got.setdefault(s["id"], [None, None])[side] = value
+    else:
+        for batch in calls:
+            found = _batch_verdicts(store, batch)
+            for (s, side, _), value in zip(batch, found, strict=True):
+                got.setdefault(s["id"], [None, None])[side] = value
     out = {}
     for sid, (was, now) in got.items():
         failed = next((v for v in (was, now) if isinstance(v, cloud.Unavailable)), None)
@@ -376,40 +390,45 @@ def outcome(backend, step, before, after, store=None, asked=None, ask=None):
     found worse at any of 24 moments was refused as better on 3, worse on 8.
 
     With cloud learning on (store given), the cloud model is asked the same
-    question about each answer and decides; the local judge is still asked,
-    and its outcome kept beside it (how often they disagree is in the
-    record). A cloud reply that can't be read or a cloud model that can't be
-    asked leaves the decision to the local judge, with the reason kept.
-    asked: the cloud verdicts already asked in a batch (asked_up_front), or
-    the reason they couldn't be; None asks here, one answer per call, with
-    ask(step, answer) when the caller keeps verdicts (judge: one per
-    question a Dream). Returns (outcome, by) without a store, (outcome, by,
-    info) with one."""
+    question about each answer and decides. When the cloud verdicts come back
+    readable, the cloud decides alone and the redundant local base-model
+    checks are skipped entirely. A cloud reply that can't be read or a cloud
+    model that can't be asked leaves the decision to the local judge, with
+    the reason kept. asked: the cloud verdicts already asked in a batch
+    (asked_up_front), or the reason they couldn't be; None asks here, one
+    answer per call, with ask(step, answer) when the caller keeps verdicts
+    (judge: one per question a Dream). Returns (outcome, by) without a store,
+    (outcome, by, info) with one."""
     if identical(before, after):
         return ("tie", "same") if store is None else ("tie", "same", {})
-    was, now = does(backend, step, before), does(backend, step, after)
-    local = decided(was, now)
+
+    def local():
+        was, now = does(backend, step, before), does(backend, step, after)
+        return decided(was, now)
+
     if store is None:
-        return local
+        return local()
     if isinstance(asked, str):
-        return (*local, {"judge": "local", "cloud_unavailable": asked})
+        return (*local(), {"judge": "local", "cloud_unavailable": asked})
+
     if asked is not None:
         # Paid for already: used even if that batch spent the night's last call.
         cloud_was, cloud_now = asked
     else:
         use, why = cloud_judge(store)
         if not use:
-            return (*local, {"judge": "local"} | ({"cloud_unavailable": why} if why else {}))
+            return (*local(), {"judge": "local"} | ({"cloud_unavailable": why} if why else {}))
+
         from .. import cloud
 
         ask = ask or (lambda s, a: does_in_cloud(store, s, a))
         try:
             cloud_was, cloud_now = ask(step, before), ask(step, after)
         except cloud.Unavailable as exc:
-            return (*local, {"judge": "local", "cloud_unavailable": exc.reason})
+            return (*local(), {"judge": "local", "cloud_unavailable": exc.reason})
     if cloud_was is None or cloud_now is None:
-        return (*local, {"judge": "local", "cloud_unavailable": "a cloud verdict couldn't be read"})
-    return (*decided(cloud_was, cloud_now), {"judge": "cloud", "local": local[0]})
+        return (*local(), {"judge": "local", "cloud_unavailable": "a cloud verdict couldn't be read"})
+    return (*decided(cloud_was, cloud_now), {"judge": "cloud"})
 
 
 def decided(was, now):
@@ -469,12 +488,16 @@ LEARNED_SCENES = 3    # held-out scenes asked per lesson
 LEARNED_TOKENS = 128  # the candidate's answer there: a habit shows early
 
 
-def follows(backend, step, answer):
+def follows(backend, step, answer, store=None):
     """Does this answer, written without the lesson's note, do what the note
     asks as well as the teacher's stored answer (written with it)? The
     practice check's question (practice.prompts.CHANGES), asked of the
     original base in both orders: yes when it names this answer or both,
-    both times. The same action as the teacher's is a yes without asking."""
+    both times. The same action as the teacher's is a yes without asking.
+
+    With cloud learning on, the cloud model is asked once and decides; on
+    cloud.Unavailable or an unreadable verdict the local two-order check
+    decides instead."""
     from ..practice.prompts import CHANGES
 
     taught = {"text": (step.get("teacher_answer") or {}).get("content") or "", "tool_calls": []}
@@ -483,6 +506,25 @@ def follows(backend, step, answer):
     if not differs(taught, answer):
         return True
     request, guide = request_of(step) or "(not shown)", guide_of(step) or "(none)"
+    if store is not None and cloud_judge(store)[0]:
+        from .. import cloud
+
+        try:
+            reply = cloud.complete(
+                store,
+                [{"role": "user", "content": CHANGES.format(request=request, guide=guide,
+                                                            a=shown(taught), b=shown(answer))}],
+                purpose="judge", max_tokens=CLOUD_TOKENS,
+            )
+        except cloud.Unavailable:
+            reply = None
+        if reply is not None:
+            found = verdict_of(reply.text, False)
+            if found in ("after", "both"):
+                return True
+            if found in ("before", "neither"):
+                return False
+            # unreadable: fall through to the local two-order check
     # Yes when it names this answer or both in one order at least. Asked for
     # both orders, a judge that names whichever answer comes first fails an
     # answer it cannot tell from the teacher's, which is "as well as the
@@ -498,7 +540,7 @@ def follows(backend, step, answer):
     return named > 0
 
 
-def learned(backend, journal, lessons, scenes, name, check):
+def learned(backend, journal, lessons, scenes, name, check, store=None):
     """Which of the prompt's lessons the loaded candidate follows without
     their note: [{"id", "text", "signals", "scenes", "follows", "learned"}].
 
@@ -531,7 +573,7 @@ def learned(backend, journal, lessons, scenes, name, check):
             passed += bool(journal.unit(
                 f"learned-{name}-{step['id']}",
                 lambda step=step, beside=beside: follows(
-                    backend, step, write(backend, step, LEARNED_TOKENS, notes=beside)
+                    backend, step, write(backend, step, LEARNED_TOKENS, notes=beside), store=store
                 ),
             ))
         out.append({"id": lesson.get("id"), "text": lesson.get("text"), "signals": list(lesson.get("signals") or []),
@@ -551,7 +593,7 @@ def learned_lessons(backend, journal, store, name, check):
     for s in practice_steps(store, split="held_out"):
         for member in same.get(s["signal_id"], [s["signal_id"]]):
             scenes.setdefault(member, []).append(s)
-    return learned(backend, journal, quick.active(store), scenes, name, check)
+    return learned(backend, journal, quick.active(store), scenes, name, check, store=store)
 
 
 def kept_back(lessons, rows, session):
@@ -606,7 +648,7 @@ def summary(rows):
         out["judges"] = {
             "cloud": len(cloud),
             "local": len(judged) - len(cloud),
-            "disagreed": sum(r.get("local") != r["outcome"] for r in cloud),
+            "disagreed": sum(r.get("local") is not None and r.get("local") != r["outcome"] for r in cloud),
             "cloud_unavailable": next((r["cloud_unavailable"] for r in judged if r.get("cloud_unavailable")), None),
         }
     return out

@@ -467,6 +467,7 @@ def evaluate(
     views=None,
     kept_as=None,
     rows=True,
+    prefilled_texts=None,
 ):
     """Gate rows for one version against the frozen base.
 
@@ -481,6 +482,7 @@ def evaluate(
     rows=False: only the "not broken" measure; returns its value (a later
     call with the same checkpoint goes on to the held-out rows)."""
     checkpoint = {} if checkpoint is None else checkpoint
+    drift_refs_list = list(drift_refs)
 
     def kept_drift(kind, r, into):
         """The drift KL at r, its shape appended to into; both kept for the
@@ -501,7 +503,7 @@ def evaluate(
     # check begun before these were kept).
     set_shapes = checkpoint.setdefault("drift_set_shapes", [])
     set_shapes.extend([None] * (len(drift_set) - len(set_shapes)))
-    for r in list(drift_refs)[len(drift_set) :]:
+    for r in drift_refs_list[len(drift_set) :]:
         if identical:
             drift_set.append(0.0)
             set_shapes.append(None)
@@ -509,10 +511,23 @@ def evaluate(
         getattr(candidate, "boundary", candidate.check)()
         drift_set.append(kept_drift("drift", r, set_shapes))
         commit()
+        # Sequential early stopping: once the drift set is large enough and its
+        # interval is tight enough versus the limit, stop measuring the rest.
+        if len(drift_set) >= max(getattr(candidate.config, "min_drift", 10) + 6, 16):
+            limit = getattr(candidate.config, "general_drift_limit", 0.05)
+            if limit > 0:
+                _, decided = drift_choice(None, drift_set, drift_refs_list[:len(drift_set)], candidate.config)
+                if decided.get("source") == "drift":
+                    iv = decided.get("interval") or [None, None]
+                    if iv[0] is not None and iv[1] is not None:
+                        if (iv[1] - iv[0]) <= limit * 0.4 and (
+                            iv[1] <= limit * 0.8 or iv[0] >= limit * 1.1
+                        ):
+                            break
     drifts = checkpoint.setdefault("drifts", [])
     shapes = checkpoint.setdefault("drifts_shapes", [])
     shapes.extend([None] * (len(drifts) - len(shapes)))
-    _, decided = drift_choice(None, drift_set, list(drift_refs), candidate.config)
+    _, decided = drift_choice(None, drift_set, drift_refs_list[:len(drift_set)], candidate.config)
     if decided["source"] != "drift":
         # The bundled prompts, with the same samples for every version: a
         # candidate cannot pass by choosing easier generated sequences.
@@ -528,7 +543,7 @@ def evaluate(
             commit()
     commit()
     drift, checkpoint["drift_check"] = drift_choice(
-        mean(drifts) if drifts else None, drift_set, list(drift_refs), candidate.config
+        mean(drifts) if drifts else None, drift_set, drift_refs_list[:len(drift_set)], candidate.config
     )
     if not rows:
         return drift
@@ -536,12 +551,16 @@ def evaluate(
     decode = getattr(candidate, "sample_text", None) if identical else None
     for r in refs[len(rows) :]:
         getattr(candidate, "boundary", candidate.check)()
+        text = None
+        if prefilled_texts is not None and r["id"] in prefilled_texts:
+            text = prefilled_texts[r["id"]]
+        elif callable(decode) and r.get("sampled_now"):
+            text = decode(r["y"])
         # A first Dream's incumbent is the original base: its reference is
         # already its own sampled answer, if written in this check. Old cached
         # references may predate runtime/sampling changes and are sampled anew.
-        measured = kept(kept_as, "row", r, lambda r=r: measure_row(
-            base, candidate, r, views,
-            **({"text": decode(r["y"])} if callable(decode) and r.get("sampled_now") else {}),
+        measured = kept(kept_as, "row", r, lambda r=r, text=text: measure_row(
+            base, candidate, r, views, text=text,
         ))
         rows.append({"id": r["id"], "conversation": r["conversation"], "drift": drift, **measured})
         commit()

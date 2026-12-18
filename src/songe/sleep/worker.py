@@ -70,6 +70,28 @@ def general_steps():
     ]
 
 
+def _raw_texts(backend, answers_map):
+    """Decode each kept answer's tokens to text, so a later measure can reuse
+    it instead of resampling (prefilled). tokens come from backend.sample_text
+    or the tokenizer; falls back to ans["text"] when there are no tokens."""
+    out = {}
+    for sid, ans in answers_map.items():
+        tokens = ans.get("tokens") or []
+        if tokens:
+            sample_text = getattr(backend, "sample_text", None)
+            if callable(sample_text):
+                out[sid] = sample_text(tokens)
+            else:
+                try:
+                    out[sid] = backend.tokenizer.decode(tokens, skip_special_tokens=False)
+                except TypeError:
+                    # Some tokenizers' decode does not take skip_special_tokens.
+                    out[sid] = backend.tokenizer.decode(tokens)
+        else:
+            out[sid] = ans.get("text")
+    return out
+
+
 def preview(config, store):
     from ..experience import refresh
 
@@ -481,6 +503,8 @@ def run(
         step_seconds, score_seconds = work_costs(config, store.get("calibration"))
 
         shown = {}
+        before_raw = {}
+        scale_raw_answers = {}
 
         def data_progress(phase, completed, total, seconds_per_unit, live=None):
             if phase == "train" and shown.get(phase) != completed:
@@ -1008,7 +1032,7 @@ def run(
             # read another way are not comparable, so they are not resumed.
             return name + "-r2-" + gate_key(heldout + anchors + drift_set)
 
-        def measured(name, candidate, identical=False, kept_as=None, rows=True):
+        def measured(name, candidate, identical=False, kept_as=None, rows=True, prefilled_texts=None):
             name = pass_name(name)
             cache = journal.load(name, {})
 
@@ -1033,6 +1057,7 @@ def run(
                 views=views,
                 kept_as=kept_as,
                 rows=rows,
+                prefilled_texts=prefilled_texts,
             )
             measured_rows = result if rows else []
             # Which "not broken" measure gated, and why (see evaluate), and
@@ -1082,7 +1107,12 @@ def run(
             # The incumbent is the original when it has no adapter: its drift
             # from it is zero.
             return measured(
-                "before", backend, identical=not incumbent_adapter, kept_as=kept_incumbent, rows=rows
+                "before",
+                backend,
+                identical=not incumbent_adapter,
+                kept_as=kept_incumbent,
+                rows=rows,
+                prefilled_texts=before_raw,
             )
 
         # Its "not broken" measure now; its held-out rows only when a
@@ -1115,6 +1145,8 @@ def run(
                 before_answers = judged.answers(
                     backend, journal, moments, "before", check, kept_as=kept_incumbent, notes=notes_now
                 )
+                if not notes_now:
+                    before_raw = _raw_texts(backend, before_answers)
             except (Interrupted, MemoryError):
                 raise
             except Exception as exc:  # noqa: BLE001 - judging falls back, never fails the Dream
@@ -1188,6 +1220,8 @@ def run(
                     after_answers = judged.answers(
                         backend, journal, moments, name, check, notes=staying
                     )
+                    if not staying:
+                        scale_raw_answers[scale] = _raw_texts(backend, after_answers)
                     rows = judged.judge(
                         backend, journal, moments, before_answers, after_answers, name, check,
                         store=store)
@@ -1312,7 +1346,9 @@ def run(
                 return {"early": rejected.dict(), "judged": judged_rows}
             before = before_rows()
             scale_adapter(scale)
-            adapted = with_outcomes(measured(f"scale-{scale}", backend), verdicts)
+            adapted = with_outcomes(
+                measured(f"scale-{scale}", backend, prefilled_texts=scale_raw_answers.get(scale)), verdicts
+            )
             adapter_verdict = decide(
                 before,
                 adapted,

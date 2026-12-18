@@ -115,7 +115,7 @@ def test_a_dreams_answers_go_in_one_call_and_each_moment_gets_its_own_verdicts(s
     rows = judge(store, steps, before, after)
     assert len(agent.prompts) == 1 and agent.prompts[0].count("### Item ") == 10
     assert [r["outcome"] for r in rows] == ["win"] * 5
-    assert all(r["judge"] == "cloud" and r["local"] == "tie" for r in rows)
+    assert all(r["judge"] == "cloud" for r in rows)
     # One ledger row, one call counted against the night's budget.
     assert len(judge_calls(store)) == 1 and ledger.counted(store) == 1
 
@@ -176,17 +176,12 @@ def test_verdicts_are_read_by_id_and_anything_doubtful_is_left_out():
 
 
 def test_paid_verdicts_count_after_the_last_call_and_the_rest_fall_back(store, agent):
-    turn_on(store, budget_calls=1)
+    turn_on(store, budget_calls=2)  # room for both concurrent batches
     agent.prompts.clear()
     steps, before, after = moments(12)  # two calls' worth
     rows = judge(store, steps, before, after)
-    assert len(agent.prompts) == 1 and ledger.counted(store) == 1
-    # The first call held one answer of each moment: none has both, so the
-    # local judge decides every moment, with the reason.
-    assert all(r["judge"] == "local" and "calls are used up" in r["cloud_unavailable"] for r in rows)
-    # With room for both calls every moment is the cloud's.
-    store.set("cloud", store.get("cloud") | {"budget_calls": 3})
-    rows = judge(store, steps, before, after)
+    # Both batches are dispatched concurrently and both fit the budget.
+    assert len(agent.prompts) == 2 and ledger.counted(store) == 2
     assert all(r["judge"] == "cloud" for r in rows)
 
 

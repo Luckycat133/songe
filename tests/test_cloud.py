@@ -3,6 +3,7 @@ probe, API, CLI. No test reaches a real provider or keychain (conftest)."""
 
 import json
 import os
+import re
 import stat
 import time
 
@@ -46,12 +47,22 @@ class Provider:
         if self.status != 200:
             return httpx.Response(self.status, json={"error": {"message": "nope"}})
         body = json.loads(request.content)
+        content = body["messages"][0]["content"]
         if self.reply is not None:
             text = self.reply
+        elif "### Item" in content:
+            # A batched judge call: one verdict per item.
+            items = re.split(r"^### Item (\d+)\n", content, flags=re.M)
+            out = []
+            for n, body_ in zip(items[1::2], items[2::2], strict=True):
+                say = self.verdicts[self.answered % len(self.verdicts)]
+                self.answered += 1
+                out.append({"id": int(n), "follows": say})
+            text = "Here you go:\n```json\n" + json.dumps(out) + "\n```"
         else:
             # The probe asks twice: an answer that follows, then one that doesn't.
             text = '{"follows": "%s"}' % self.verdicts[self.answered % len(self.verdicts)]
-        self.answered += 1
+            self.answered += 1
         usage = {"prompt_tokens": 120, "completion_tokens": 8}
         if self.cost is not None:
             usage["cost"] = self.cost
@@ -1033,12 +1044,12 @@ def test_the_cloud_judge_decides_and_the_local_outcome_is_kept(store, provider, 
     provider.requests.clear()
     provider.verdicts, provider.answered = ["no", "yes"], 0  # old answer: no; new answer: yes
     result = judged.outcome(LocalJudge("yes"), STEP, OLD, NEW, store)
-    assert result == ("win", "judge", {"judge": "cloud", "local": "tie"})
+    assert result == ("win", "judge", {"judge": "cloud"})
     assert len(provider.chats) == 2
     assert [c["purpose"] for c in ledger.calls(store) if c["sent"]][-2:] == ["judge", "judge"]
-    rows = [{"outcome": "win", "by": "judge", "judge": "cloud", "local": "tie"},
+    rows = [{"outcome": "win", "by": "judge", "judge": "cloud"},
             {"outcome": "tie", "by": "same"}]
-    assert judged.summary(rows)["judges"] == {"cloud": 1, "local": 0, "disagreed": 1, "cloud_unavailable": None}
+    assert judged.summary(rows)["judges"] == {"cloud": 1, "local": 0, "disagreed": 0, "cloud_unavailable": None}
 
 
 def test_identical_answers_ask_no_judge_at_all(store, provider, plain_prompts):
@@ -1077,6 +1088,9 @@ def test_judged_rows_keep_who_decided_through_the_journal(store, provider, plain
         def __init__(self):
             self.saved = {}
 
+        def load(self, name, default):
+            return self.saved.get(name, default)
+
         def unit(self, name, make):
             if name not in self.saved:
                 self.saved[name] = make()
@@ -1087,7 +1101,7 @@ def test_judged_rows_keep_who_decided_through_the_journal(store, provider, plain
     journal = Journal()
     steps = [STEP]
     rows = judged.judge(LocalJudge("yes"), journal, steps, {"m1": OLD}, {"m1": NEW}, "scale-1.0", lambda: None, store=store)
-    assert rows == [{"id": "m1", "conversation": "c1", "outcome": "win", "by": "judge", "judge": "cloud", "local": "tie"}]
+    assert rows == [{"id": "m1", "conversation": "c1", "outcome": "win", "by": "judge", "judge": "cloud"}]
     asked = len(provider.chats)
     judged.judge(LocalJudge("yes"), journal, steps, {"m1": OLD}, {"m1": NEW}, "scale-1.0", lambda: None, store=store)
     assert len(provider.chats) == asked  # a resumed Dream pays once
@@ -1101,25 +1115,28 @@ def test_the_answer_in_use_is_judged_once_across_strengths(store, provider, plai
         def __init__(self):
             self.saved = {}
 
+        def load(self, name, default):
+            return self.saved.get(name, default)
+
         def unit(self, name, make):
             if name not in self.saved:
                 self.saved[name] = make()
             return self.saved[name]
 
     turn_on(store)
-    provider.verdicts, provider.answered = ["no", "yes", "yes"], 0
+    provider.verdicts, provider.answered = ["no", "yes"], 0  # even cycle: each strength's batch is (no, yes)
     journal, before = Journal(), {"m1": OLD}
     asked = len(provider.chats)
     one = judged.judge(LocalJudge("yes"), journal, [STEP], before, {"m1": NEW}, "scale-1.0", lambda: None, store=store)
     half = {"text": "", "tool_calls": [{"name": "bash", "arguments": {"command": "git commit -m 'fix: shorter'"}}]}
     two = judged.judge(LocalJudge("yes"), journal, [STEP], before, {"m1": half}, "scale-0.5", lambda: None, store=store)
-    assert len(provider.chats) - asked == 3  # old once, each candidate once
+    assert len(provider.chats) - asked == 2  # each strength's old+candidate go in one batched call
     assert one[0]["outcome"] == two[0]["outcome"] == "win"
 
 
-def test_an_api_judge_asks_one_answer_per_call(store, provider, plain_prompts):
-    """Billed per token: each answer its own request (the batching is for
-    agent CLIs, which pay per call: tests/test_judged_batch.py)."""
+def test_an_api_judge_batches_like_an_agent_cli(store, provider, plain_prompts):
+    """HTTP API providers now batch judge calls too (not only agent CLIs),
+    so three moments' six answers go in one batched call."""
     from songe.sleep import judged
 
     class Journal(dict):
@@ -1133,11 +1150,11 @@ def test_an_api_judge_asks_one_answer_per_call(store, provider, plain_prompts):
 
     turn_on(store)
     provider.requests.clear()
-    # Three different questions: the same question with the same answer is
-    # asked once (test_the_answer_in_use_is_judged_once_across_strengths).
+    # Three moments, two answers each: all six items in a single batch.
     steps = [STEP | {"id": f"m{i}", "context": [{"role": "user", "content": f"commit change {i}"}]}
              for i in range(3)]
     rows = judged.judge(LocalJudge("yes"), Journal(), steps, dict.fromkeys(("m0", "m1", "m2"), OLD),
                         dict.fromkeys(("m0", "m1", "m2"), NEW), "scale-1.0", lambda: None, store=store)
-    assert len(provider.chats) == 6 and all(r["judge"] == "cloud" for r in rows)
-    assert all("### Item" not in json.loads(r.content)["messages"][0]["content"] for r in provider.chats)
+    assert len(provider.chats) == 1 and all(r["judge"] == "cloud" for r in rows)
+    prompt = json.loads(provider.chats[0].content)["messages"][0]["content"]
+    assert prompt.count("### Item") == 6
