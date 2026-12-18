@@ -50,6 +50,7 @@ What changed in each release of Songe, from the pull requests merged into
 - Captured records whose optional tool lists are null are read as empty
   (#374).
 - Dependencies: the python group updated (#375).
+- Live status and snapshot reporting now use a running night's canonical `model_id` for scoping, config lookup, and activity reporting when `scheduler.active_model` is missing or stale.
 
 ### Docs
 - README, DESIGN and ROADMAP agree on Ollama, Linux and Windows support,
