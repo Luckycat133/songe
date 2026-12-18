@@ -392,11 +392,42 @@ def drift_steps(store):
                     "source_id": exchange,
                 }
             )
-    # Bounded like the test moments: each session's sampled successes, the
-    # newest sessions first, DRIFT_MAX at most (every success in history
-    # made the check grow with it).
-    steps = gate_moments(steps)
-    return steps[-DRIFT_MAX:]
+    # Prefer compact moments spread across recent sessions so drift checks
+    # stay bounded on long histories without dropping older sessions.
+    by_conv, conv_pos = {}, {}
+    for idx, s in enumerate(steps):
+        conv = s["conversation"]
+        by_conv.setdefault(conv, []).append(s)
+        conv_pos[conv] = idx
+
+    def recency_key(source_id):
+        return (1, source_id, "") if isinstance(source_id, int) else (0, 0, str(source_id))
+
+    conv_order = sorted(
+        by_conv,
+        key=lambda c: (max(recency_key(s["source_id"]) for s in by_conv[c]), conv_pos[c]),
+        reverse=True,
+    )
+
+    def compact_key(step):
+        size = len(json.dumps(step["context"], ensure_ascii=False)) + len(
+            json.dumps(step["tools"], ensure_ascii=False)
+        )
+        return (size, recency_key(step["source_id"]))
+
+    buckets = [
+        sorted(by_conv[c], key=compact_key)[:MOMENTS_PER_CONVERSATION]
+        for c in conv_order
+    ]
+
+    selected = []
+    for round_idx in range(MOMENTS_PER_CONVERSATION):
+        for bucket in buckets:
+            if round_idx < len(bucket):
+                selected.append(bucket[round_idx])
+                if len(selected) >= DRIFT_MAX:
+                    return selected
+    return selected
 
 
 def bookkeeping(store, mode="dreams"):
