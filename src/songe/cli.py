@@ -216,6 +216,29 @@ def detect_agent_binding(home=None):
     return "", ""
 
 
+def opencode_is_v2(which=None, run=None):
+    """Whether the installed opencode is version 2 or later.
+
+    Runs the path which() found: on Windows npm installs opencode.cmd, and
+    CreateProcess cannot find that by its bare name (#449). An opencode that
+    cannot say its version is treated like an older one, never stops init.
+    Looked up at call time, so a patched shutil.which or subprocess.run holds.
+    """
+    which = which or shutil.which
+    run = run or subprocess.run
+    executable = which("opencode")
+    if not executable:
+        return False
+    try:
+        result = run(
+            [executable, "--version"], capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.search(r"(\d+)\.", result.stdout or "")
+    return bool(match and int(match[1]) >= 2)
+
+
 def trainable_support(config, ref, platform):
     from .models.library import support
 
@@ -620,13 +643,7 @@ def initialize(args, root):
             if config.upstream == "llamacpp" and not config.server_command:
                 config.server_command = llama_cpp_command()
             provision_endpoint(config)
-    v2 = False
-    if shutil.which("opencode"):
-        result = subprocess.run(
-            ["opencode", "--version"], capture_output=True, text=True, timeout=10
-        )
-        match = re.search(r"(\d+)\.", result.stdout)
-        v2 = bool(match and int(match[1]) >= 2)
+    v2 = opencode_is_v2()
     changes = agents.proposed(
         config, default=default_choice(args), opencode_v2=v2, root=root
     )
@@ -648,12 +665,12 @@ def initialize(args, root):
     # songe/songe/<name>), so the words name the provider, not a prefix (#72).
     rows = [("Models", f"{count} from {server}, listed under Songe")]
     shown = set()
-    for path, _, result, _ in changes:
+    for path, _, written, _ in changes:
         adapter = agents.adapter_for(path)
         if adapter is None or adapter.name in shown:
             continue  # One row per agent, however many files it has.
         shown.add(adapter.name)
-        picked = json.loads(result).get("model") if adapter.name == "opencode" else None
+        picked = json.loads(written).get("model") if adapter.name == "opencode" else None
         if isinstance(picked, str) and picked.startswith("songe/"):
             # opencode shows it as songe/songe/<name>; the name alone is
             # what the user finds under Songe (#72).

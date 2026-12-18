@@ -50,6 +50,7 @@ What changed in each release of Songe, from the pull requests merged into
 - Captured records whose optional tool lists are null are read as empty
   (#374).
 - Dependencies: the python group updated (#375).
+- Live status and snapshot reporting now use a running night's canonical `model_id` for scoping, config lookup, and activity reporting when `scheduler.active_model` is missing or stale.
 - Host `peak_correction` is now bounded, decays back toward `1.0` after clean slices, and falls back to raw calibration when an inflated factor would lock out a model; speculative `predicted_margin` and `prediction_exceeded` stops no longer fire under normal memory pressure with at least 3x margin free.
 
 ### Docs
