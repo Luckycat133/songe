@@ -624,3 +624,63 @@ def test_train_step_non_streaming_head_uses_teacher_for_hindsight_and_base_for_a
     assert count == 2 and val >= 0.0
     assert contexts_entered == [expected_ctx, expected_ctx]
 
+
+def test_prefix_state_and_frozen_work_with_stubbed_cache_module(monkeypatch):
+    """Regression for CI environments (e.g. test_training_batches) that inject
+    only sys.modules['mlx_lm.models.cache'] without installing parent mlx_lm."""
+    import sys
+    import types
+
+    class StubKVCache:
+        def __init__(self):
+            self.keys = None
+            self.values = None
+            self.offset = 0
+
+        @property
+        def state(self):
+            return self.keys, self.values
+
+    class StubArraysCache:
+        def __init__(self, size):
+            self.cache = [None] * size
+
+        @property
+        def state(self):
+            return self.cache
+
+    stub_cache = types.ModuleType("mlx_lm.models.cache")
+    stub_cache.KVCache = StubKVCache
+    stub_cache.ArraysCache = StubArraysCache
+    stub_cache.make_prompt_cache = lambda model: [StubKVCache()]
+
+    # Hide parent mlx_lm packages just like Linux CPU CI without mlx_lm installed.
+    for mod_name in [k for k in list(sys.modules) if k == "mlx_lm" or k.startswith("mlx_lm.")]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.cache", stub_cache)
+    # Prevent importing real mlx_lm from disk even if installed locally.
+    monkeypatch.setitem(sys.modules, "mlx_lm", None)
+
+    class TinyInner(nn.Module):
+        def __call__(self, x, cache=None):
+            if cache is not None:
+                c = cache[0]
+                t = x.shape[1]
+                k = mx.ones((1, 1, t, 4))
+                c.keys = k if c.keys is None else mx.concatenate([c.keys, k], axis=2)
+                c.values = k if c.values is None else mx.concatenate([c.values, k], axis=2)
+                c.offset += t
+            return mx.zeros((1, x.shape[1], 4))
+
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = TinyInner()
+
+    backend = _bare_backend(TinyModel())
+    state = backend.prefix_state([1, 2, 3])
+    assert state is not None and len(state) == 1 and state[0].offset == 3
+    frozen_cache = backend.frozen(state)
+    assert len(frozen_cache) == 1 and frozen_cache[0].offset == 3
+
+

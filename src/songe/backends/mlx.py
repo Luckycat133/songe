@@ -202,10 +202,11 @@ class Backend:
 
         Returns None when the model's cache kinds cannot be frozen this way;
         the caller then backpropagates through the whole prompt."""
-        import mlx_lm.models.cache as cache_mod
+        import sys
+
         from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
 
-        cache_list_cls = getattr(cache_mod, "CacheList", None)
+        cache_list_cls = getattr(sys.modules.get("mlx_lm.models.cache"), "CacheList", None)
 
         def supported(c):
             if type(c) in (KVCache, ArraysCache):
@@ -242,10 +243,11 @@ class Backend:
         RoPE positions or feed end-of-sequence recurrent states into backward
         recomputation.
         """
-        import mlx_lm.models.cache as cache_mod
+        import sys
+
         from mlx_lm.models.cache import ArraysCache, KVCache
 
-        cache_list_cls = getattr(cache_mod, "CacheList", None)
+        cache_list_cls = getattr(sys.modules.get("mlx_lm.models.cache"), "CacheList", None)
         mx = self.mx
 
         class Frozen:
