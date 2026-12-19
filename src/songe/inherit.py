@@ -64,20 +64,40 @@ def importable(store):
     # Removed on any model, never offered: not from another model either.
     gone = list(quick.state(store)["removed"]) + [r for source in others for r in quick.state(source)["removed"]]
     out, offered = [], []  # offered: [ids, texts, [cluster, off]]
+    taken_idx = quick.SimilarityIndex()
+    for other in taken + gone:
+        taken_idx.add(other, True)
+    offered_by_id = {}
+    offered_idx = quick.SimilarityIndex()
     for source in others:
         found = []
         for group, off in lessons.lesson_groups(source, lessons.kept_scenes(source), trained=True):
             ids = {s["id"] for s in group}
             texts = {s["lesson"] for s in group} | {s.get("lesson_read") or s["lesson"] for s in group}
-            if ids & taken_ids or any(quick.similar(t, other) for t in texts for other in taken + gone):
+            if ids & taken_ids or any(taken_idx.any_match(t) for t in texts):
                 continue
-            same = next((o for o in offered if ids & o[0] or any(quick.similar(t, u) for t in texts for u in o[1])), None)
+            best = None
+            for sid in ids:
+                hit = offered_by_id.get(sid)
+                if hit is not None and (best is None or hit[0] < best[0]):
+                    best = hit
+            for t in texts:
+                hit = offered_idx.first_match(t)
+                if hit is not None and (best is None or hit[0] < best[0]):
+                    best = hit
+            same = best[1] if best is not None else None
             if same:
                 # Offered once, from the newest model; turned off on any, it comes over off.
                 same[2][1] = same[2][1] or off
                 continue
             entry = [group, off]
-            offered.append([ids, texts, entry])
+            pos = len(offered)
+            record = [ids, texts, entry]
+            offered.append(record)
+            for sid in ids:
+                offered_by_id.setdefault(sid, (pos, record))
+            for t in texts:
+                offered_idx.add(t, (pos, record))
             found.append(entry)
         if found:
             out.append((source, found))
