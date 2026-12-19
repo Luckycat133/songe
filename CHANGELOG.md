@@ -38,6 +38,7 @@ What changed in each release of Songe, from the pull requests merged into
   sets (#422).
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
+- Deep Dream check resumes now persist per-scale `kept_back` lessons and judged answer names, preserve cloud-judge fields across fused evaluation, load the reported scale before fallback answers (fixing `0.0` tie selection), and detect/parse tool calls using the tokenizer's own parser delimiters while ignoring `<think>` blocks.
 
 ### Machines and model servers
 - Long checks no longer leave memory held by the built-in model server piling up between rows, which could stop a Dream that was within its predicted memory.

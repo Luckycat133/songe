@@ -1162,8 +1162,26 @@ def run(
         # habit fell from 10 of 16 test requests to 2).
         kept_back, judged_as = {}, {}
 
+        def _judged_state(scale):
+            saved = journal.load(pass_name(f"judged-state-{scale}"), None)
+            if isinstance(saved, dict):
+                if scale not in kept_back and isinstance(saved.get("kept_back"), list):
+                    kept_back[scale] = set(saved["kept_back"])
+                if scale not in judged_as and isinstance(saved.get("name"), str) and saved["name"]:
+                    judged_as[scale] = saved["name"]
+
+        def kept_back_for(scale):
+            if scale not in kept_back:
+                _judged_state(scale)
+            return kept_back.get(scale, set())
+
+        def judged_name_for(scale):
+            if scale not in judged_as:
+                _judged_state(scale)
+            return judged_as.get(scale, f"scale-{scale}")
+
         def learned_now(scale):
-            back = kept_back.get(scale, set())
+            back = kept_back_for(scale)
             return [
                 row | {"learned": row["learned"] and row["id"] not in back, "kept_back": row["id"] in back}
                 for row in judged.learned_lessons(backend, journal, store, f"scale-{scale}", check)
@@ -1182,6 +1200,7 @@ def run(
                 from ..reading.store import signals as lesson_signals
 
                 session = {s["id"]: s.get("session") for s in lesson_signals(store)}
+                kept_back[scale] = set()
                 name = f"scale-{scale}"
                 while True:
                     staying, gone = notes_beside(scale)
@@ -1197,6 +1216,10 @@ def run(
                     kept_back.setdefault(scale, set()).update(back)
                     name = f"scale-{scale}-kept-{len(kept_back[scale])}"
                 judged_as[scale] = name
+                journal.commit(
+                    pass_name(f"judged-state-{scale}"),
+                    {"kept_back": sorted(kept_back.get(scale, ())), "name": name},
+                )
                 return {r["id"]: r | {"served": True, "learned": gone} for r in rows}
             except (Interrupted, MemoryError):
                 raise
@@ -1344,9 +1367,7 @@ def run(
                 journal.phase = "gate"
                 # The fused model is the same candidate: the judged outcomes stand.
                 outcomes = {r["id"]: r for r in adapted if r.get("outcome")}
-                return [r | ({k: outcomes[r["id"]][k] for k in ("outcome", "by", "served", "learned")
-                              if k in outcomes[r["id"]]} if r["id"] in outcomes else {})
-                        for r in measured(f"fused-evaluation-{scale}", fused)]
+                return with_outcomes(measured(f"fused-evaluation-{scale}", fused), outcomes)
             finally:
                 del fused
                 gc.collect()
@@ -1461,19 +1482,22 @@ def run(
             # The report shows what the gate decided on: the judged moments of
             # the strength used, or, when none passed, the one that came
             # closest (live: half strength scored 6/1, the report showed 4/1).
-            shown = scale if scale is not None else max(
-                config.wake_scales,
-                key=lambda k: (scales.get(str(k)) or {}).get("heldout_change") or float("-inf"))
+            def _heldout_change(k):
+                value = (scales.get(str(k)) or {}).get("heldout_change")
+                return value if value is not None else float("-inf")
+
+            shown = scale if scale is not None else max(config.wake_scales, key=_heldout_change)
             rows = (scales.get(str(shown)) or {}).get("judged") or []
             if rows:
+                backend.scale_delta(baseline, trained, shown)
                 after_answers = judged.answers(
-                    backend, journal, moments, judged_as.get(shown, f"scale-{shown}"), check,
+                    backend, journal, moments, judged_name_for(shown), check,
                     notes=notes_beside(shown)[0],
                 )
                 record["examples"] = judged.examples(moments, before_answers, after_answers, rows)
                 record["improved"] = judged.summary(rows)
                 record["judged"] = rows
-                if scale is not None:
+                if scale is not None and scale != shown:
                     backend.scale_delta(baseline, trained, scale)
             store.night(night, record=record)
         if config.learning == "dreams":

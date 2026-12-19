@@ -45,36 +45,75 @@ def xml_call(segment, tools):
     return {"name": name, "arguments": arguments}
 
 
+def strip_thinking(text):
+    """Remove closed <think>...</think> blocks (or leading text before an
+    unmatched </think>) so reasoning text never confuses tool-call parsing."""
+    out = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    if "</think>" in out:
+        out = out.rsplit("</think>", 1)[1]
+    return out
+
+
+def tool_delimiters(tokenizer):
+    """(parser, start, end) for this tokenizer's installed tool parser, or
+    (None, '<tool_call>', '</tool_call>') when no parser is configured."""
+    parser = getattr(tokenizer, "tool_parser", None)
+    if not parser:
+        return None, "<tool_call>", "</tool_call>"
+    import importlib
+
+    start = getattr(tokenizer, "tool_call_start", None)
+    end = getattr(tokenizer, "tool_call_end", None)
+    if start is None or end is None:
+        module = importlib.import_module(parser.__module__)
+        if start is None:
+            start = getattr(module, "tool_call_start", "<tool_call>")
+        if end is None:
+            end = getattr(module, "tool_call_end", "</tool_call>")
+    return parser, start, end
+
+
+def has_tool_call(text, tokenizer):
+    """Whether visible (non-thinking) text carries tool-call markup for this
+    tokenizer's parser or the standard fallback protocols."""
+    body = strip_thinking(text)
+    parser, start, end = tool_delimiters(tokenizer)
+    if parser:
+        return (bool(start) and start in body) or (bool(end) and end in body)
+    return bool(re.search(r"<tool_call>|<\|tool_call|<function=", body))
+
+
 def health(text, tokenizer, tools, tool_step, repetition_ngram=4):
     calls = []
     valid = not tool_step
     supported, malformed = True, False
+    body = strip_thinking(text)
     if tool_step:
-        parser = getattr(tokenizer, "tool_parser", None)
+        parser, start, end = tool_delimiters(tokenizer)
         if parser:
             # Use the installed parser and its own family-specific delimiters.
-            import importlib
-
-            module = importlib.import_module(parser.__module__)
-            start = getattr(module, "tool_call_start", "<tool_call>")
-            end = getattr(module, "tool_call_end", "</tool_call>")
-            segments = re.findall(
-                re.escape(start) + r"(.*?)" + re.escape(end), text, re.S
-            )
+            if end:
+                segments = re.findall(
+                    re.escape(start) + r"(.*?)" + re.escape(end), body, re.S
+                )
+                malformed |= body.count(start) != len(segments) or body.count(end) != len(
+                    segments
+                )
+            elif start and start in body:
+                # Parsers without a closing token (e.g., Mistral's [TOOL_CALLS]).
+                segments = body.split(start)[1:]
+            else:
+                segments = []
             for segment in segments:
                 try:
                     result = parser(segment, tools)
                     calls.extend(result if isinstance(result, list) else [result])
                 except (ValueError, TypeError, KeyError):
                     malformed = True
-            malformed |= text.count(start) != len(segments) or text.count(end) != len(
-                segments
-            )
         if not parser:
             # Recognize the complete protocol, never JSON embedded in prose.
             # Unknown model-specific framing cannot certify tool health.
-            start, end = "<tool_call>", "</tool_call>"
-            segments = re.findall(start + r"(.*?)" + end, text, re.S)
+            segments = re.findall(start + r"(.*?)" + end, body, re.S)
             template = getattr(tokenizer, "chat_template", "") or ""
             if isinstance(template, dict):
                 template = "\n".join(template.values())
@@ -84,16 +123,16 @@ def health(text, tokenizer, tools, tool_step, repetition_ngram=4):
             supported = (
                 (start in template and end in template)
                 or bool(segments)
-                or start in text
-                or end in text
+                or start in body
+                or end in body
             )
-            malformed = text.count(start) != len(segments) or text.count(end) != len(
+            malformed = body.count(start) != len(segments) or body.count(end) != len(
                 segments
             )
             if not supported:
                 try:
-                    value = json.loads(text)
-                    segments = [text] if isinstance(value, (dict, list)) else []
+                    value = json.loads(body)
+                    segments = [body] if isinstance(value, (dict, list)) else []
                     supported = bool(segments)
                 except ValueError:
                     pass
@@ -132,7 +171,7 @@ def health(text, tokenizer, tools, tool_step, repetition_ngram=4):
         for i in range(len(words) - repetition_ngram + 1)
     ]
     repeated = 1 - len(set(phrases)) / len(phrases) if phrases else 0.0
-    visible = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    visible = body.strip()
     return {
         "calls": calls,  # parsed tool calls, for before/after examples
         "tool_valid": int(valid),
