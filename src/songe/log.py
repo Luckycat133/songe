@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS steps (
  signal TEXT, strength REAL NOT NULL DEFAULT 0, evidence TEXT NOT NULL DEFAULT '[]',
  answer_hint TEXT, env_fingerprint TEXT NOT NULL DEFAULT '', retired_at REAL,
  retired_reason TEXT, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_steps_conversation ON steps(conversation);
 CREATE TABLE IF NOT EXISTS scoreboard (
  day TEXT NOT NULL, model_version TEXT NOT NULL, repeat_error_rate REAL,
  steps_per_task REAL, tool_call_valid_rate REAL, general_drift REAL,
@@ -1130,7 +1131,7 @@ class Store:
         encoded) is passed over for good, so the ones after it go on.
         """
         from .reading.timeline import kind_of
-        from .steps import Step, digest, extract, prefix_keys, unsummarised
+        from .steps import Step, all_prefix_keys, digest, extract, unsummarised
 
         changed = 0
         with self.connect() as db:
@@ -1170,9 +1171,10 @@ class Store:
                     )
                     prefixes, parents = {}, {}
                     bare = unsummarised(messages) or []
-                    for key in [k for n in range(1, len(messages) + 1) for k in prefix_keys(messages[:n])] + [
-                        k for n in range(1, len(bare) + 1) for k in prefix_keys(bare[:n])
-                    ]:
+                    keys = [k for ks in all_prefix_keys(messages) for k in ks]
+                    if bare:
+                        keys.extend(k for ks in all_prefix_keys(bare) for k in ks)
+                    for key in dict.fromkeys(keys):
                         link = db.execute(
                             "SELECT step_id,root FROM prefixes WHERE hash=?", (key,)
                         ).fetchone()

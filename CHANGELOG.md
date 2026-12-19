@@ -39,6 +39,7 @@ What changed in each release of Songe, from the pull requests merged into
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
 - Grouping and deduplicating lessons (`quick.admitted`, `practice.store.clusters`, and `inherit.importable`) now uses an exact inverted similarity index instead of quadratic scans, removing CPU stalls on large lesson libraries.
+- Reconstructing long conversations from recordings now hashes prefixes once in linear time and indexes step lookups by conversation, removing quadratic stalls on multi-turn histories.
 
 ### Machines and model servers
 - Long checks no longer leave memory held by the built-in model server piling up between rows, which could stop a Dream that was within its predicted memory.

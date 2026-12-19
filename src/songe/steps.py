@@ -54,6 +54,50 @@ def prefix_keys(messages):
     return keys if old == keys[0] else keys + [old]
 
 
+def all_prefix_keys(messages):
+    """Prefix keys for every ``messages[:n]`` (``n = 1..len(messages)``) in O(N).
+
+    Bit-for-bit identical to ``[prefix_keys(messages[:n]) for n in range(1, len(messages) + 1)]``.
+    """
+    if not messages:
+        return []
+    h_norm = hashlib.sha256(b"[")
+    h_legacy = hashlib.sha256(b"[")
+    all_text = True
+    result = []
+    for i, msg in enumerate(messages):
+        if not (isinstance(msg, dict) and msg.get("type") == "text"):
+            all_text = False
+        enc_norm = json.dumps(
+            canonical(msg, False),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+        enc_legacy = json.dumps(
+            canonical(msg, True),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+        if i:
+            h_norm.update(b",")
+            h_legacy.update(b",")
+        h_norm.update(enc_norm)
+        h_legacy.update(enc_legacy)
+        if all_text:
+            result.append(prefix_keys(messages[: i + 1]))
+        else:
+            sn = h_norm.copy()
+            sn.update(b"]")
+            kn = sn.hexdigest()
+            sl = h_legacy.copy()
+            sl.update(b"]")
+            kl = sl.hexdigest()
+            result.append([kn] if kl == kn else [kn, kl])
+    return result
+
+
 def split_for(conversation):
     """New conversations wait; Store.assign_splits picks tests once there is
     enough data, so tests resemble what will be trained."""
@@ -161,8 +205,9 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
             raise ValueError("Logged request tools must be an array or null")
         tools = [] if tools is None else tools
         root, ancestors, linked = None, [], []
+        msg_keys = all_prefix_keys(messages)
         for length in range(len(messages), 0, -1):
-            key = next((k for k in prefix_keys(messages[:length]) if k in prefixes), None)
+            key = next((k for k in msg_keys[length - 1] if k in prefixes), None)
             if key:
                 parent_id, root = prefixes[key]
                 ancestors.append((parent_id, length))
@@ -171,8 +216,9 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
         if bare:
             # A continuation after a compaction: the kept turns, without the
             # summary, link it to the session it continues.
+            bare_keys = all_prefix_keys(bare)
             for length in range(len(bare), 0, -1):
-                key = next((k for k in prefix_keys(bare[:length]) if k in prefixes), None)
+                key = next((k for k in bare_keys[length - 1] if k in prefixes), None)
                 if key:
                     root = prefixes[key][1]
                     linked.append(prefixes[key][0])
@@ -188,7 +234,7 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
                 retire = True
             # A new session, or a continuation whose kept turns are unknown
             # (the reading timeline joins it through its summary).
-            root = digest(messages)
+            root = msg_keys[-1][0]
         # Read through the sub-task, including intervening assistant actions.
         # A fresh user instruction ends it; explicit corrections/retries and
         # approvals are consequences of the current task, not a new task.
@@ -221,9 +267,11 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
                 steps[sid].retired_reason = UNLINKED
         prefixes[digest(messages + [action])] = (sid, root)
     for step in steps.values():
-        for index, message in enumerate(step.context):
+        for index in range(len(step.context) - 1, -1, -1):
+            message = step.context[index]
             if message.get("role") == "user" and user_signal(message) is None:
                 step.task = digest(step.context[: index + 1])
+                break
         # One session is cut at each new instruction. That part, not the whole
         # session, is what is counted, cleaned and set aside for tests: people
         # work in one session all day, and it would never yield a third one.
