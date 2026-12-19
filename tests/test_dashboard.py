@@ -97,9 +97,9 @@ def test_the_test_moment_wait_says_how_many_a_deep_dream_needs(config, store, mo
     for other in registry.summaries(config, store):
         if other["id"] != "m":
             registry.set_learning(store, other["id"], "off")
-    monkeypatch.setattr(pool, "practice_steps", lambda scoped, split="train": [object()] * 6)
+    monkeypatch.setattr(pool, "practice_counts", lambda scoped: (6, 0, 6))
     monkeypatch.setattr(pool, "heldout_units", lambda scoped: 0)
-    monkeypatch.setattr(pool, "untrained", lambda scoped, steps=None: list(steps or []))
+    registry.clear_caches()
     monkeypatch.setattr(store, "traffic_times", lambda n: [1.0])
     assert experience_wait(config, store, registry.summaries(config, store)).startswith(
         "collecting test moments · 0 of 1 needed"
@@ -121,10 +121,10 @@ def test_with_two_models_the_wait_is_the_pressed_models(config, store, monkeypat
         registry.support(store, name, "trainable")
     models = [m for m in registry.summaries(config, store) if m["id"] in {"first-4b", "pressed-1.7b"}]
     assert models[0]["id"] == "first-4b"
-    kept = {"first-4b": [object()] * 14, "pressed-1.7b": []}
-    monkeypatch.setattr(pool, "practice_steps", lambda scoped, split="train": kept.get(scoped.model_key, []))
+    kept = {"first-4b": (14, 0, 14), "pressed-1.7b": (0, 0, 0)}
+    monkeypatch.setattr(pool, "practice_counts", lambda scoped: kept.get(scoped.model_key, (0, 0, 0)))
     monkeypatch.setattr(pool, "heldout_units", lambda scoped: 5)
-    monkeypatch.setattr(pool, "untrained", lambda scoped, steps=None: list(steps or []))
+    registry.clear_caches()
     monkeypatch.setattr(store, "traffic_times", lambda n: [1.0])
     others = [m for m in registry.summaries(config, store) if m["id"] not in {"first-4b", "pressed-1.7b"}]
     for m in others:
@@ -907,7 +907,7 @@ def test_the_dreams_practice_wait_says_how_many_test_moments_a_deep_dream_needs(
     from songe.status import practice_wait
 
     config.learning = "dreams"
-    monkeypatch.setattr(pool, "practice_steps", lambda scoped, split="train": [object()] * 6)
+    monkeypatch.setattr(pool, "practice_counts", lambda scoped: (6, 0, 6))
     monkeypatch.setattr(pool, "heldout_units", lambda scoped: 0)
     assert practice_wait(config, store, [{"id": "m"}]) == "collecting test moments · 0 of 1 needed to check updates"
 
@@ -939,8 +939,7 @@ def test_the_practice_wait_counts_scenes_kept_for_the_check(config, store, monke
     from songe.status import practice_wait
 
     config.learning = "dreams"
-    kept = {"train": [object()] * train, "held_out": [object()] * held}
-    monkeypatch.setattr(pool, "practice_steps", lambda scoped, split="train": kept[split])
+    monkeypatch.setattr(pool, "practice_counts", lambda scoped: (train, held, train))
     assert practice_wait(config, store, [{"id": "m"}]) == said
 
 

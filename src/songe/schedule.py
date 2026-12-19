@@ -685,10 +685,6 @@ class Scheduler:
                 self.config.min_heldout,
                 self.config.min_new,
                 mark,
-                id(practice_pool.practice_steps),
-                id(practice_pool.untrained),
-                id(practice_pool.heldout_units),
-                id(practice_pool.held_out),
             )
         else:
             with self.store.connect() as db:
@@ -3403,16 +3399,8 @@ class ModelScheduler(Scheduler):
 
         store_path = getattr(self.installation_store, "path", None)
         mark = change_mark(store_path) if store_path is not None else None
-        noop_key = (
-            mark,
-            bool(practice),
-            bool(quick),
-            only,
-            id(reading.pending),
-            id(practice_store.wanted),
-            id(to_check),
-        )
-        if not force and mark is not None and getattr(self, "_read_noop", None) == noop_key:
+        noop_key = (mark, bool(practice), only)
+        if not force and not quick and mark is not None and getattr(self, "_read_noop", None) == noop_key:
             return 0
 
         try:
@@ -3422,7 +3410,7 @@ class ModelScheduler(Scheduler):
             loaded = await self.loaded_identifiers()
             done = 0
             learner = None
-            skipped_transient = False
+            skipped_transient = loaded is None
             for row in registry.entries(self.installation_store):
                 if not row["enabled"] or (only and row["id"] != only):
                     continue
@@ -3475,7 +3463,8 @@ class ModelScheduler(Scheduler):
                 )
                 if not unread and not wants_practice:
                     if quick:
-                        await self.quick_dream(row["id"])
+                        if await self.quick_dream(row["id"]) is None:
+                            skipped_transient = True
                     continue
                 traffic = self.last_traffic
                 url, served = await self.own_calls_endpoint(version, identifier)
@@ -3646,18 +3635,10 @@ class ModelScheduler(Scheduler):
                     if ready is not None:
                         self._read_noop = None
                         return done
-            if done == 0 and not skipped_transient and store_path is not None:
+            if done == 0 and not quick and not skipped_transient and store_path is not None:
                 after_mark = change_mark(store_path)
                 if after_mark is not None:
-                    self._read_noop = (
-                        after_mark,
-                        bool(practice),
-                        bool(quick),
-                        only,
-                        id(reading.pending),
-                        id(practice_store.wanted),
-                        id(to_check),
-                    )
+                    self._read_noop = (after_mark, bool(practice), only)
             else:
                 self._read_noop = None
             return done

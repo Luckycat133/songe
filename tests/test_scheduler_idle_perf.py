@@ -13,7 +13,7 @@ from songe.reading import store as reading_store
 from songe.schedule import ModelScheduler, base_fingerprint, training_fingerprint
 
 
-def _insert_practice(store, scene_id, signal_id, *, kept=1, messages=None, later=0, path=None):
+def _insert_practice(store, scene_id, signal_id, *, kept=1, messages=None, later=0, include_later=False, path=None):
     row = {
         "id": scene_id,
         "signal_id": signal_id,
@@ -21,7 +21,7 @@ def _insert_practice(store, scene_id, signal_id, *, kept=1, messages=None, later
         "tools": [],
         "teacher_note": f"Lesson for {signal_id}",
     }
-    if later:
+    if include_later or later:
         row["later"] = later
     if path is not None:
         row["path"] = path
@@ -44,6 +44,16 @@ def test_practice_counts_matches_practice_steps_without_decoding(store, monkeypa
     r1 = _insert_practice(store, "sc-1", train_sig)
     r2 = _insert_practice(store, "sc-2", train_sig, later=2)
     r3 = _insert_practice(store, "sc-3", train_sig, path=[[{"role": "user", "content": "step"}]])
+    # Edge case: explicit "later": null alongside a non-empty "path" must NOT add a #s suffix
+    # (matching frame.later_steps(row) which returns None when "later" is present).
+    r_null = _insert_practice(
+        store,
+        "sc-later-null",
+        train_sig,
+        later=None,
+        include_later=True,
+        path=[[{"role": "user", "content": "step"}]],
+    )
     _insert_practice(store, "sc-extra-held", train_sig)
     _insert_practice(store, "sc-held", held_sig)
     _insert_practice(store, "sc-empty", train_sig, messages=[])
@@ -64,10 +74,17 @@ def test_practice_counts_matches_practice_steps_without_decoding(store, monkeypa
         assert pool.pending_count(store) == len(untrained)
 
     assert_exact()
-    assert pool.practice_counts(store) == (3, 2, 3)
+    assert pool.practice_counts(store) == (4, 2, 4)
 
-    # Mark sc-1 practiced by revision and sc-2/sc-3 as rejected retries -> 0 fresh means 0 pending.
-    store.set("practice_revisions", {pool.final_id("sc-1", 0): r1})
+    # Mark sc-1 and sc-later-null practiced by revision (without #s suffix for later=null)
+    # and sc-2/sc-3 as rejected retries -> 0 fresh means 0 pending.
+    store.set(
+        "practice_revisions",
+        {
+            pool.final_id("sc-1", 0): r1,
+            pool.final_id("sc-later-null", None): r_null,
+        },
+    )
     store.set(
         pool.REJECTED,
         {
@@ -76,21 +93,21 @@ def test_practice_counts_matches_practice_steps_without_decoding(store, monkeypa
         },
     )
     assert_exact()
-    assert pool.practice_counts(store) == (3, 2, 0)
+    assert pool.practice_counts(store) == (4, 2, 0)
 
     # Adding one fresh scene brings retries back alongside it (1 fresh + 2 retries = 3).
     _insert_practice(store, "sc-4", train_sig)
     assert_exact()
-    assert pool.practice_counts(store) == (4, 2, 3)
+    assert pool.practice_counts(store) == (5, 2, 3)
 
     # Verify the SQL fast path never decodes or secret-redacts payloads on cache miss or hit.
-    pool._COUNTS.clear()
+    pool.clear_caches()
     monkeypatch.setattr(
         pool,
         "redact_secrets_value",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("decoded payload")),
     )
-    assert pool.practice_counts(store) == (4, 2, 3)
+    assert pool.practice_counts(store) == (5, 2, 3)
     assert pool.pending_count(store) == 3
 
 
@@ -284,3 +301,72 @@ async def test_under_way_is_scoped_to_selected_model(config, store, monkeypatch)
     )
     await scheduler.tick()
     assert super_ticks == ["active-m"]
+
+
+async def test_read_sessions_does_not_memoize_unreachable_server_or_quick_passes(
+    config, store, monkeypatch
+):
+    config.learning = "dreams"
+    registry.migrate(config, store)
+    registry.observe(config, store, "m")
+    registry.support(store, "m", "trainable")
+    for row in registry.entries(store):
+        if row["id"] != "m":
+            registry.set_learning(store, row["id"], "off")
+
+    scheduler = ModelScheduler(
+        config,
+        store,
+        SimpleNamespace(),
+        platform=SimpleNamespace(
+            memory=lambda: SimpleNamespace(available=32 * 10**9, total=64 * 10**9, pressure="normal")
+        ),
+    )
+    monkeypatch.setattr(scheduler, "missing_packages", lambda model: None)
+    monkeypatch.setattr(reading_store, "pending", lambda learner: [])
+    monkeypatch.setattr(practice_store, "wanted", lambda learner, per_signal: [])
+
+    # 1. Server unreachable on tick 1 (loaded_identifiers() returns None) -> must NOT memoize.
+    server_up = [False]
+    loaded_calls = 0
+
+    async def fake_loaded():
+        nonlocal loaded_calls
+        loaded_calls += 1
+        return {"m"} if server_up[0] else None
+
+    monkeypatch.setattr(scheduler, "loaded_identifiers", fake_loaded)
+    assert await scheduler.read_sessions(practice=True) == 0
+    assert loaded_calls == 1
+
+    # Server comes up on tick 2 with no DB changes -> must re-check (not stuck memoized).
+    server_up[0] = True
+    assert await scheduler.read_sessions(practice=True) == 0
+    assert loaded_calls == 2
+
+    # Tick 3 with server reachable and DB still unchanged -> now memoized.
+    assert await scheduler.read_sessions(practice=True) == 0
+    assert loaded_calls == 2
+
+    # 2. quick=True passes are never memoized: an unreachable reader returning None on
+    #    tick 1 must be retried on tick 2 once the server is reachable, and quick_checked updates.
+    quick_calls = []
+    reader_up = [False]
+
+    async def fake_quick_dream(model, reader=None):
+        quick_calls.append((model, reader_up[0]))
+        if not reader_up[0]:
+            return None
+        return {"added": 0, "lessons": 0}
+
+    monkeypatch.setattr(scheduler, "quick_dream", fake_quick_dream)
+    assert await scheduler.read_sessions(quick=True) == 0
+    assert quick_calls == [("m", False)]
+
+    reader_up[0] = True
+    assert await scheduler.read_sessions(quick=True) == 0
+    assert quick_calls == [("m", False), ("m", True)]
+
+    # A subsequent quick=True tick still runs even on an unchanged DB so quick_checked stays fresh.
+    assert await scheduler.read_sessions(quick=True) == 0
+    assert quick_calls == [("m", False), ("m", True), ("m", True)]

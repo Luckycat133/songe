@@ -146,6 +146,11 @@ _NOT_ADMITTED = {}
 _COUNTS = {}
 
 
+def clear_caches():
+    _NOT_ADMITTED.clear()
+    _COUNTS.clear()
+
+
 def not_admitted(store):
     """Ids of the lesson signals that may not be learned now (quick.admitted
     is the rule): a one-off correction that has not come up again, a lesson
@@ -157,7 +162,7 @@ def not_admitted(store):
 
     path = getattr(store, "path", None)
     mark = change_mark(path) if path is not None else None
-    key = (str(path), getattr(store, "model_id", ""), id(signals), id(lesson_signals))
+    key = (str(path), getattr(store, "model_id", ""))
     if mark is not None and _NOT_ADMITTED.get(key, (None,))[0] == mark:
         return set(_NOT_ADMITTED[key][1])
     allowed = {s["id"] for s in lesson_signals(store)}
@@ -492,37 +497,24 @@ def marked(store, steps):
     return [s | {"retry": True} if waiting.get(s["id"], (None,))[0] == revision_id(s) else s for s in steps]
 
 
-_PRACTICE_STEPS = practice_steps
-_UNTRAINED = untrained
-
-
-def counts_direct():
-    """Whether practice_counts can query SQL directly (neither practice_steps
-    nor untrained has been replaced by a test double)."""
-    return practice_steps is _PRACTICE_STEPS and untrained is _UNTRAINED
-
-
 def practice_counts(store):
     """(kept train scenes, kept held-out scenes, untrained train scenes) read
     directly in SQL without decoding or redacting scene payloads, cached until
-    the database changes. Falls back to practice_steps/untrained if either was
-    replaced in a test."""
-    if not counts_direct():
-        kept = practice_steps(store)
-        held = len(practice_steps(store, split="held_out"))
-        return len(kept), held, len(untrained(store, kept))
+    the database changes."""
     from ..log import change_mark
 
     path = getattr(store, "path", None)
     mark = change_mark(path) if path is not None else None
-    key = (str(path), getattr(store, "model_id", ""), id(held_out))
+    key = (str(path), getattr(store, "model_id", ""))
     if mark is not None and _COUNTS.get(key, (None,))[0] == mark:
         return _COUNTS[key][1]
     with store.connect() as db:
         rows = db.execute(
             "SELECT rowid, COALESCE(json_extract(payload,'$.id'), id),"
             " json_extract(payload,'$.signal_id'),"
-            " COALESCE(json_extract(payload,'$.later'), json_array_length(payload,'$.path'), 0)"
+            " CASE WHEN json_type(payload,'$.later') IS NOT NULL"
+            " THEN json_extract(payload,'$.later')"
+            " ELSE COALESCE(json_array_length(payload,'$.path'), 0) END"
             " FROM practice"
             " WHERE model_id=? AND kept=1"
             " AND COALESCE(json_array_length(payload,'$.messages'), 0) > 0",

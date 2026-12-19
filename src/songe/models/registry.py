@@ -589,23 +589,16 @@ def pending_work(config, scoped):
 _SUMMARIES = {}
 
 
+def clear_caches():
+    _SUMMARIES.clear()
+
+
 def summaries(config, store):
     from ..log import change_mark
-    from ..practice import pool
 
     path = getattr(store, "path", None)
     mark = change_mark(path) if path is not None else None
-    key = (
-        str(path),
-        getattr(config, "learning", ""),
-        id(pending_work),
-        id(entries),
-        id(auto_dream),
-        id(pool.pending),
-        id(pool.practice_steps),
-        id(pool.untrained),
-        id(pool.held_out),
-    )
+    key = (str(path), getattr(config, "learning", ""))
     if mark is not None and _SUMMARIES.get(key, (None,))[0] == mark:
         return [dict(item) for item in _SUMMARIES[key][1]]
     result = []

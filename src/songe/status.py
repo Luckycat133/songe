@@ -262,17 +262,7 @@ def practice_wait(config, store, supported):
     for model in supported:
         scoped = store.scoped(model["id"])
         min_train, _, min_new = practice_pool.dream_minimums(config)
-        if practice_pool.counts_direct():
-            kept_n, held_scenes, waiting = practice_pool.practice_counts(scoped)
-        else:
-            kept = practice_pool.practice_steps(scoped)
-            kept_n = len(kept)
-            held_scenes = (
-                len(practice_pool.practice_steps(scoped, split="held_out"))
-                if kept_n < min_train
-                else 0
-            )
-            waiting = None
+        kept_n, held_scenes, waiting = practice_pool.practice_counts(scoped)
         if kept_n < min_train:
             # A waiting condition, not an activity: practice is written in a
             # Deep Dream, from what reading found.
@@ -288,8 +278,6 @@ def practice_wait(config, store, supported):
         held = practice_pool.heldout_units(scoped)  # real moments, filled by held-out practice
         if held < practice_pool.test_minimum(config):
             return f"collecting test moments · {held} of {practice_pool.test_minimum(config)} needed to check updates"
-        if waiting is None:
-            waiting = len(practice_pool.untrained(scoped, kept))
         if stopped := scoped.get("dream_stopped"):
             if stopped.get("reason") == "nothing_new":
                 from .wording import NOTHING_NEW_TONIGHT
