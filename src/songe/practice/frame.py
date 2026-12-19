@@ -211,14 +211,13 @@ def _schema_supports(kind, props):
     if kind == "write":
         return has_path and (_has_any(props, ALIASES["content"]) or "code" in props)
     if kind == "edit":
-        return has_path and (
-            (_has_any(props, ALIASES["oldString"]) and _has_any(props, ALIASES["newString"]))
-            or ("old_text" in props and "new_text" in props)
+        return has_path and _has_any(props, ALIASES["oldString"]) and _has_any(
+            props, ALIASES["newString"]
         )
     if kind == "grep":
         return "pattern" in props
     if kind == "glob":
-        return "pattern" in props or has_path
+        return "pattern" in props
     return False
 
 
@@ -467,8 +466,12 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
         if key not in props and key in ALIAS_GROUP:
             # The scene names arguments generically; agents differ (opencode
             # has used both path and filePath, Claude Code uses file_path and
-            # old_string/new_string). Use the tool's own name.
-            key = next((a for a in ALIAS_GROUP[key] if a in props), key)
+            # old_string/new_string). Use the tool's own name without clobbering
+            # an explicit schema key or an earlier alias in the same group.
+            target = next((a for a in ALIAS_GROUP[key] if a in props), None)
+            if target is None or given.get(target) not in (None, "") or target in args:
+                continue
+            key = target
         if key not in props:
             # The dream format has one set of fields for every tool; a field
             # this tool does not take is dropped (write's text may arrive as

@@ -96,7 +96,10 @@ def test_claude_code_tools_are_translated_natively_and_computed():
     f = {"system": "Working directory: /work/app", "tools": _claude_tools(), "workdir": "/work/app"}
     dream = {
         "request": "Update the greeting and check it.",
-        "files": [{"path": "src/app.py", "content": "def greet():\n    return 'hi'\n"}],
+        "files": [
+            {"path": "src/app.py", "content": "def greet():\n    return 'hi'\n"},
+            {"path": "other/app.py", "content": "def greet():\n    return 'outside'\n"},
+        ],
         "steps": [
             {"tool": "glob", "args": {"pattern": "**/*.py"}},
             {"tool": "grep", "args": {"pattern": "greet", "path": "src"}},
@@ -128,6 +131,8 @@ def test_claude_code_tools_are_translated_natively_and_computed():
     tool_outputs = [m["content"] for m in messages if m["role"] == "tool"]
     assert "/work/app/src/app.py" in tool_outputs[0]
     assert "def greet():" in tool_outputs[1]
+    assert "other/app.py" not in tool_outputs[1]
+    assert "outside" not in tool_outputs[1]
     assert "2:     return 'hi'" in tool_outputs[2]
     assert "Edited app.py (1 replacement)" == tool_outputs[3]
     assert "Wrote file successfully: notes.txt" == tool_outputs[4]
@@ -424,7 +429,7 @@ def test_background_result_stripped_in_timeline_rules_and_preferences():
     assert rules.preference_sentences(
         f"{rules.CLAUDE_SUMMARY}\nI prefer tabs over spaces."
     ) == []
-    assert extract.BACKGROUND_RESULT is rules.BACKGROUND_RESULT
+    assert not hasattr(extract, "BACKGROUND_RESULT")
 
     # End-to-end timeline build: a pure <background-result> becomes a harness-only
     # checkpoint, does not leak into stated_rules, and does not shift user_index
@@ -585,3 +590,31 @@ def test_filepath_query_terminal_and_replace_in_file_routing():
     )
     assert probs == []
     assert msgs[-1]["content"] == "diff-ok"
+
+
+def test_alias_group_collision_and_glob_schema_guard():
+    # find_files(path=...) without 'pattern' must not be routed to computed Workspace.glob.
+    find_schema = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+    assert frame.computed_kind("find_files", schema=find_schema) is None
+
+    # Exact schema key wins over alias; first alias wins over second alias in same group.
+    tools = _claude_tools()
+    ws = frame.Workspace(
+        "/work/app",
+        [{"path": "a.py", "content": "alpha\n"}, {"path": "b.py", "content": "beta\n"}],
+    )
+    names = frame.tool_names(tools)
+    msgs, probs = [], []
+    frame.add_step(
+        msgs, probs, ws, tools, names,
+        {"tool": "Read", "args": {"path": "a.py", "file_path": "b.py"}},
+        "exact wins",
+    )
+    frame.add_step(
+        msgs, probs, ws, tools, names,
+        {"tool": "Read", "args": {"path": "a.py", "filePath": "b.py"}},
+        "first alias wins",
+    )
+    assert probs == []
+    assert json.loads(msgs[0]["tool_calls"][0]["function"]["arguments"]) == {"file_path": "b.py"}
+    assert json.loads(msgs[2]["tool_calls"][0]["function"]["arguments"]) == {"file_path": "a.py"}

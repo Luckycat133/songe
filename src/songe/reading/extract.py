@@ -12,8 +12,8 @@ import json
 import re
 
 from . import prompts as P
-from .rules import BACKGROUND_RESULT, user_text, voiced
 from .rules import extract as rule_signals
+from .rules import user_text, voiced
 from .views import (
     call_line,
     events,
@@ -320,7 +320,7 @@ class Session:
         for e in events(items, rules):
             if e["kind"] == "user":
                 turn = last_user_item(items, e["item"])
-                cleaned = BACKGROUND_RESULT.sub("", e["text"]).strip()
+                cleaned = user_text(e["text"])
                 if not cleaned:
                     # Only an OpenCode background-result notification: the
                     # harness speaking, not user feedback to classify.
