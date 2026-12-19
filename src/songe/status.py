@@ -257,33 +257,39 @@ def practice_wait(config, store, supported):
     """What learning waits on under learning = "dreams", in the scheduler's
     own terms (ModelScheduler.enough): kept practice to train on, held-out
     real conversations to check with, and new practice since the last cycle."""
-    from .practice.pool import practice_steps, untrained
+    from .practice import pool as practice_pool
 
     for model in supported:
         scoped = store.scoped(model["id"])
-        from .practice.pool import dream_minimums
-
-        min_train, _, min_new = dream_minimums(config)
-        kept = practice_steps(scoped)
-        if len(kept) < min_train:
+        min_train, _, min_new = practice_pool.dream_minimums(config)
+        if practice_pool.counts_direct():
+            kept_n, held_scenes, waiting = practice_pool.practice_counts(scoped)
+        else:
+            kept = practice_pool.practice_steps(scoped)
+            kept_n = len(kept)
+            held_scenes = (
+                len(practice_pool.practice_steps(scoped, split="held_out"))
+                if kept_n < min_train
+                else 0
+            )
+            waiting = None
+        if kept_n < min_train:
             # A waiting condition, not an activity: practice is written in a
             # Deep Dream, from what reading found.
             needs = f"a Deep Dream needs {min_train} practice scene{'s' if min_train != 1 else ''}"
-            held = len(practice_steps(scoped, split="held_out"))
-            if not held:
-                return f"{needs} · {len(kept)} kept so far"
+            if not held_scenes:
+                return f"{needs} · {kept_n} kept so far"
             # Scenes of a held-out lesson are kept for the check, never
             # trained: counted apart. Live (Qwen3-1.7B): 2 scenes kept, both
             # of a held-out lesson, and the line said "0 kept so far".
-            total = len(kept) + held
-            which = f"{held} " if held < total else {1: "", 2: "both "}.get(held, "all ")
+            total = kept_n + held_scenes
+            which = f"{held_scenes} " if held_scenes < total else {1: "", 2: "both "}.get(held_scenes, "all ")
             return f"{needs} to train · {total} kept so far, {which}held out for the check"
-        from .practice.pool import heldout_units, test_minimum
-
-        held = heldout_units(scoped)  # real moments, filled by held-out practice
-        if held < test_minimum(config):
-            return f"collecting test moments · {held} of {test_minimum(config)} needed to check updates"
-        waiting = len(untrained(scoped, kept))
+        held = practice_pool.heldout_units(scoped)  # real moments, filled by held-out practice
+        if held < practice_pool.test_minimum(config):
+            return f"collecting test moments · {held} of {practice_pool.test_minimum(config)} needed to check updates"
+        if waiting is None:
+            waiting = len(practice_pool.untrained(scoped, kept))
         if stopped := scoped.get("dream_stopped"):
             if stopped.get("reason") == "nothing_new":
                 from .wording import NOTHING_NEW_TONIGHT

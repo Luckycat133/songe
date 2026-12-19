@@ -513,6 +513,7 @@ class Scheduler:
         self.current_version = store.version()
         self._experience_revision = None
         self._enough_cached = False
+        self._experience_cache = {}
         self.state = "awake"
         self.traffic_revision = 0
         self.calibrating = False
@@ -660,6 +661,9 @@ class Scheduler:
         self.runner = asyncio.create_task(self.loop())
 
     async def enough(self):
+        from .log import change_mark
+        from .practice import pool as practice_pool
+
         configuration = training_fingerprint(self.config)
         base = base_fingerprint(self.config)
         if any(
@@ -670,54 +674,73 @@ class Scheduler:
             if n["status"] == "interrupted"
         ):
             return True
-        with self.store.connect() as db:
-            latest = db.execute("SELECT MAX(id) FROM exchanges").fetchone()[0]
-            practiced = db.execute(
-                "SELECT MAX(rowid), COUNT(*) FROM practice WHERE model_id=?",
-                (self.store.model_id,),
-            ).fetchone()
-        revision = (
-            configuration,
-            latest,
-            tuple(practiced),
-            self.store.get("learning_mode"),
-            self.store.get("experience_revision"),
-            self.store.get("experience_watermark", 0),
-            self.store.get("score_watermark", 0),
-            self.store.get("rebuild_required", False),
-            self.store.get("deep_rebuild_requested", False),
-            self.store.get("completed_rebuild"),
-            self.store.get("candidate_generation"),
-        )
-        if revision == self._experience_revision:
-            return self._enough_cached
+        model_key = getattr(self.store, "model_id", "")
+        path = getattr(self.store, "path", None)
+        mark = change_mark(path) if path is not None else None
+        if mark is not None:
+            revision = (
+                configuration,
+                self.config.learning,
+                self.config.min_train,
+                self.config.min_heldout,
+                self.config.min_new,
+                mark,
+                id(practice_pool.practice_steps),
+                id(practice_pool.untrained),
+                id(practice_pool.heldout_units),
+                id(practice_pool.held_out),
+            )
+        else:
+            with self.store.connect() as db:
+                latest = db.execute("SELECT MAX(id) FROM exchanges").fetchone()[0]
+                practiced = db.execute(
+                    "SELECT MAX(rowid), COUNT(*) FROM practice WHERE model_id=?",
+                    (self.store.model_id,),
+                ).fetchone()
+            revision = (
+                configuration,
+                latest,
+                tuple(practiced),
+                self.store.get("learning_mode"),
+                self.store.get("experience_revision"),
+                self.store.get("experience_watermark", 0),
+                self.store.get("score_watermark", 0),
+                self.store.get("rebuild_required", False),
+                self.store.get("deep_rebuild_requested", False),
+                self.store.get("completed_rebuild"),
+                self.store.get("candidate_generation"),
+            )
+        cache = self.__dict__.setdefault("_experience_cache", {})
+        cached = cache.get(model_key)
+        if cached is not None and cached[0] == revision:
+            self._experience_revision = revision
+            self._enough_cached = cached[1]
+            return cached[1]
 
         def count():
             watermark = self.store.get("score_watermark", 0)
-            examples, conversations = self.store.feedback_counts()
-            if (
-                examples >= self.config.min_train
-                and conversations >= self.config.min_heldout + 1
-            ):
-                # Set tests aside from the collected data, then train on the rest.
-                self.store.assign_splits(minimum=self.config.min_heldout)
-            train, held, pending = self.store.experience_counts()
-            pending = max(pending, self.store.pending_learnable())
-            min_train, min_held, min_new = self.config.min_train, self.config.min_heldout, self.config.min_new
             if self.config.learning == "dreams":
                 # Trains on kept practice; every moment with feedback, filled
                 # by held-out practice, is a test; one of each is enough.
-                from .practice.pool import (
-                    dream_minimums,
-                    heldout_units,
-                    practice_steps,
-                    untrained,
+                kept_n, _, pending = practice_pool.practice_counts(self.store)
+                examples, train = kept_n, kept_n
+                held = practice_pool.heldout_units(self.store)
+                min_train, min_held, min_new = practice_pool.dream_minimums(self.config)
+            else:
+                examples, conversations = self.store.feedback_counts()
+                if (
+                    examples >= self.config.min_train
+                    and conversations >= self.config.min_heldout + 1
+                ):
+                    # Set tests aside from the collected data, then train on the rest.
+                    self.store.assign_splits(minimum=self.config.min_heldout)
+                train, held, pending = self.store.experience_counts()
+                pending = max(pending, self.store.pending_learnable())
+                min_train, min_held, min_new = (
+                    self.config.min_train,
+                    self.config.min_heldout,
+                    self.config.min_new,
                 )
-
-                kept = practice_steps(self.store)
-                examples, train, pending = len(kept), len(kept), len(untrained(self.store, kept))
-                held = heldout_units(self.store)
-                min_train, min_held, min_new = dream_minimums(self.config)
             return (
                 examples >= min_train
                 and train > 0
@@ -729,9 +752,11 @@ class Scheduler:
                 )
             )
 
-        self._enough_cached = await asyncio.to_thread(count)
+        result = await asyncio.to_thread(count)
+        cache[model_key] = (revision, result)
+        self._enough_cached = result
         self._experience_revision = revision
-        return self._enough_cached
+        return result
 
     def memory_wait(self, config, store, before, reclaimable, *, retrying=False):
         """Why training must wait, or None to proceed to actual admission.
@@ -1873,7 +1898,6 @@ class ModelScheduler(Scheduler):
             self.installation_config, self.installation_store, model
         )
         self.current_version = self.store.version()
-        self._experience_revision = None
         if hasattr(self.upstream, "supervisor"):
             self.upstream.supervisor.config = self.config
 
@@ -2643,7 +2667,7 @@ class ModelScheduler(Scheduler):
         measured memory for 36 minutes, then stopped "before training ·
         getting ready to train".
         """
-        from .practice.pool import untrained
+        from .practice.pool import pending_count
         from .reading.store import pending
 
         config, learner = self.config_for(model), self.installation_store.scoped(model)
@@ -2653,7 +2677,7 @@ class ModelScheduler(Scheduler):
             and any(n["status"] in {"accepted", "rejected"} for n in nights)
             and not any(n["status"] in {"interrupted", "running", "ready"} for n in nights)
             and not pending(learner)
-            and not untrained(learner)
+            and not pending_count(learner)
             and not rebuild_pending(config, learner)
         )
 
@@ -3370,10 +3394,26 @@ class ModelScheduler(Scheduler):
             # it has the chip), nor while an answer streams.
             return 0
         from .cycle import SIGNAL_TYPES as reading_signal_types
+        from .inherit import to_check
+        from .log import change_mark
         from .models import registry
         from .practice import store as practice_store
         from .reading import store as reading
         from .reading.client import Reader
+
+        store_path = getattr(self.installation_store, "path", None)
+        mark = change_mark(store_path) if store_path is not None else None
+        noop_key = (
+            mark,
+            bool(practice),
+            bool(quick),
+            only,
+            id(reading.pending),
+            id(practice_store.wanted),
+            id(to_check),
+        )
+        if not force and mark is not None and getattr(self, "_read_noop", None) == noop_key:
+            return 0
 
         try:
             sample = await asyncio.to_thread(self.platform.memory)
@@ -3382,6 +3422,7 @@ class ModelScheduler(Scheduler):
             loaded = await self.loaded_identifiers()
             done = 0
             learner = None
+            skipped_transient = False
             for row in registry.entries(self.installation_store):
                 if not row["enabled"] or (only and row["id"] != only):
                     continue
@@ -3389,9 +3430,11 @@ class ModelScheduler(Scheduler):
                     continue  # Auto-dream off: reads only when Dream is pressed.
                 learner = self.installation_store.scoped(row["id"])
                 if practice:
-                    if not force and (learner.get("dream_stopped") or {}).get("gave_up"):
+                    stopped = learner.get("dream_stopped")
+                    if not force and (stopped or {}).get("gave_up"):
                         continue  # Stopped after an hour of failed practice: a press starts again.
-                    learner.set("dream_stopped", None)
+                    if stopped is not None:
+                        learner.set("dream_stopped", None)
                 if row["id"] not in self.__dict__.setdefault("short_checked", set()):
                     # Once per service start: older lessons get their short form.
                     self.short_checked.add(row["id"])
@@ -3402,6 +3445,7 @@ class ModelScheduler(Scheduler):
                 version = await asyncio.to_thread(learner.version)
                 identifier = (version or {}).get("identifier") or row["id"]
                 if loaded is not None and identifier not in loaded:
+                    skipped_transient = True
                     continue  # Waits for its own model (code model_server).
                 per_signal = self.config_for(row["id"]).practice_per_signal
                 waiting = await asyncio.to_thread(reading.pending, learner)
@@ -3420,12 +3464,11 @@ class ModelScheduler(Scheduler):
                 untrainable = practice and bool(
                     await asyncio.to_thread(self.missing_packages, row["id"]))
                 if untrainable:
+                    skipped_transient = True
                     logger.warning("practice_skipped %s: missing packages", row["id"])
                 # Imported lessons still to check count too: an import copies
                 # their scenes, so nothing is left to write, yet the check
                 # (inherit.check_imported, below) must run before they train.
-                from .inherit import to_check
-
                 wants_practice = practice and not untrainable and bool(
                     await asyncio.to_thread(practice_store.wanted, learner, per_signal)
                     or await asyncio.to_thread(to_check, learner)
@@ -3601,7 +3644,22 @@ class ModelScheduler(Scheduler):
                     finally:
                         self.active_model = None
                     if ready is not None:
+                        self._read_noop = None
                         return done
+            if done == 0 and not skipped_transient and store_path is not None:
+                after_mark = change_mark(store_path)
+                if after_mark is not None:
+                    self._read_noop = (
+                        after_mark,
+                        bool(practice),
+                        bool(quick),
+                        only,
+                        id(reading.pending),
+                        id(practice_store.wanted),
+                        id(to_check),
+                    )
+            else:
+                self._read_noop = None
             return done
         except Exception as exc:  # Reading waits for the next gap; serving goes on.
             self.reading_failed_at = time.monotonic()
@@ -3965,17 +4023,24 @@ class ModelScheduler(Scheduler):
             # goes through the normal planner.
             await asyncio.to_thread(self.end_press_elsewhere, None)
             return
-        under_way = any(
-            n["status"] in {"interrupted", "running", "ready"}
-            for row in registry.entries(self.installation_store)
-            for n in self.installation_store.scoped(row["id"]).nights()
-        )
         model = await self.next_model()
         if requested and await asyncio.to_thread(self.end_press_elsewhere, model):
             # The press was for a model with nothing to start: it ended with
             # its note. Another model starts only as it would unpressed.
             requested = False
             deep = self.deep_quiet() >= self.installation_config.deep_quiet_seconds
+        under_way = False
+        if model is not None:
+            selected_store = self.installation_store.scoped(model)
+            selected_config = self.config_for(model)
+            under_way = any(
+                n["status"] in {"running", "ready"}
+                or (
+                    n["status"] == "interrupted"
+                    and resumable(n, selected_store, selected_config)
+                )
+                for n in selected_store.nights()
+            )
         if model is not None and not deep and not under_way:
             # A new Deep Dream starts only in a long quiet period, or when
             # asked; one under way resumes in any pause.

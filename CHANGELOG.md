@@ -38,6 +38,7 @@ What changed in each release of Songe, from the pull requests merged into
   sets (#422).
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
+- Idle scheduler ticks no longer decode or redact kept practice scenes on every pass, skip pending counts for disabled/unsupported models, preserve per-model experience caches, avoid no-op state writes that invalidated caches during idle `read_sessions`, and scope `under_way` resume checks to the selected model.
 
 ### Machines and model servers
 - Long checks no longer leave memory held by the built-in model server piling up between rows, which could stop a Dream that was within its predicted memory.
