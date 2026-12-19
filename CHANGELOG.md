@@ -38,7 +38,8 @@ What changed in each release of Songe, from the pull requests merged into
   sets (#422).
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
-- Idle scheduler ticks no longer decode or redact kept practice scenes on every pass, skip pending counts for disabled/unsupported models, preserve per-model experience caches, avoid no-op state writes that invalidated caches during idle `read_sessions`, and scope `under_way` resume checks to the selected model.
+- Grouping and deduplicating lessons (`quick.admitted`, `practice.store.clusters`, and `inherit.importable`) now uses an exact inverted similarity index instead of quadratic scans, removing CPU stalls on large lesson libraries.
+- Idle checks use far less CPU by counting waiting practice scenes directly in SQL, caching unchanged model summaries, and checking only the selected model's unfinished Dreams when deciding whether to skip the quiet wait.
 
 ### Machines and model servers
 - Long checks no longer leave memory held by the built-in model server piling up between rows, which could stop a Dream that was within its predicted memory.
