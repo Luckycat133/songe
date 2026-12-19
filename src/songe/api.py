@@ -218,10 +218,23 @@ def snapshot(config, store, scheduler=None, *, live=False, release=None, lean=Fa
     active_night = next(
         (n for n in reversed(nights) if n["status"] in {"running", "ready"}), None
     )
-    training_model = getattr(scheduler, "active_model", None) if live else None
+    running_night_model = (
+        active_night.get("model_id")
+        if active_night and active_night.get("status") == "running"
+        else None
+    )
+    training_model = (
+        (running_night_model or getattr(scheduler, "active_model", None))
+        if live
+        else None
+    )
     training = None
     if live and (active_night or getattr(scheduler, "process", None)):
-        training_model = training_model or (active_night or {}).get("model")
+        training_model = (
+            training_model
+            or (active_night or {}).get("model_id")
+            or (active_night or {}).get("model")
+        )
         training = {
             "model": training_model,
             "phase": "calibrate"
@@ -280,6 +293,7 @@ def snapshot(config, store, scheduler=None, *, live=False, release=None, lean=Fa
         ready=active_night
         if active_night and active_night["status"] == "ready"
         else None,
+        active_model=running_night_model,
     )
     status["model"] = aliases.get(status["model"], status["model"])
     # Order by registry ids before aliasing; grouping keeps first appearance.

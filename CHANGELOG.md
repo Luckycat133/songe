@@ -38,6 +38,7 @@ What changed in each release of Songe, from the pull requests merged into
   sets (#422).
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
+- Grouping and deduplicating lessons (`quick.admitted`, `practice.store.clusters`, and `inherit.importable`) now uses an exact inverted similarity index instead of quadratic scans, removing CPU stalls on large lesson libraries.
 - Check: with Frontier distillation on, the cloud judge now batches verdicts for
   any cloud provider (HTTP API as well as agent CLIs), asks multiple batches
   concurrently, skips the redundant local judge when the cloud decides, and
@@ -54,6 +55,7 @@ What changed in each release of Songe, from the pull requests merged into
 - Captured records whose optional tool lists are null are read as empty
   (#374).
 - Dependencies: the python group updated (#375).
+- Live status and snapshot reporting now use a running night's canonical `model_id` for scoping, config lookup, and activity reporting when `scheduler.active_model` is missing or stale.
 
 ### Docs
 - README, DESIGN and ROADMAP agree on Ollama, Linux and Windows support,
