@@ -40,7 +40,7 @@ def high_precision_fuse(model_path, adapter_path, save_path, progress=None):
     model, tokenizer, config = load(
         model_path, adapter_path=adapter_path, return_config=True
     )
-    quantization = config.get("quantization") or {}
+    quantization = dict(config.get("quantization") or {})
     bits = quantization.get("bits")
     if not isinstance(bits, int) or bits >= PRESERVING_BITS:
         return False
@@ -50,15 +50,37 @@ def high_precision_fuse(model_path, adapter_path, save_path, progress=None):
     for index, (name, module) in enumerate(adapted):
         # Merging is most of the time; saving is the last tenth.
         report(progress, 0.9 * index / max(1, len(adapted)))
-        layer = nn.QuantizedLinear.from_linear(
-            module.fuse(dequantize=True), group_size=group, bits=PRESERVING_BITS
-        )
+        base = getattr(module, "linear", getattr(module, "embedding", None))
+        base_bits = getattr(base, "bits", None)
+        if not isinstance(base_bits, int):
+            # Unquantized layers in a quantized base (e.g. MoE routers or narrow
+            # projections) stay unquantized; quantizing them can fail divisibility
+            # or degrade precision-sensitive gates.
+            layer = module.fuse(dequantize=True)
+        elif base_bits >= PRESERVING_BITS:
+            layer = module.fuse(dequantize=False)
+        else:
+            layer_group = getattr(base, "group_size", group)
+            merged = module.fuse(dequantize=True)
+            if hasattr(merged, "to_quantized"):
+                layer = merged.to_quantized(
+                    group_size=layer_group, bits=PRESERVING_BITS, mode="affine"
+                )
+            elif isinstance(merged, nn.Embedding):
+                layer = nn.QuantizedEmbedding.from_embedding(
+                    merged, group_size=layer_group, bits=PRESERVING_BITS, mode="affine"
+                )
+            else:
+                layer = nn.QuantizedLinear.from_linear(
+                    merged, group_size=layer_group, bits=PRESERVING_BITS, mode="affine"
+                )
+            quantization[name] = {"group_size": layer_group, "bits": PRESERVING_BITS} | (
+                {"mode": "affine"} if "mode" in quantization else {}
+            )
         mx.eval(layer.parameters())
         fused.append((name, layer))
-        quantization[name] = {"group_size": group, "bits": PRESERVING_BITS} | (
-            {"mode": "affine"} if "mode" in quantization else {}
-        )
-    model.update_modules(tree_unflatten(fused))
+    if fused:
+        model.update_modules(tree_unflatten(fused))
     config["quantization"] = quantization
     if "quantization_config" in config:
         config["quantization_config"] = quantization

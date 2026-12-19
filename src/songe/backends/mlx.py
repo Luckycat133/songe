@@ -15,6 +15,59 @@ from ..steps import tool_outcome
 from ..storage import private_dir, write_json
 from .objective import divergence, view_key
 
+# Submodules inside transformer layers that should not receive LoRA adapters:
+# MoE routers/scalar gates, narrow GatedDeltaNet decay/update gates (unstable
+# when over-parameterized), per-layer embedding tables/projections, discrete
+# sparse-attention indexers, and residual hyper-connections.
+_LORA_EXCLUDED_LEAVES = frozenset(
+    {"gate", "router", "shared_expert_gate", "in_proj_a", "in_proj_b"}
+)
+_LORA_EXCLUDED_PARTS = frozenset({"ple", "indexer"})
+# Adapt routed SwitchLinear experts only on small MoE models without a dense
+# shared expert; high-expert MoEs (e.g. 128/256 experts) create billions of
+# cold LoRA parameters and exhaust unified memory.
+_MAX_LORA_EXPERTS = 16
+
+
+def _excluded_lora_path(path):
+    parts = path.split(".")
+    if parts[-1] in _LORA_EXCLUDED_LEAVES:
+        return True
+    return any(
+        part in _LORA_EXCLUDED_PARTS or "hyper_connection" in part for part in parts
+    )
+
+
+def lora_keys(model):
+    """Relative module keys within model.layers that are safe LoRA targets."""
+    import mlx.nn as nn
+    from mlx_lm.tuner.lora import QuantizedSwitchLinear, SwitchLinear
+
+    linear_types = (nn.Linear, nn.QuantizedLinear)
+    switch_types = (SwitchLinear, QuantizedSwitchLinear)
+    embed_types = (nn.Embedding, nn.QuantizedEmbedding)
+    keys = set()
+    for layer in model.layers:
+        has_shared_expert = any(
+            "shared_expert" in name.split(".") for name, _ in layer.named_modules()
+        )
+        for name, module in layer.named_modules():
+            if not name or _excluded_lora_path(name):
+                continue
+            if isinstance(module, embed_types):
+                continue
+            if isinstance(module, switch_types):
+                weight = getattr(module, "weight", None)
+                experts = (
+                    weight.shape[0] if weight is not None and weight.ndim >= 3 else 0
+                )
+                if has_shared_expert or experts > _MAX_LORA_EXPERTS:
+                    continue
+                keys.add(name)
+            elif isinstance(module, linear_types) or hasattr(module, "to_lora"):
+                keys.add(name)
+    return sorted(keys)
+
 
 class Backend:
     kind = "mlx"
@@ -61,6 +114,7 @@ class Backend:
         self.wrappers = []
         if train:
             self.model.freeze()
+            keys = lora_keys(self.model)
             self.adapter_config = {
                 "fine_tune_type": "lora",
                 "num_layers": len(self.model.layers),
@@ -68,6 +122,7 @@ class Backend:
                     "rank": config.rank,
                     "scale": config.lora_scale,
                     "dropout": 0.0,
+                    **({"keys": keys} if keys else {}),
                 },
             }
             linear_to_lora_layers(
@@ -147,12 +202,22 @@ class Backend:
 
         Returns None when the model's cache kinds cannot be frozen this way;
         the caller then backpropagates through the whole prompt."""
+        import mlx_lm.models.cache as cache_mod
         from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
+
+        cache_list_cls = getattr(cache_mod, "CacheList", None)
+
+        def supported(c):
+            if type(c) in (KVCache, ArraysCache):
+                return True
+            if cache_list_cls is not None and type(c) is cache_list_cls:
+                return all(supported(sub) for sub in c.caches)
+            return False
 
         if not ids:
             return None
         cache = make_prompt_cache(self._text_model())
-        if not all(type(c) in (KVCache, ArraysCache) for c in cache):
+        if not all(supported(c) for c in cache):
             return None
         was_training = self.model.training
         self.model.eval()
@@ -169,42 +234,108 @@ class Backend:
         return cache
 
     def frozen(self, cache):
-        """A fresh copy of a prefix state whose arrays are constants."""
+        """A fresh copy of a prefix state whose arrays and offsets are immutable.
+
+        Gradient checkpointing (`mx.checkpoint`) recomputes each layer during
+        backward using the same cache objects passed into forward. Mutating
+        `offset` or overwriting `ArraysCache` slots during forward would shift
+        RoPE positions or feed end-of-sequence recurrent states into backward
+        recomputation.
+        """
+        import mlx_lm.models.cache as cache_mod
         from mlx_lm.models.cache import ArraysCache, KVCache
 
+        cache_list_cls = getattr(cache_mod, "CacheList", None)
         mx = self.mx
 
         class Frozen:
             def __init__(self, c):
-                self.keys = mx.stop_gradient(c.keys[..., : c.offset, :])
-                self.values = mx.stop_gradient(c.values[..., : c.offset, :])
+                if c.keys is None or c.offset == 0:
+                    self._prefix_keys = None
+                    self._prefix_values = None
+                else:
+                    self._prefix_keys = mx.stop_gradient(c.keys[..., : c.offset, :])
+                    self._prefix_values = mx.stop_gradient(c.values[..., : c.offset, :])
                 self.offset = c.offset
+                self.keys = self._prefix_keys
+                self.values = self._prefix_values
 
             def update_and_fetch(self, keys, values):
-                self.offset += keys.shape[2]
-                return (
-                    mx.concatenate([self.keys, keys], axis=2),
-                    mx.concatenate([self.values, values], axis=2),
-                )
+                # Always concatenate onto the immutable prefix and never mutate
+                # self.offset, so checkpoint recomputation sees identical inputs
+                # while callers that inspect/update cache.values within one call
+                # (e.g. qwen4_exp's QSAIndexer) still see the full sequence.
+                if self._prefix_keys is None:
+                    self.keys, self.values = keys, values
+                else:
+                    self.keys = mx.concatenate([self._prefix_keys, keys], axis=2)
+                    self.values = mx.concatenate([self._prefix_values, values], axis=2)
+                return self.keys, self.values
 
             def make_mask(self, *args, **kwargs):
                 return KVCache.make_mask(self, *args, **kwargs)
 
             @property
             def state(self):
-                return self.keys, self.values
+                return self._prefix_keys, self._prefix_values
 
-        out = []
-        for c in cache:
-            if isinstance(c, KVCache):
-                out.append(Frozen(c))
-            else:
-                copy = ArraysCache(len(c.cache))
-                copy.cache = [
+        class FrozenArrays(ArraysCache):
+            def __init__(self, c):
+                self._cache = tuple(
                     None if x is None else mx.stop_gradient(x) for x in c.cache
-                ]
-                out.append(copy)
-        return out
+                )
+                left_padding = getattr(c, "left_padding", None)
+                lengths = getattr(c, "lengths", None)
+                self._left_padding = (
+                    None if left_padding is None else mx.stop_gradient(left_padding)
+                )
+                self._lengths = None if lengths is None else mx.stop_gradient(lengths)
+
+            @property
+            def cache(self):
+                return list(self._cache)
+
+            @cache.setter
+            def cache(self, _value):
+                pass
+
+            @property
+            def left_padding(self):
+                return self._left_padding
+
+            @left_padding.setter
+            def left_padding(self, _value):
+                pass
+
+            @property
+            def lengths(self):
+                return self._lengths
+
+            @lengths.setter
+            def lengths(self, _value):
+                pass
+
+            def __getitem__(self, idx):
+                return self._cache[idx]
+
+            def __setitem__(self, idx, value):
+                pass
+
+            def advance(self, n):
+                pass
+
+            @property
+            def state(self):
+                return list(self._cache), self._left_padding, self._lengths
+
+        def freeze_one(c):
+            if isinstance(c, KVCache):
+                return Frozen(c)
+            if cache_list_cls is not None and isinstance(c, cache_list_cls):
+                return cache_list_cls(*(freeze_one(sub) for sub in c.caches))
+            return FrozenArrays(c)
+
+        return [freeze_one(c) for c in cache]
 
     def hidden(self, ids):
         return self._hidden_model()(self.mx.array([ids]))
@@ -321,7 +452,7 @@ class Backend:
         total = 0.0
         for start in range(0, len(y), self.config.token_chunk):
             self.check()
-            with self.base():
+            with self.teacher():
                 teacher = self.head(
                     teacher_h[:, start : start + self.config.token_chunk]
                 )
@@ -494,8 +625,8 @@ class Backend:
         spans = [(s, min(s + chunk, len(y))) for s in range(0, len(y), chunk)]
         # Hindsight steps learn from this cycle's teacher; general anchors keep
         # the original base as teacher, with no hindsight.
-        teacher_context = self.teacher() if step.get("hindsight") else self.base()
-        teacher_h = mx.stop_gradient(self.teacher_hidden(teacher_prompt, y, teacher_context))
+        teacher_ctx = self.teacher if step.get("hindsight") else self.base
+        teacher_h = mx.stop_gradient(self.teacher_hidden(teacher_prompt, y, teacher_ctx()))
         # When the output head has no LoRA adapters (the standard case), keep
         # only compact teacher hidden states (~1-2 MB) and compute teacher
         # logits chunk-by-chunk inside checkpointed head_divergence rather than
@@ -512,7 +643,7 @@ class Backend:
         )
         stream_teacher = not any(m is not None and hasattr(m, "lora_a") for m in head_modules)
         if not stream_teacher:
-            with self.base():
+            with teacher_ctx():
                 teacher_logits = [
                     mx.stop_gradient(self.head(teacher_h[:, s:e])) for s, e in spans
                 ]
@@ -580,7 +711,14 @@ class Backend:
         from mlx_lm.tuner.trainer import grad_checkpoint
 
         if not getattr(self, "_prepared", False):
-            grad_checkpoint(self.model.layers[0])
+            seen = set()
+            for layer in self.model.layers:
+                cls = type(layer)
+                if cls not in seen:
+                    seen.add(cls)
+                    if not getattr(cls.__call__, "__songe_checkpointed__", False):
+                        grad_checkpoint(layer)
+                        cls.__call__.__songe_checkpointed__ = True
             self._prepared = True
 
     def peak_memory(self):

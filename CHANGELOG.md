@@ -21,6 +21,7 @@ What changed in each release of Songe, from the pull requests merged into
   was given (#354).
 
 ### Learning
+- MLX training keeps frozen prefix caches immutable across gradient-checkpoint recomputation (including `CacheList`), scopes LoRA targets away from MoE routers, embeddings, and narrow recurrent gates, uses the active teacher context for adapted output heads, and fuses 4-bit MoE and unquantized layers safely at 8-bit.
 - An idle Deep Dream pass stops preparing the next model's practice once a model has enough kept practice to train, so its training starts instead of waiting behind hours of preparation for the other models.
 - Measuring that ends cleanly but still leaves the model needing measuring no longer loops: an automatic run backs off like any empty run, and a pressed Deep Dream stops with a note saying it could not start training.
 - Long sessions compacted more than once stay linked as one conversation.
