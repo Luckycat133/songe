@@ -86,7 +86,7 @@ class Workspace:
         return f"{self.workdir}/{rel}"
 
     def read(self, args):
-        rel = self.rel(args.get("path") or args.get("filePath"))
+        rel = self.rel(_first(args, ALIASES["path"]))
         inside = sorted({r[len(rel) + 1:].split("/")[0] if rel else r.split("/")[0]
                          for r in self.files if not rel or r.startswith(rel + "/")})
         if rel not in self.files and inside:  # a folder: list it
@@ -98,13 +98,13 @@ class Workspace:
         return f"Read file {self.abs(rel)}, lines 1-{len(lines)}\n{body}", True
 
     def write(self, args):
-        rel = self.rel(args.get("path") or args.get("filePath"))
-        self.files[rel] = args.get("content") or ""
+        rel = self.rel(_first(args, ALIASES["path"]))
+        self.files[rel] = _first(args, ALIASES["content"])
         return f"Wrote file successfully: {PurePosixPath(rel).name}", True
 
     def edit(self, args):
-        rel = self.rel(args.get("path") or args.get("filePath"))
-        old, new = args.get("oldString") or "", args.get("newString") or ""
+        rel = self.rel(_first(args, ALIASES["path"]))
+        old, new = _first(args, ALIASES["oldString"]), _first(args, ALIASES["newString"])
         if rel not in self.files:
             return error(f"File not found: {self.abs(rel)}"), False
         if old == new:
@@ -120,8 +120,12 @@ class Workspace:
             pattern = re.compile(args.get("pattern") or "")
         except re.error:
             return error("Invalid regular expression"), False
+        path = _first(args, ALIASES["path"])
+        base = self.rel(path) if path else ""
         out, n = [], 0
         for rel, text in sorted(self.files.items()):
+            if base and rel != base and not rel.startswith(base + "/"):
+                continue
             hits = [(i, line) for i, line in enumerate(text.splitlines(), 1) if pattern.search(line)]
             if hits:
                 n += len(hits)
@@ -171,7 +175,10 @@ ALIASES = {
     "path": ("filePath", "file_path", "path", "filename", "file"),
     "content": ("content", "text", "contents"),
     "command": ("command", "cmd", "script"),
+    "oldString": ("oldString", "old_string", "old_text"),
+    "newString": ("newString", "new_string", "new_text"),
 }
+ALIAS_GROUP = {alias: group for group in ALIASES.values() for alias in group}
 
 COMPUTED = {"read": "read", "write": "write", "edit": "edit", "grep": "grep", "glob": "glob"}
 
@@ -179,6 +186,35 @@ COMPUTED = {"read": "read", "write": "write", "edit": "edit", "grep": "grep", "g
 SHELLS = ("bash", "shell", "run_shell_command", "run_command", "execute_command", "terminal")
 READS = ("read", "read_file", "view")
 WRITES = ("write", "write_file", "create_file")
+EDITS = ("edit", "edit_file", "replace_in_file")
+GREPS = ("grep", "grep_search")
+GLOBS = ("glob", "find_files")
+
+
+def _first(args, keys):
+    for key in keys:
+        if args.get(key) not in (None, ""):
+            return args[key]
+    return ""
+
+
+def computed_kind(name):
+    """The Workspace method name for a file/search tool in any agent's naming
+    or case (Read, read_file, Edit, edit_file, Grep, Glob), or None."""
+    low = str(name or "").lower()
+    if low in COMPUTED:
+        return COMPUTED[low]
+    if low in READS:
+        return "read"
+    if low in WRITES:
+        return "write"
+    if low in EDITS:
+        return "edit"
+    if low in GREPS:
+        return "grep"
+    if low in GLOBS:
+        return "glob"
+    return None
 
 
 def generic_args(step):
@@ -206,41 +242,54 @@ def translate(step, names, ws):
     bash `grep -rn 'def main' src`, its output computed from the files as
     grep would print it. None when the agent has nothing equivalent."""
     name, args = step.get("tool"), generic_args(step)
+    low = str(name or "").lower()
     shell = own_tool(names, SHELLS, r"bash|shell|terminal")
-    path = args.get("path") or ""
+    path = _first(args, ALIASES["path"])
 
     def via_shell(command, output):
-        return {**step, "tool": shell, "args": {"command": command}, "output": output}
+        return {**step, "tool": shell, "args": {"command": command}, "output": output, "_via_shell": True}
 
-    if name in ("shell", "execute") and shell:
-        if name == "execute":
+    if low in ("shell", "execute") and shell:
+        if low == "execute":
             return via_shell("python3 - <<'EOF'\n" + (args.get("code") or "") + "\nEOF", step.get("output") or "")
-        command = args.get("command") or ""
+        command = _first(args, ALIASES["command"])
         return via_shell(command, ws.shell(command, step.get("output"))[0])
-    if name == "grep" and shell:
-        pattern = args.get("pattern") or ""
-        command = f"grep -rn {shlex.quote(pattern)} {shlex.quote(path) if path else '.'}"
-        return via_shell(command, ws.grep_lines(pattern, path))
-    if name == "glob" and shell:
-        pattern = args.get("pattern") or "*"
-        flag = "-path" if "/" in pattern.strip("./") else "-name"
-        target = f"./{pattern.lstrip('./')}" if flag == "-path" else pattern
-        return via_shell(f"find . {flag} {shlex.quote(target)}", ws.find_lines(pattern))
-    if name == "read":
+    if low == "grep":
+        real = own_tool(names, GREPS)
+        if real:
+            return {**step, "tool": real}
+        if shell:
+            pattern = args.get("pattern") or ""
+            command = f"grep -rn {shlex.quote(pattern)} {shlex.quote(path) if path else '.'}"
+            return via_shell(command, ws.grep_lines(pattern, path))
+    if low == "glob":
+        real = own_tool(names, GLOBS)
+        if real:
+            return {**step, "tool": real}
+        if shell:
+            pattern = args.get("pattern") or "*"
+            flag = "-path" if "/" in pattern.strip("./") else "-name"
+            target = f"./{pattern.lstrip('./')}" if flag == "-path" else pattern
+            return via_shell(f"find . {flag} {shlex.quote(target)}", ws.find_lines(pattern))
+    if low == "read":
         real = own_tool(names, READS)
         if real:
             return {**step, "tool": real}
         if shell:
             rel = ws.rel(path)
             return via_shell(f"cat {shlex.quote(path)}", ws.files.get(rel, f"cat: {path}: No such file or directory"))
-    if name == "write":
+    if low == "write":
         real = own_tool(names, WRITES)
         if real:
             return {**step, "tool": real}
         if shell:
-            content = args.get("content") or args.get("code") or ""
+            content = _first(args, ALIASES["content"]) or args.get("code") or ""
             ws.write({"path": path, "content": content})
             return via_shell(f"cat > {shlex.quote(path)} <<'EOF'\n{content}\nEOF", "")
+    if low == "edit":
+        real = own_tool(names, EDITS)
+        if real:
+            return {**step, "tool": real}
     return None
 
 
@@ -377,17 +426,18 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
     for key, value in given.items():
         if value in (None, ""):
             continue
-        if key not in props and key in ALIASES:
+        if key not in props and key in ALIAS_GROUP:
             # The scene names arguments generically; agents differ (opencode
-            # has used both path and filePath). Use the tool's own name.
-            key = next((a for a in ALIASES[key] if a in props), key)
+            # has used both path and filePath, Claude Code uses file_path and
+            # old_string/new_string). Use the tool's own name.
+            key = next((a for a in ALIAS_GROUP[key] if a in props), key)
         if key not in props:
             # The dream format has one set of fields for every tool; a field
             # this tool does not take is dropped (write's text may arrive as
             # code instead of content).
             # Every field is always present (empty ones dropped), so an empty
             # content must not block it (live: 47 writes "missing content").
-            if name in WRITES and key == "code" and not given.get("content"):
+            if computed_kind(name) == "write" and key == "code" and not given.get("content"):
                 args[next((a for a in ALIASES["content"] if a in props), "content")] = value
             continue
         try:
@@ -403,15 +453,17 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
     for key in schema.get("required") or []:
         if key not in args:
             problems.append(f"{label}: {name} is missing required argument {key!r}")
-    if translated and name not in COMPUTED:
+    via_shell = bool(step.get("_via_shell"))
+    kind = computed_kind(name)
+    if translated and via_shell:
         result, ok = step.get("output") or "", True  # computed in translate
-    elif name in COMPUTED:
-        result, ok = getattr(ws, COMPUTED[name])(args)
+    elif kind:
+        result, ok = getattr(ws, kind)(args)
         if not ok and not may_fail:
             problems.append(f"{label}: {name} failed: {json.loads(result)['error']['message'][:120]}")
-    elif name == "shell" or name in SHELLS:
-        # The agent's own shell (pi: bash) like the scene's: ls and cat from the files.
-        result, ok = ws.shell(args.get("command"), step.get("output"))
+    elif str(name or "").lower() in SHELLS:
+        # The agent's own shell (pi: bash, Claude Code: Bash) like the scene's: ls and cat from the files.
+        result, ok = ws.shell(_first(args, ALIASES["command"]), step.get("output"))
     else:
         result, ok = step.get("output") or "", True
     call_id = uuid.uuid4().hex[:24]

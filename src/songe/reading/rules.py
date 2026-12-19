@@ -214,15 +214,24 @@ CONDITIONAL = re.compile(r"^(please\s+)?(when|whenever|if)\b[^,.;]{3,80},\s*(ple
 # it stands at the very start of the message (to end of its line).
 SYSTEM_REMINDER_BLOCK = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder\s*>", re.I | re.S)
 UNCLOSURE_REMINDER_AT_START = re.compile(r"^<system-reminder\b[^>]*>[^\n]*", re.I)
+# OpenCode, a coding-agent harness seen in recorded Songe sessions, reports
+# finished background work as a user-role <background-result> message: its
+# system prompt puts it plainly ("Background work is reported as harness
+# input: user-role messages containing <background-result> XML. They are not
+# the user speaking"). The message carries kind/id/state/command attributes
+# and a multiline body; only a closed block is stripped, so an unclosed tag
+# cannot swallow the rest of a real user's message.
+BACKGROUND_RESULT = re.compile(r"<background-result\b[^>]*>.*?</background-result\s*>", re.I | re.S)
 CLAUDE_SUMMARY = "This session is being continued from a previous conversation"
 CLAUDE_COMPACT_PREFIX = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
 CLAUDE_COMPACT_TASK = "Your task is to create a detailed summary of the conversation so far"
 
 
 def user_text(text):
-    """Remove harness reminders while retaining the user's surrounding text."""
+    """Remove harness reminders and background results while retaining the user's surrounding text."""
     body = str(text or "")
     body = SYSTEM_REMINDER_BLOCK.sub("", body)
+    body = BACKGROUND_RESULT.sub("", body)
     body = UNCLOSURE_REMINDER_AT_START.sub("", body)
     return body.strip()
 
@@ -347,7 +356,10 @@ def preference_sentences(text, limit=3):
     "I avoid dairy, what can I cook tonight?" is a statement and then a
     question: the statement is the candidate. Chinese runs clauses together
     with commas ("我对花生过敏，推荐点别的"), so there the clause is."""
-    out, whole, pos = [], unquoted(str(text or "").strip()), 0
+    body = user_text(text)
+    if summary_context(body):
+        return []
+    out, whole, pos = [], unquoted(body), 0
     for part in PARTS.split(whole):
         at = whole.find(part, pos)
         pos = at + len(part) if at >= 0 else pos

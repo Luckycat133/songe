@@ -31,7 +31,7 @@ import json
 import re
 import shlex
 
-from .frame import COMPUTED, SHELLS, WRITES, add_step, tool_names
+from .frame import SHELLS, add_step, computed_kind, tool_names
 
 WALK_STEPS = 6  # calls before the step, at most
 WALK_TOKENS = 2048  # one action, room for a whole file written
@@ -90,7 +90,7 @@ def is_shell(name):
 
 
 def is_write(name):
-    return str(name or "").lower() in (*WRITES, "edit")
+    return computed_kind(name) in ("write", "edit")
 
 
 def due(intended):
@@ -138,6 +138,8 @@ def is_the_step(answer, intended):
         want = first(given, "path").rsplit("/", 1)[-1]
         path = first(args, "filePath", "file_path", "path", "filename", "file").rsplit("/", 1)[-1]
         return is_write(name) and bool(want) and path == want
+    if computed_kind(tool):
+        return computed_kind(name) == computed_kind(tool)
     return name.lower() == tool.lower()
 
 
@@ -181,7 +183,7 @@ async def walk(reader, scene, note, frame, messages, ws):
         call = calls[0]
         args, name = arguments(call), call.get("name") or ""
         output = ""
-        if is_shell(name) and name not in COMPUTED:
+        if is_shell(name) and not computed_kind(name):
             output = await simulated(reader, context, ws.files, first(args, "command", "cmd", "script"))
         step = {"say": answer.get("content") or "", "tool": name, "args": args, "output": output}
         before = len(problems)

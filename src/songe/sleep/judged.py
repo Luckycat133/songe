@@ -469,6 +469,32 @@ LEARNED_SCENES = 3    # held-out scenes asked per lesson
 LEARNED_TOKENS = 128  # the candidate's answer there: a habit shows early
 
 
+def _taught_of(step):
+    """The teacher's stored answer as {text, tool_calls}, matching write()'s shape."""
+    import json
+
+    raw = step.get("teacher_answer") or {}
+    if not isinstance(raw, dict):
+        return {"text": "", "tool_calls": []}
+    calls = []
+    for c in raw.get("tool_calls") or []:
+        if not isinstance(c, dict):
+            continue
+        fn = c.get("function") if isinstance(c.get("function"), dict) else c
+        name = fn.get("name")
+        if not name:
+            continue
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                pass
+        calls.append({"name": name, "arguments": args if args is not None else {}})
+    content = raw.get("content")
+    return {"text": content if isinstance(content, str) else "", "tool_calls": calls}
+
+
 def follows(backend, step, answer):
     """Does this answer, written without the lesson's note, do what the note
     asks as well as the teacher's stored answer (written with it)? The
@@ -477,8 +503,8 @@ def follows(backend, step, answer):
     both times. The same action as the teacher's is a yes without asking."""
     from ..practice.prompts import CHANGES
 
-    taught = {"text": (step.get("teacher_answer") or {}).get("content") or "", "tool_calls": []}
-    if not visible(taught["text"]):
+    taught = _taught_of(step)
+    if not visible(taught["text"]) and not taught["tool_calls"]:
         return False
     if not differs(taught, answer):
         return True
@@ -522,16 +548,17 @@ def learned(backend, journal, lessons, scenes, name, check):
             s["id"]: s
             for signal in lesson.get("signals") or []
             for s in scenes.get(signal, [])
-            if (s.get("teacher_answer") or {}).get("content")
+            if (taught := _taught_of(s)) and (visible(taught["text"]) or taught["tool_calls"])
         }
         own = [own[i] for i in sorted(own)][:LEARNED_SCENES]
         passed = 0
         for step in own:
             check()
+            tokens = ANSWER_TOKENS if step.get("tools") else LEARNED_TOKENS
             passed += bool(journal.unit(
                 f"learned-{name}-{step['id']}",
-                lambda step=step, beside=beside: follows(
-                    backend, step, write(backend, step, LEARNED_TOKENS, notes=beside)
+                lambda step=step, beside=beside, tokens=tokens: follows(
+                    backend, step, write(backend, step, tokens, notes=beside)
                 ),
             ))
         out.append({"id": lesson.get("id"), "text": lesson.get("text"), "signals": list(lesson.get("signals") or []),

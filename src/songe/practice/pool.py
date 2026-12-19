@@ -87,6 +87,26 @@ def final_id(scene_id, later):
     return "practice:" + scene_id + (f"#s{later + 1}" if later else "")
 
 
+def teacher_answer_of(row):
+    """The teacher's answer with the lesson's note: stored directly on plain-chat
+    scenes, or the final action of the teacher's reached walk on agent scenes."""
+    answer = row.get("teacher_answer")
+    if answer:
+        return answer
+    walk = row.get("walk")
+    if not isinstance(walk, dict) or walk.get("end") not in (None, "reached"):
+        return None
+    actions = walk.get("actions") or []
+    if not actions or not isinstance(actions[-1], dict):
+        return None
+    last = actions[-1]
+    content = last.get("content") or ""
+    calls = last.get("tool_calls") or []
+    if not content and not calls:
+        return None
+    return {"content": content, "tool_calls": calls, "finished": True}
+
+
 def practice_steps(store, split="train"):
     """Kept scenes as steps: the training ones, or the held-out ones. One
     sample per scene, at the step its lesson is about: the end of the
@@ -126,10 +146,11 @@ def practice_steps(store, split="train"):
                 "practice": True,
                 "stated": (row.get("signal") or {}).get("from") == "rules",
                 "signal_id": row["signal_id"],
-                # The teacher's answer with the lesson's note, when the scene
-                # was kept by it (a plain chat's scene): what a note's test
-                # compares the new version's answer with (sleep.judged.learned).
-                "teacher_answer": row.get("teacher_answer"),
+                # The teacher's answer with the lesson's note: stored on a plain
+                # chat scene or taken from the final action of a walked agent
+                # scene; what a note's test compares the candidate's answer with
+                # (sleep.judged.learned).
+                "teacher_answer": teacher_answer_of(row),
                 "context": at_step(row),
                 "tools": row.get("tools") or [],
                 "hindsight": [{"role": "user", "content": row["teacher_note"]}],
