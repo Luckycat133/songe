@@ -938,3 +938,61 @@ def test_init_finishes_with_aiders_yaml_settings(tmp_path, config, monkeypatch):
     text = (home / ".aider.model.settings.yml").read_text(encoding="utf-8")
     assert "name: openai/" + config.public_model in text
     assert (home / ".aider.model.metadata.json").exists()
+
+
+def test_opencode_version_runs_the_path_found_on_path():
+    """#449: on Windows npm installs opencode.cmd; running it by its bare name
+    raised WinError 2 and stopped songe init."""
+    import subprocess
+
+    from songe.cli import opencode_is_v2
+
+    found = r"C:\Users\me\AppData\Roaming\npm\opencode.CMD"
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] != found:
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        return subprocess.CompletedProcess(argv, 0, stdout="2.1.0\n")
+
+    assert opencode_is_v2(which=lambda name: found, run=run) is True
+    assert calls == [[found, "--version"]]
+
+
+def test_an_opencode_that_cannot_run_does_not_stop_init():
+    import subprocess
+
+    from songe.cli import opencode_is_v2
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError(2, "The system cannot find the file specified")
+
+    def hangs(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    for run in (missing, hangs):
+        assert opencode_is_v2(which=lambda name: "opencode", run=run) is False
+    assert opencode_is_v2(which=lambda name: None, run=missing) is False
+
+
+def test_opencode_version_uses_which_and_run_as_patched(monkeypatch):
+    """Init tests patch shutil.which to hide installed agents; the version
+    check must see that patch, not the which() bound when cli was imported."""
+    import subprocess
+
+    from songe import cli
+
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="2.0.0\n")
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    assert cli.opencode_is_v2() is False
+    assert calls == []
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/opt/bin/opencode")
+    assert cli.opencode_is_v2() is True
+    assert calls == [["/opt/bin/opencode", "--version"]]
