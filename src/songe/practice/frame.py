@@ -198,23 +198,53 @@ def _first(args, keys):
     return ""
 
 
-def computed_kind(name):
+def _has_any(props, keys):
+    return any(k in props for k in keys)
+
+
+def _schema_supports(kind, props):
+    if not props:
+        return False
+    has_path = _has_any(props, ALIASES["path"])
+    if kind == "read":
+        return has_path
+    if kind == "write":
+        return has_path and (_has_any(props, ALIASES["content"]) or "code" in props)
+    if kind == "edit":
+        return has_path and (
+            (_has_any(props, ALIASES["oldString"]) and _has_any(props, ALIASES["newString"]))
+            or ("old_text" in props and "new_text" in props)
+        )
+    if kind == "grep":
+        return "pattern" in props
+    if kind == "glob":
+        return "pattern" in props or has_path
+    return False
+
+
+def computed_kind(name, schema=None):
     """The Workspace method name for a file/search tool in any agent's naming
     or case (Read, read_file, Edit, edit_file, Grep, Glob), or None."""
     low = str(name or "").lower()
     if low in COMPUTED:
-        return COMPUTED[low]
-    if low in READS:
-        return "read"
-    if low in WRITES:
-        return "write"
-    if low in EDITS:
-        return "edit"
-    if low in GREPS:
-        return "grep"
-    if low in GLOBS:
-        return "glob"
-    return None
+        kind = COMPUTED[low]
+    elif low in READS:
+        kind = "read"
+    elif low in WRITES:
+        kind = "write"
+    elif low in EDITS:
+        kind = "edit"
+    elif low in GREPS:
+        kind = "grep"
+    elif low in GLOBS:
+        kind = "glob"
+    else:
+        return None
+    if schema is not None:
+        props = (schema or {}).get("properties") or {}
+        if not _schema_supports(kind, props):
+            return None
+    return kind
 
 
 def generic_args(step):
@@ -236,7 +266,7 @@ def own_tool(names, aliases, like=None):
     return found
 
 
-def translate(step, names, ws):
+def translate(step, names, ws, tools=None):
     """A scene step whose tool this agent lacks, as the agent's own call:
     pi has bash but no grep, glob or shell, so `grep def main src/` becomes
     bash `grep -rn 'def main' src`, its output computed from the files as
@@ -249,6 +279,12 @@ def translate(step, names, ws):
     def via_shell(command, output):
         return {**step, "tool": shell, "args": {"command": command}, "output": output, "_via_shell": True}
 
+    def _has_pattern(tool_name):
+        if not tools:
+            return True
+        props = (tool_schema(tools, tool_name) or {}).get("properties") or {}
+        return "pattern" in props
+
     if low in ("shell", "execute") and shell:
         if low == "execute":
             return via_shell("python3 - <<'EOF'\n" + (args.get("code") or "") + "\nEOF", step.get("output") or "")
@@ -256,12 +292,14 @@ def translate(step, names, ws):
         return via_shell(command, ws.shell(command, step.get("output"))[0])
     if low == "grep":
         real = own_tool(names, GREPS)
-        if real:
+        if real and _has_pattern(real):
             return {**step, "tool": real}
         if shell:
             pattern = args.get("pattern") or ""
             command = f"grep -rn {shlex.quote(pattern)} {shlex.quote(path) if path else '.'}"
             return via_shell(command, ws.grep_lines(pattern, path))
+        if real:
+            return {**step, "tool": real}
     if low == "glob":
         real = own_tool(names, GLOBS)
         if real:
@@ -397,7 +435,7 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
     translated = False
     if name not in names:
         # The scene's generic step in this agent's own tools (pi: bash).
-        step = translate(step, names, ws)
+        step = translate(step, names, ws, tools=tools)
         if step is None:
             problems.append(f"{label}: no tool named {name!r}")
             return
@@ -454,7 +492,7 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
         if key not in args:
             problems.append(f"{label}: {name} is missing required argument {key!r}")
     via_shell = bool(step.get("_via_shell"))
-    kind = computed_kind(name)
+    kind = computed_kind(name, schema=schema)
     if translated and via_shell:
         result, ok = step.get("output") or "", True  # computed in translate
     elif kind:

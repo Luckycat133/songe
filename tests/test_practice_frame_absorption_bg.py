@@ -482,3 +482,106 @@ def test_background_result_stripped_in_timeline_rules_and_preferences():
     assert len(successes) == 1
     assert successes[0]["confirmed"] is False
     assert successes[0]["contradicted_by"] == "the user's correction"
+
+
+def test_filepath_query_terminal_and_replace_in_file_routing():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"filepath": {"type": "string"}},
+                    "required": ["filepath"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "grep_search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_terminal_command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "replace_in_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "diff": {"type": "string"},
+                    },
+                    "required": ["path", "diff"],
+                },
+            },
+        },
+    ]
+    names = frame.tool_names(tools)
+    ws = frame.Workspace(
+        "/repo",
+        [
+            {"path": "app.py", "content": "def main():\n    return 1\n"},
+            {"path": "pkg/mod.py", "content": "def helper():\n    return 2\n"},
+        ],
+    )
+
+    # (a) scene grep translates to run_terminal_command with grep -rn and output
+    translated = frame.translate(
+        {"tool": "grep", "args": {"pattern": "helper", "path": "pkg"}, "output": ""},
+        names,
+        ws,
+        tools=tools,
+    )
+    assert translated is not None
+    assert translated["tool"] == "run_terminal_command"
+    assert "grep -rn" in translated["args"]["command"]
+    assert "pkg/mod.py:1:def helper():" in translated["output"]
+
+    # (b) read_file(filepath="app.py") does not return root directory listing
+    read_schema = frame.tool_schema(tools, "read_file")
+    assert frame.computed_kind("read_file", schema=read_schema) is None
+    msgs, probs = [], []
+    frame.add_step(msgs, probs, ws, tools, names, {"tool": "read_file", "args": {"filepath": "app.py"}, "output": "raw-app"}, "step 1")
+    assert probs == []
+    assert msgs[-1]["content"] == "raw-app"
+    assert "pkg/" not in msgs[-1]["content"]
+
+    # (c) grep_search(query=...) does not match every line with empty pattern
+    grep_schema = frame.tool_schema(tools, "grep_search")
+    assert frame.computed_kind("grep_search", schema=grep_schema) is None
+    frame.add_step(msgs, probs, ws, tools, names, {"tool": "grep_search", "args": {"query": "helper"}, "output": "grep-out"}, "step 2")
+    assert probs == []
+    assert msgs[-1]["content"] == "grep-out"
+
+    # (d) replace_in_file(path, diff) does not fail with 'No changes to apply'
+    edit_schema = frame.tool_schema(tools, "replace_in_file")
+    assert frame.computed_kind("replace_in_file", schema=edit_schema) is None
+    frame.add_step(
+        msgs,
+        probs,
+        ws,
+        tools,
+        names,
+        {"tool": "replace_in_file", "args": {"path": "app.py", "diff": "@@ -1 +1 @@"}, "output": "diff-ok"},
+        "step 3",
+    )
+    assert probs == []
+    assert msgs[-1]["content"] == "diff-ok"

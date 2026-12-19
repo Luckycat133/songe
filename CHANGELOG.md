@@ -38,6 +38,7 @@ What changed in each release of Songe, from the pull requests merged into
   sets (#422).
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
+- Grouping and deduplicating lessons (`quick.admitted`, `practice.store.clusters`, and `inherit.importable`) now uses an exact inverted similarity index instead of quadratic scans, removing CPU stalls on large lesson libraries.
 - Practice framing now computes results for capitalized and aliased file/search tools (such as Claude Code's `Read`/`Write`/`Edit`/`Grep`/`Glob`), note-absorption checks now test walked agent scenes including tool-call answers, and `<background-result>` notifications are stripped before timeline building and rule/preference extraction.
 
 ### Machines and model servers

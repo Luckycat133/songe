@@ -31,6 +31,7 @@ diagnostic: it scored the original model's text, not the candidate's.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 
@@ -471,7 +472,6 @@ LEARNED_TOKENS = 128  # the candidate's answer there: a habit shows early
 
 def _taught_of(step):
     """The teacher's stored answer as {text, tool_calls}, matching write()'s shape."""
-    import json
 
     raw = step.get("teacher_answer") or {}
     if not isinstance(raw, dict):
