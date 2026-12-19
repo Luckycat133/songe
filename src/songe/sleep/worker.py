@@ -1003,10 +1003,13 @@ def run(
             else {}
         )
 
+        from .evaluate import HEALTH_VERSION, KeptMeasurements
+
         def pass_name(name):
-            # r2: how contexts are read (one layout, 4096-token chunks); rows
-            # read another way are not comparable, so they are not resumed.
-            return name + "-r2-" + gate_key(heldout + anchors + drift_set)
+            # r3: parser-aware + <think>-safe tool/empty health checks (on top
+            # of r2's 4096-token context reads); rows from older versions are
+            # not comparable and must not be reused.
+            return f"{name}-{HEALTH_VERSION}-" + gate_key(heldout + anchors + drift_set)
 
         def measured(name, candidate, identical=False, kept_as=None, rows=True):
             name = pass_name(name)
@@ -1050,7 +1053,6 @@ def run(
 
         # The incumbent's measurements are kept for the next Dreams while
         # what they depend on stays the same (KeptMeasurements).
-        from .evaluate import KeptMeasurements
 
         incumbent_adapter = incumbent_version and (
             incumbent_version.get("training_adapter") or incumbent_version.get("adapter")
@@ -1061,7 +1063,7 @@ def run(
                 base,
                 files_fingerprint(incumbent_adapter) if incumbent_adapter else "original",
                 files_fingerprint(previous_adapter) if previous_adapter else "base",  # the teacher
-                "r2",
+                HEALTH_VERSION,
                 backend.kind,
                 config.response_tokens,
                 config.repetition_ngram,

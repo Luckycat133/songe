@@ -10,6 +10,8 @@ from .prompts import paired_prompts
 
 XML_FUNCTION = re.compile(r"^\s*<function=([^>\s]+)>(.*)</function>\s*$", re.S)
 XML_PARAMETER = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.S)
+LEGACY_TOOL_CALL = re.compile(r"<tool_call>|<\|tool_call|<function=")
+HEALTH_VERSION = "r3"
 REFERENCE_BATCH = 4
 
 
@@ -46,12 +48,25 @@ def xml_call(segment, tools):
 
 
 def strip_thinking(text):
-    """Remove closed <think>...</think> blocks (or leading text before an
-    unmatched </think>) so reasoning text never confuses tool-call parsing."""
-    out = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
-    if "</think>" in out:
-        out = out.rsplit("</think>", 1)[1]
-    return out
+    """Remove closed <think>...</think> blocks, or leading text before an
+    unmatched </think> emitted when a chat template opened <think>."""
+    text = text or ""
+    if "<think>" in text:
+        return re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    if "</think>" in text:
+        before, after = text.split("</think>", 1)
+        # Only treat an unmatched </think> as a prompt-opened thinking block
+        # when it sits on a real boundary (start of reply, line break, or
+        # directly before structured markup) and leaves a non-empty visible
+        # answer — not when prose quotes </think>.
+        boundary = (
+            not before.strip()
+            or before.rstrip(" \t").endswith("\n")
+            or after.lstrip(" \t").startswith(("\n", "<", "["))
+        )
+        if boundary and after.strip():
+            return after
+    return text
 
 
 def tool_delimiters(tokenizer):
@@ -77,10 +92,12 @@ def has_tool_call(text, tokenizer):
     """Whether visible (non-thinking) text carries tool-call markup for this
     tokenizer's parser or the standard fallback protocols."""
     body = strip_thinking(text)
+    if LEGACY_TOOL_CALL.search(body):
+        return True
     parser, start, end = tool_delimiters(tokenizer)
     if parser:
         return (bool(start) and start in body) or (bool(end) and end in body)
-    return bool(re.search(r"<tool_call>|<\|tool_call|<function=", body))
+    return False
 
 
 def health(text, tokenizer, tools, tool_step, repetition_ngram=4):
@@ -92,7 +109,7 @@ def health(text, tokenizer, tools, tool_step, repetition_ngram=4):
         parser, start, end = tool_delimiters(tokenizer)
         if parser:
             # Use the installed parser and its own family-specific delimiters.
-            if end:
+            if start and end:
                 segments = re.findall(
                     re.escape(start) + r"(.*?)" + re.escape(end), body, re.S
                 )
@@ -102,6 +119,11 @@ def health(text, tokenizer, tools, tool_step, repetition_ngram=4):
             elif start and start in body:
                 # Parsers without a closing token (e.g., Mistral's [TOOL_CALLS]).
                 segments = body.split(start)[1:]
+            elif end and end in body:
+                # Guard empty `start` with non-empty `end` so body.count("")
+                # never causes a false malformed mismatch.
+                segments = [part for part in body.split(end)[:-1] if part.strip()]
+                malformed |= len(segments) != body.count(end)
             else:
                 segments = []
             for segment in segments:

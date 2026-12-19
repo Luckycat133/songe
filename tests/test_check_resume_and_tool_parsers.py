@@ -364,3 +364,214 @@ def test_mlx_lm_tool_parsers_mistral_and_function_gemma():
     ans_fg = examples.answer(fg_text, fg_tok, tools)
     assert ans_fg["valid"] is True
     assert ans_fg["tool_calls"] == [{"name": "bash", "arguments": {"command": "pytest -q"}}]
+
+
+def test_strip_thinking_guards_prose_quoting_and_tag_only_answers():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+    qwen_tok = SimpleNamespace(chat_template="<tool_call></tool_call>")
+
+    # Prose quoting </think> mid-sentence must stay intact.
+    quoted = "Use the </think> tag. Then answer."
+    assert evaluate.strip_thinking(quoted) == quoted
+    assert evaluate.health(quoted, qwen_tok, tools, tool_step=False)["empty"] == 0
+
+    # Tag-only text must not become empty.
+    for tag_only in ("</think>", "   </think>   "):
+        assert evaluate.strip_thinking(tag_only) == tag_only
+        assert evaluate.health(tag_only, qwen_tok, tools, tool_step=False)["empty"] == 0
+
+    # Closed <think>...</think> followed by prose quoting </think> must not cut at the quote.
+    closed_then_quoted = "<think>plan</think>Use the </think> tag."
+    assert evaluate.strip_thinking(closed_then_quoted) == "Use the </think> tag."
+
+    # Real thinking-template outputs (prompt opened <think>) still strip leading reasoning.
+    tpl_prose = "Let me check <tool_call> first.\n</think>\nAll tests pass."
+    assert evaluate.strip_thinking(tpl_prose).strip() == "All tests pass."
+    assert evaluate.has_tool_call(tpl_prose, qwen_tok) is False
+    assert evaluate.health(tpl_prose, qwen_tok, tools, tool_step=False)["empty"] == 0
+
+    tpl_then_call = (
+        'Looking.</think><tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>'
+    )
+    ans = examples.answer(tpl_then_call, qwen_tok, tools)
+    assert ans["valid"] is True
+    assert ans["tool_calls"] == [{"name": "bash", "arguments": {"command": "ls"}}]
+
+    tpl_empty_think = "\n\n</think>\n\nDone."
+    assert evaluate.strip_thinking(tpl_empty_think).strip() == "Done."
+
+
+def test_has_tool_call_ors_parser_delimiters_with_legacy_regex():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+    mistral_tok = SimpleNamespace(
+        tool_parser=lambda seg, _tools: json.loads(seg),
+        tool_call_start="[TOOL_CALLS]",
+        tool_call_end="",
+    )
+
+    # Bare legacy tool-call tags must still be detected (and fail tool validation
+    # rather than slipping through as valid prose) even when a custom parser is installed.
+    for legacy_text in (
+        "<function=bash><parameter=command>ls</parameter></function>",
+        "<|tool_call_start|>bash<|tool_call_end|>",
+    ):
+        assert evaluate.has_tool_call(legacy_text, mistral_tok) is True
+        ans = examples.answer(legacy_text, mistral_tok, tools)
+        assert ans["valid"] is False
+        assert ans["tool_calls"] == []
+
+
+def test_empty_start_with_non_empty_end_delimiter_does_not_false_malform():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+    end_only_tok = SimpleNamespace(
+        tool_parser=lambda seg, _tools: json.loads(seg),
+        tool_call_start="",
+        tool_call_end="</tool_call>",
+    )
+
+    ok_text = '{"name": "bash", "arguments": {"command": "pytest -q"}}</tool_call>'
+    h = evaluate.health(ok_text, end_only_tok, tools, tool_step=True)
+    assert h["tool_valid"] == 1
+    assert h["calls"] == [{"name": "bash", "arguments": {"command": "pytest -q"}}]
+
+    empty_call = evaluate.health("</tool_call>", end_only_tok, tools, tool_step=True)
+    assert empty_call["tool_valid"] == 0
+
+
+def test_health_version_bump_invalidates_old_r2_caches_and_judged_answers(
+    config, store, monkeypatch, tmp_path
+):
+    from songe.steps import revision_id
+
+    assert evaluate.HEALTH_VERSION != "r2"
+
+    # 1. Pre-seed an old "r2" KeptMeasurements folder under gate-incumbent and an
+    #    old "answer300" judged answer entry; neither may be reused under HEALTH_VERSION.
+    _setup_dreams_env(config, store, monkeypatch, backend_cls=Backend, wake_scales=(1.0,))
+    config.upstream = "mlx"
+    base = worker.base_fingerprint(config)
+    old_kept = evaluate.KeptMeasurements(
+        store.root / "gate-incumbent",
+        [
+            base,
+            "original",
+            "base",
+            "r2",
+            "mlx",
+            config.response_tokens,
+            config.repetition_ngram,
+            config.teacher_chunk,
+            worker.GATE_READ_CHUNK,
+            sorted((config.torch_options or {}).items()),
+        ],
+    )
+    stale_row = {"id": "held", "kl": 999.0, "tool_valid": 0, "tool_supported": 1, "empty": 1}
+    old_kept.put("row", ["held", "stale"], stale_row)
+
+    # Pre-seed an old unversioned judged answer in the SAME KeptMeasurements cache
+    # to prove judged.answers() uses the versioned answer kind and ignores old entries.
+    step = {
+        "id": "held",
+        "source_id": 5,
+        "conversation": "held",
+        "split": "heldout",
+        "context": [{"role": "user", "content": "Fix this"}],
+        "hindsight": [{"role": "user", "content": "Always use uv."}],
+        "tools": [],
+    }
+    fresh_kept = evaluate.KeptMeasurements(store.root / "kept-answers", ["same-fp"])
+    fresh_kept.put(
+        f"answer{judged.ANSWER_TOKENS}",
+        [step["id"], revision_id(step)],
+        {"tokens": [0], "text": "STALE_PRE_UPGRADE_ANSWER", "tool_calls": [], "valid": False},
+    )
+    write_calls = []
+
+    def fake_write(backend, s, notes=""):
+        write_calls.append(s["id"])
+        return {"tokens": [1], "text": "FRESH_R3_ANSWER", "tool_calls": [], "valid": True}
+
+    monkeypatch.setattr(judged, "write", fake_write)
+    j = worker.Journal(tmp_path / "j", lambda: None, store, "slice-v")
+    ans = judged.answers(
+        Backend(config, lambda: None), j, [step], "before", lambda: None, kept_as=fresh_kept
+    )
+    assert write_calls == ["held"]
+    assert ans["held"]["text"] == "FRESH_R3_ANSWER"
+
+    # 2. Run worker.run and confirm gate pass_name and gate-incumbent folder both
+    #    use HEALTH_VERSION (not "r2"), so old "r2" rows/checkpoints are never reused.
+    seen_pass_names = []
+    real_eval = evaluate.evaluate
+
+    def spy_eval(*args, **kwargs):
+        kept_as = kwargs.get("kept_as")
+        if kept_as is not None:
+            assert kept_as.folder != old_kept.folder
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(evaluate, "evaluate", spy_eval)
+    monkeypatch.setattr(
+        judged,
+        "answers",
+        lambda backend, journal, steps, name, check, kept_as=None, notes="": {
+            s["id"]: {"tokens": [1], "text": name, "tool_calls": [], "valid": True}
+            for s in steps
+        },
+    )
+    monkeypatch.setattr(
+        judged,
+        "judge",
+        lambda backend, journal, steps, before, after, name, check, store=None: [
+            {"id": s["id"], "conversation": s["conversation"], "outcome": "win", "by": "judge"}
+            for s in steps
+        ],
+    )
+    monkeypatch.setattr(judged, "learned_lessons", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        gate,
+        "decide",
+        lambda before, adapted, **kw: Decision(True, "Accepted", heldout_change=0.5, general_drift=0.0),
+    )
+
+    result = worker.run(config, store)
+    seen_pass_names.extend(result.get("gate_values", {}).keys())
+    assert seen_pass_names
+    assert all(f"-{evaluate.HEALTH_VERSION}-" in name for name in seen_pass_names)
+    assert all("-r2-" not in name for name in seen_pass_names)
