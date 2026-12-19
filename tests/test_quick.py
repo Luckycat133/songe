@@ -1152,3 +1152,47 @@ def test_long_text_is_normalized_without_cache():
     assert quick._tokens_cached.cache_info().misses == token_misses
     assert quick._words_frozen.cache_info().misses == word_misses
 
+
+def test_similarity_index_matches_linear_scan_exactly():
+    corpus = [
+        "",
+        "the a an to of",
+        "Always answer in Chinese and stay concise.",
+        "Always answer in Chinese with concise bullet points.",
+        "Always answer in Chinese.",
+        "Run pytest before pushing commits.",
+        "Use uv run pytest before pushing commits.",
+        "使用中文回复并保持简洁。",
+        "使用中文回复。",
+        "Verify exit codes before proceeding to the next step.",
+        "Check command exit codes before proceeding.",
+        "alpha beta gamma delta epsilon",
+        "alpha beta gamma zeta",
+        "alpha beta gamma delta",
+    ]
+    queries = corpus + [
+        "Always answer in Chinese and stay concise and direct.",
+        "Check exit codes before proceeding to the next step.",
+        "使用中文回复并保持简洁明了。",
+        "alpha beta gamma",
+        "unrelated completely novel words here",
+        "word " * 400,
+    ]
+    index = quick.SimilarityIndex()
+    for i, text in enumerate(corpus):
+        index.add(text, (i, text))
+    for q in queries:
+        expected = next(((i, t) for i, t in enumerate(corpus) if quick.similar(q, t)), None)
+        assert index.first_match(q) == expected
+        assert index.any_match(q) is (expected is not None)
+
+
+def test_similarity_index_respects_threshold_monkeypatch(monkeypatch):
+    monkeypatch.setattr(quick, "SIMILAR", 0.75)
+    index = quick.SimilarityIndex()
+    index.add("alpha beta gamma delta", "first")
+    index.add("alpha beta gamma", "second")
+    assert index.first_match("alpha beta gamma") == "first"
+    assert index.first_match("alpha beta") is None
+    assert index.any_match("alpha beta") is False
+
