@@ -3412,6 +3412,7 @@ class ModelScheduler(Scheduler):
             loaded = await self.loaded_identifiers()
             done = 0
             learner = None
+            attempted = False
             skipped_transient = loaded is None
             for row in registry.entries(self.installation_store):
                 if not row["enabled"] or (only and row["id"] != only):
@@ -3468,6 +3469,7 @@ class ModelScheduler(Scheduler):
                         if await self.quick_dream(row["id"]) is None:
                             skipped_transient = True
                     continue
+                attempted = True
                 traffic = self.last_traffic
                 url, served = await self.own_calls_endpoint(version, identifier)
                 reader = Reader(
@@ -3637,7 +3639,7 @@ class ModelScheduler(Scheduler):
                     if ready is not None:
                         self._read_noop = None
                         return done
-            if done == 0 and not quick and not skipped_transient and store_path is not None:
+            if done == 0 and not attempted and not quick and not skipped_transient and store_path is not None:
                 after_mark = change_mark(store_path)
                 if after_mark is not None:
                     self._read_noop = (after_mark, bool(practice), only)

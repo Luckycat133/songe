@@ -246,7 +246,7 @@ async def test_read_sessions_does_not_memoize_when_practice_write_returns_zero(c
 
     write_calls = 0
 
-    def fake_write(learner, reader, per_signal=0, **kwargs):
+    async def fake_write(learner, reader, per_signal=0, **kwargs):
         nonlocal write_calls
         write_calls += 1
         return 0
