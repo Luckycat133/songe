@@ -209,7 +209,7 @@ def _schema_supports(kind, props):
     if kind == "read":
         return has_path
     if kind == "write":
-        return has_path and (_has_any(props, ALIASES["content"]) or "code" in props)
+        return has_path and _has_any(props, ALIASES["content"])
     if kind == "edit":
         return has_path and _has_any(props, ALIASES["oldString"]) and _has_any(
             props, ALIASES["newString"]
@@ -301,13 +301,15 @@ def translate(step, names, ws, tools=None):
             return {**step, "tool": real}
     if low == "glob":
         real = own_tool(names, GLOBS)
-        if real:
+        if real and _has_pattern(real):
             return {**step, "tool": real}
         if shell:
             pattern = args.get("pattern") or "*"
             flag = "-path" if "/" in pattern.strip("./") else "-name"
             target = f"./{pattern.lstrip('./')}" if flag == "-path" else pattern
             return via_shell(f"find . {flag} {shlex.quote(target)}", ws.find_lines(pattern))
+        if real:
+            return {**step, "tool": real}
     if low == "read":
         real = own_tool(names, READS)
         if real:

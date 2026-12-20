@@ -618,3 +618,61 @@ def test_alias_group_collision_and_glob_schema_guard():
     assert probs == []
     assert json.loads(msgs[0]["tool_calls"][0]["function"]["arguments"]) == {"file_path": "b.py"}
     assert json.loads(msgs[2]["tool_calls"][0]["function"]["arguments"]) == {"file_path": "a.py"}
+
+    # glob translates to shell find when find_files lacks pattern and a shell tool exists.
+    glob_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "find_files",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+            },
+        },
+    ]
+    translated_glob = frame.translate(
+        {"tool": "glob", "args": {"pattern": "*.py"}, "output": ""},
+        frame.tool_names(glob_tools),
+        ws,
+        tools=glob_tools,
+    )
+    assert translated_glob is not None
+    assert translated_glob["tool"] == "bash"
+    assert translated_glob.get("_via_shell") is True
+    assert "find . -name '*.py'" in translated_glob["args"]["command"]
+
+    # write_file(path, code) is not computed into an empty file by computed_kind() / add_step().
+    write_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "code": {"type": "string"}},
+                    "required": ["path", "code"],
+                },
+            },
+        }
+    ]
+    write_schema = frame.tool_schema(write_tools, "write_file")
+    assert frame.computed_kind("write_file", schema=write_schema) is None
+    w_msgs, w_probs = [], []
+    frame.add_step(
+        w_msgs,
+        w_probs,
+        ws,
+        write_tools,
+        frame.tool_names(write_tools),
+        {"tool": "write_file", "args": {"path": "new.py", "code": "print(1)"}, "output": "raw-write"},
+        "write step",
+    )
+    assert w_probs == []
+    assert "new.py" not in ws.files
+    assert w_msgs[-1]["content"] == "raw-write"

@@ -155,7 +155,7 @@ def answers(backend, journal, steps, name, check, kept_as=None, notes=""):
     KeptMeasurements (the incumbent's answers, reused on later Dreams).
     notes: the lessons block the version is served with (write)."""
     from ..steps import digest, revision_id
-    from .evaluate import kept
+    from .evaluate import HEALTH_VERSION, kept
 
     served = [digest(notes)[:16]] if notes else []
     out = {}
@@ -163,7 +163,7 @@ def answers(backend, journal, steps, name, check, kept_as=None, notes=""):
         check()
         out[step["id"]] = journal.unit(
             "-".join(["judged", name, *served, step["id"]]),
-            lambda step=step: kept(kept_as, f"answer{ANSWER_TOKENS}", [step["id"], revision_id(step), *served],
+            lambda step=step: kept(kept_as, f"answer{ANSWER_TOKENS}-{HEALTH_VERSION}", [step["id"], revision_id(step), *served],
                                    lambda: write(backend, step, notes=notes)),
         )
     return out
