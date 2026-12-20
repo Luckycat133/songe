@@ -39,6 +39,7 @@ What changed in each release of Songe, from the pull requests merged into
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
 - Grouping and deduplicating lessons (`quick.admitted`, `practice.store.clusters`, and `inherit.importable`) now uses an exact inverted similarity index instead of quadratic scans, removing CPU stalls on large lesson libraries.
+- Deep Dream check resumes now persist per-scale `kept_back` lessons and judged answer names, preserve cloud-judge fields across fused evaluation, load the reported scale before fallback answers (fixing `0.0` tie selection), and update the gate's tool-call and empty-answer health checks to use the tokenizer's own parser delimiters while ignoring `<think>` blocks (bumping the gate measurement/answer cache version so pre-upgrade incumbent rows are re-measured).
 - Drift step selection now prefers compact contexts and round-robins across recent sessions up to `DRIFT_MAX`.
 
 ### Machines and model servers
