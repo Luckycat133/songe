@@ -235,6 +235,78 @@ async def test_idle_read_sessions_does_not_write_or_rescan_unchanged_db(config, 
     assert wanted_calls == 2
 
 
+async def test_read_sessions_does_not_memoize_when_practice_write_returns_zero(config, store, monkeypatch):
+    config.learning = "dreams"
+    registry.migrate(config, store)
+    registry.observe(config, store, "m")
+    registry.support(store, "m", "trainable")
+    for row in registry.entries(store):
+        if row["id"] != "m":
+            registry.set_learning(store, row["id"], "off")
+
+    write_calls = 0
+
+    def fake_write(learner, reader, per_signal=0, **kwargs):
+        nonlocal write_calls
+        write_calls += 1
+        return 0
+
+    scheduler = ModelScheduler(
+        config,
+        store,
+        SimpleNamespace(),
+        platform=SimpleNamespace(
+            memory=lambda: SimpleNamespace(available=32 * 10**9, total=64 * 10**9, pressure="normal")
+        ),
+    )
+
+    async def fake_loaded():
+        return {"m"}
+
+    monkeypatch.setattr(scheduler, "loaded_identifiers", fake_loaded)
+    monkeypatch.setattr(scheduler, "missing_packages", lambda model: None)
+    monkeypatch.setattr(reading_store, "pending", lambda learner: [])
+    monkeypatch.setattr(practice_store, "wanted", lambda learner, per_signal: ["sig-1"])
+    monkeypatch.setattr(practice_store, "write", fake_write)
+
+    assert await scheduler.read_sessions(practice=True) == 0
+    assert write_calls == 1
+
+    # Even with no DB changes, practice_store.write returning 0 must NOT write the no-op memo.
+    assert await scheduler.read_sessions(practice=True) == 0
+    assert write_calls == 2
+
+
+async def test_enough_cache_invalidates_on_base_fingerprint_change(config, store, monkeypatch):
+    config.learning = "dreams"
+    config.calibration_available = True
+    registry.migrate(config, store)
+    registry.observe(config, store, "m1")
+    registry.support(store, "m1", "trainable")
+
+    calls = 0
+    real_counts = pool.practice_counts
+
+    def tracked(scoped):
+        nonlocal calls
+        calls += 1
+        return real_counts(scoped)
+
+    monkeypatch.setattr(pool, "practice_counts", tracked)
+    scheduler = ModelScheduler(config, store, SimpleNamespace())
+    scheduler.select("m1")
+
+    base_vals = iter(["base-v1", "base-v1", "base-v2"])
+    monkeypatch.setattr("songe.schedule.base_fingerprint", lambda cfg: next(base_vals))
+
+    assert await scheduler.enough() is False
+    assert calls == 1
+    assert await scheduler.enough() is False
+    assert calls == 1
+    assert await scheduler.enough() is False
+    assert calls == 2
+
+
 async def test_under_way_is_scoped_to_selected_model(config, store, monkeypatch):
     config.learning = "dreams"
     config.calibration_available = True

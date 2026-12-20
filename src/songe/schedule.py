@@ -680,6 +680,7 @@ class Scheduler:
         if mark is not None:
             revision = (
                 configuration,
+                base,
                 self.config.learning,
                 self.config.min_train,
                 self.config.min_heldout,
@@ -695,6 +696,7 @@ class Scheduler:
                 ).fetchone()
             revision = (
                 configuration,
+                base,
                 latest,
                 tuple(practiced),
                 self.store.get("learning_mode"),

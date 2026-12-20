@@ -39,7 +39,8 @@ What changed in each release of Songe, from the pull requests merged into
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
 - Grouping and deduplicating lessons (`quick.admitted`, `practice.store.clusters`, and `inherit.importable`) now uses an exact inverted similarity index instead of quadratic scans, removing CPU stalls on large lesson libraries.
-- Idle checks use far less CPU by counting waiting practice scenes directly in SQL, caching unchanged model summaries, and checking only the selected model's unfinished Dreams when deciding whether to skip the quiet wait.
+- Songe uses much less CPU while idle, and a Deep Dream under way on another model no longer skips the quiet wait.
+- Deep Dream check resumes now persist per-scale `kept_back` lessons and judged answer names, preserve cloud-judge fields across fused evaluation, load the reported scale before fallback answers (fixing `0.0` tie selection), and update the gate's tool-call and empty-answer health checks to use the tokenizer's own parser delimiters while ignoring `<think>` blocks (bumping the gate measurement/answer cache version so pre-upgrade incumbent rows are re-measured).
 
 ### Machines and model servers
 - Long checks no longer leave memory held by the built-in model server piling up between rows, which could stop a Dream that was within its predicted memory.
