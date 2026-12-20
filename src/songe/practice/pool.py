@@ -142,16 +142,36 @@ def practice_steps(store, split="train"):
     return steps
 
 
+_NOT_ADMITTED = {}
+_COUNTS = {}
+
+
+def clear_caches():
+    _NOT_ADMITTED.clear()
+    _COUNTS.clear()
+
+
 def not_admitted(store):
     """Ids of the lesson signals that may not be learned now (quick.admitted
     is the rule): a one-off correction that has not come up again, a lesson
     the user took out of the prompt or turned off (lessons.set_off). Their scenes, written by an earlier
     version or before the note was removed, are kept and not trained."""
+    from ..log import change_mark
     from ..reading.store import signals
     from .store import LESSON_TYPES, lesson_signals
 
+    path = getattr(store, "path", None)
+    mark = change_mark(path) if path is not None else None
+    key = (str(path), getattr(store, "model_id", ""))
+    if mark is not None and _NOT_ADMITTED.get(key, (None,))[0] == mark:
+        return set(_NOT_ADMITTED[key][1])
     allowed = {s["id"] for s in lesson_signals(store)}
-    return {s["id"] for s in signals(store, types=LESSON_TYPES) if s["id"] not in allowed}
+    result = frozenset(s["id"] for s in signals(store, types=LESSON_TYPES) if s["id"] not in allowed)
+    if mark is not None:
+        if len(_NOT_ADMITTED) > 64:
+            _NOT_ADMITTED.clear()
+        _NOT_ADMITTED[key] = (mark, result)
+    return set(result)
 
 
 def practice_revisions(store):
@@ -477,8 +497,66 @@ def marked(store, steps):
     return [s | {"retry": True} if waiting.get(s["id"], (None,))[0] == revision_id(s) else s for s in steps]
 
 
+def practice_counts(store):
+    """(kept train scenes, kept held-out scenes, untrained train scenes) read
+    directly in SQL without decoding or redacting scene payloads, cached until
+    the database changes."""
+    from ..log import change_mark
+
+    path = getattr(store, "path", None)
+    mark = change_mark(path) if path is not None else None
+    key = (str(path), getattr(store, "model_id", ""))
+    if mark is not None and _COUNTS.get(key, (None,))[0] == mark:
+        return _COUNTS[key][1]
+    with store.connect() as db:
+        rows = db.execute(
+            "SELECT rowid, COALESCE(json_extract(payload,'$.id'), id),"
+            " json_extract(payload,'$.signal_id'),"
+            " CASE WHEN json_type(payload,'$.later') IS NOT NULL"
+            " THEN json_extract(payload,'$.later')"
+            " ELSE COALESCE(json_array_length(payload,'$.path'), 0) END"
+            " FROM practice"
+            " WHERE model_id=? AND kept=1"
+            " AND COALESCE(json_array_length(payload,'$.messages'), 0) > 0",
+            (store.model_id,),
+        ).fetchall()
+    if not rows:
+        counts = (0, 0, 0)
+    else:
+        extra, released = split_sets(store)
+        out_scenes = set(store.get(EXTRA_HELD_OUT_SCENES) or [])
+        waiting = not_admitted(store)
+        watermark, practiced = bookkeeping(store)
+        retrying = rejected(store)
+        train_n = held_n = fresh_n = retry_n = 0
+        for rowid, scene_id, signal_id, later in rows:
+            if signal_id in waiting:
+                continue
+            if held_out(signal_id, extra, released) or scene_id in out_scenes:
+                held_n += 1
+                continue
+            train_n += 1
+            step_id = final_id(scene_id, later)
+            if rowid > max(watermark, practiced.get(step_id, 0)):
+                if retrying.get(step_id, (None,))[0] == rowid:
+                    retry_n += 1
+                else:
+                    fresh_n += 1
+        counts = (train_n, held_n, (fresh_n + retry_n) if fresh_n else 0)
+    if mark is not None:
+        if len(_COUNTS) > 64:
+            _COUNTS.clear()
+        _COUNTS[key] = (mark, counts)
+    return counts
+
+
+def pending_count(store):
+    """Untrained kept scenes for this learner, without decoding payloads."""
+    return practice_counts(store)[2]
+
+
 def pending(config, store):
     """Work waiting for a cycle, in the units the scheduler orders by."""
     if config.learning == "dreams":
-        return len(untrained(store))
+        return pending_count(store)
     return store.pending_learnable()

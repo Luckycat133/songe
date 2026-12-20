@@ -586,7 +586,21 @@ def pending_work(config, scoped):
     return pending(config, scoped)
 
 
+_SUMMARIES = {}
+
+
+def clear_caches():
+    _SUMMARIES.clear()
+
+
 def summaries(config, store):
+    from ..log import change_mark
+
+    path = getattr(store, "path", None)
+    mark = change_mark(path) if path is not None else None
+    key = (str(path), getattr(config, "learning", ""))
+    if mark is not None and _SUMMARIES.get(key, (None,))[0] == mark:
+        return [dict(item) for item in _SUMMARIES[key][1]]
     result = []
     for row in entries(store):
         scoped = store.scoped(row["id"])
@@ -595,6 +609,7 @@ def summaries(config, store):
             (n for n in reversed(nights) if n["status"] in {"accepted", "rejected"}),
             None,
         )
+        active = row["enabled"] and row["support"] != "unsupported"
         result.append(
             {
                 "id": row["id"],
@@ -611,7 +626,9 @@ def summaries(config, store):
                 "reason": scoped.get("disk_wait")
                 or scoped.get("child_error")
                 or row["reason"],
-                "pending": pending_work(model_config(config, store, row["id"]), scoped),
+                "pending": pending_work(model_config(config, store, row["id"]), scoped)
+                if active
+                else 0,
                 "version": scoped.version(),
                 "versions": scoped.versions(),
                 "can_undo": bool(scoped.get("previous")),
@@ -625,6 +642,10 @@ def summaries(config, store):
                 "last_status": latest["status"] if latest else None,
             }
         )
+    if mark is not None:
+        if len(_SUMMARIES) > 64:
+            _SUMMARIES.clear()
+        _SUMMARIES[key] = (mark, [dict(item) for item in result])
     return result
 
 

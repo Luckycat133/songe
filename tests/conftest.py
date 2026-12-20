@@ -120,6 +120,19 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def clear_module_caches():
+    """Keep process-wide DB-mark caches isolated between tests."""
+    from songe.models import registry
+    from songe.practice import pool
+
+    registry.clear_caches()
+    pool.clear_caches()
+    yield
+    registry.clear_caches()
+    pool.clear_caches()
+
+
 @pytest.fixture
 def store(tmp_path):
     return Store(tmp_path / "data")
