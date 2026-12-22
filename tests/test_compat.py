@@ -263,3 +263,61 @@ def test_qwen4_exp_real_model_grad_checkpoint_parity():
     finally:
         q4layers.NGramEmbedding.__call__ = original_ngram
 
+
+def test_inkling_compat_patches_depth_attention_and_query_blocks(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from songe.sleep import compat
+
+    fake_mod = ModuleType("mlx_lm.models.inkling2.layers")
+    called = []
+
+    def orig_use_kernels():
+        return True
+
+    def orig_depth(b, p, q):
+        called.append("orig_depth")
+        return b
+
+    def orig_attn(q, k, v, bias, sinks, *, scale, window, query_positions, key_positions):
+        return q
+
+    fake_mod._use_kernels = orig_use_kernels
+    fake_mod._depth_attention = orig_depth
+    fake_mod._attention_reference = orig_attn
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.inkling2.layers", fake_mod)
+
+    assert compat._inkling() is True
+    assert fake_mod._use_kernels() is False
+    assert getattr(fake_mod._depth_attention, "__songe__", False) is True
+    assert getattr(fake_mod._attention_reference, "__songe_query_blocks__", False) is True
+
+
+def test_depth_attention_metal_vjp_matches_reference():
+    mx = pytest.importorskip("mlx.core")
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        pytest.skip("Metal GPU required")
+    from songe.sleep import compat
+
+    mx.random.seed(0)
+    K, B, L, D, Q = 3, 1, 8, 64, 2
+    blocks = mx.random.normal((K, B, L, D)).astype(mx.float32) * 0.5
+    partial = mx.random.normal((B, L, D)).astype(mx.float32) * 0.5
+    queries = mx.random.normal((Q, D)).astype(mx.float32) * 0.5
+    cot = mx.random.normal((B, L, Q, D)).astype(mx.float32) * 0.5
+    scale = D ** -0.5
+
+    def ref(b, p, q):
+        stacked = mx.moveaxis(mx.concatenate([b, p[None]], axis=0), 0, -2)
+        weights = mx.softmax((stacked @ q.T) * scale, axis=-2, precise=True)
+        return weights.swapaxes(-1, -2) @ stacked
+
+    ref_out, ref_grads = mx.vjp(ref, [blocks, partial, queries], [cot])
+    met_out, met_grads = mx.vjp(compat.depth_attention_with_vjp, [blocks, partial, queries], [cot])
+    mx.eval(ref_out, ref_grads, met_out, met_grads)
+
+    assert float(mx.max(mx.abs(ref_out[0] - met_out[0])).item()) < 1e-5
+    for rg, mg in zip(ref_grads, met_grads, strict=True):
+        assert float(mx.max(mx.abs(rg - mg)).item()) < 1e-5
+

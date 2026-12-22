@@ -113,6 +113,370 @@ def _sinkhorn():
     return True
 
 
+_DEPTH_ATTENTION_FWD_SOURCE = """
+    constexpr int N = K + 1;
+    uint row = threadgroup_position_in_grid.x;
+    uint rows = threadgroups_per_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+
+    float acc[N * Q];
+    for (int i = 0; i < N * Q; i++) {
+        acc[i] = 0.0f;
+    }
+    for (int d = tid; d < D; d += TG) {
+        float x[N];
+        for (int i = 0; i < K; i++) {
+            x[i] = blocks[(size_t(i) * rows + row) * D + d];
+        }
+        x[K] = partial[size_t(row) * D + d];
+        for (int j = 0; j < Q; j++) {
+            float qv = queries[j * D + d];
+            for (int i = 0; i < N; i++) {
+                acc[i * Q + j] += x[i] * qv;
+            }
+        }
+    }
+
+    threadgroup float buf[N * Q][TG / 32];
+    for (int i = 0; i < N * Q; i++) {
+        float v = simd_sum(acc[i]);
+        if (lane == 0) {
+            buf[i][sg] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float w[N * Q];
+    for (int i = 0; i < N * Q; i++) {
+        float t = 0.0f;
+        for (int s = 0; s < TG / 32; s++) {
+            t += buf[i][s];
+        }
+        w[i] = t * scale;
+    }
+    for (int j = 0; j < Q; j++) {
+        float m = -INFINITY;
+        for (int i = 0; i < N; i++) {
+            m = max(m, w[i * Q + j]);
+        }
+        float z = 0.0f;
+        for (int i = 0; i < N; i++) {
+            w[i * Q + j] = metal::exp(w[i * Q + j] - m);
+            z += w[i * Q + j];
+        }
+        for (int i = 0; i < N; i++) {
+            w[i * Q + j] /= z;
+        }
+    }
+
+    for (int d = tid; d < D; d += TG) {
+        float x[N];
+        for (int i = 0; i < K; i++) {
+            x[i] = blocks[(size_t(i) * rows + row) * D + d];
+        }
+        x[K] = partial[size_t(row) * D + d];
+        for (int j = 0; j < Q; j++) {
+            float o = 0.0f;
+            for (int i = 0; i < N; i++) {
+                o += w[i * Q + j] * x[i];
+            }
+            out[(size_t(row) * Q + j) * D + d] = o;
+        }
+    }
+"""
+
+_DEPTH_ATTENTION_BWD_SOURCE = """
+    constexpr int N = K + 1;
+    uint row = threadgroup_position_in_grid.x;
+    uint rows = threadgroups_per_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+
+    float score_acc[N * Q];
+    float dp_acc[N * Q];
+    for (int i = 0; i < N * Q; i++) {
+        score_acc[i] = 0.0f;
+        dp_acc[i] = 0.0f;
+    }
+    for (int d = tid; d < D; d += TG) {
+        float x[N];
+        for (int i = 0; i < K; i++) {
+            x[i] = blocks[(size_t(i) * rows + row) * D + d];
+        }
+        x[K] = partial[size_t(row) * D + d];
+        for (int j = 0; j < Q; j++) {
+            float qv = queries[j * D + d];
+            float go = grad_out[(size_t(row) * Q + j) * D + d];
+            for (int i = 0; i < N; i++) {
+                score_acc[i * Q + j] += x[i] * qv;
+                dp_acc[i * Q + j] += go * x[i];
+            }
+        }
+    }
+
+    threadgroup float buf_s[N * Q][TG / 32];
+    threadgroup float buf_dp[N * Q][TG / 32];
+    for (int i = 0; i < N * Q; i++) {
+        float vs = simd_sum(score_acc[i]);
+        float vp = simd_sum(dp_acc[i]);
+        if (lane == 0) {
+            buf_s[i][sg] = vs;
+            buf_dp[i][sg] = vp;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float w[N * Q];
+    float dw[N * Q];
+    float ds[N * Q];
+    for (int j = 0; j < Q; j++) {
+        float m = -INFINITY;
+        for (int i = 0; i < N; i++) {
+            float t = 0.0f;
+            for (int s = 0; s < TG / 32; s++) {
+                t += buf_s[i * Q + j][s];
+            }
+            w[i * Q + j] = t * scale;
+            m = max(m, w[i * Q + j]);
+        }
+        float z = 0.0f;
+        for (int i = 0; i < N; i++) {
+            float e = metal::exp(w[i * Q + j] - m);
+            w[i * Q + j] = e;
+            z += e;
+        }
+        float dot_wd = 0.0f;
+        for (int i = 0; i < N; i++) {
+            w[i * Q + j] /= z;
+            float dp = 0.0f;
+            for (int s = 0; s < TG / 32; s++) {
+                dp += buf_dp[i * Q + j][s];
+            }
+            dw[i * Q + j] = dp;
+            dot_wd += w[i * Q + j] * dp;
+        }
+        for (int i = 0; i < N; i++) {
+            ds[i * Q + j] = w[i * Q + j] * (dw[i * Q + j] - dot_wd) * scale;
+        }
+    }
+
+    for (int d = tid; d < D; d += TG) {
+        float x[N];
+        for (int i = 0; i < K; i++) {
+            x[i] = blocks[(size_t(i) * rows + row) * D + d];
+        }
+        x[K] = partial[size_t(row) * D + d];
+        for (int i = 0; i < N; i++) {
+            float g = 0.0f;
+            for (int j = 0; j < Q; j++) {
+                g += w[i * Q + j] * grad_out[(size_t(row) * Q + j) * D + d];
+                g += ds[i * Q + j] * queries[j * D + d];
+            }
+            if (i < K) {
+                grad_blocks[(size_t(i) * rows + row) * D + d] = g;
+            } else {
+                grad_partial[size_t(row) * D + d] = g;
+            }
+        }
+        for (int j = 0; j < Q; j++) {
+            float dq = 0.0f;
+            for (int i = 0; i < N; i++) {
+                dq += ds[i * Q + j] * x[i];
+            }
+            grad_queries_rows[(size_t(row) * Q + j) * D + d] = dq;
+        }
+    }
+"""
+
+_depth_attn_fwd = None
+_depth_attn_bwd = None
+
+
+def _depth_row_threads(dim: int) -> int:
+    if dim <= 64:
+        return 32
+    if dim <= 256:
+        return 128
+    return 256
+
+
+def _depth_attention_kernels():
+    global _depth_attn_fwd, _depth_attn_bwd
+    if _depth_attn_fwd is None:
+        _depth_attn_fwd = mx.fast.metal_kernel(
+            name="songe_depth_attention_fwd",
+            input_names=["blocks", "partial", "queries", "scale"],
+            output_names=["out"],
+            source=_DEPTH_ATTENTION_FWD_SOURCE,
+        )
+        _depth_attn_bwd = mx.fast.metal_kernel(
+            name="songe_depth_attention_bwd",
+            input_names=["blocks", "partial", "queries", "grad_out", "scale"],
+            output_names=["grad_blocks", "grad_partial", "grad_queries_rows"],
+            source=_DEPTH_ATTENTION_BWD_SOURCE,
+        )
+    return _depth_attn_fwd, _depth_attn_bwd
+
+
+@mx.custom_function
+def depth_attention_with_vjp(blocks, partial, queries):
+    """Differentiable Metal depth_attention for Inkling-2 (forward + custom Metal VJP)."""
+    fwd_kernel, _ = _depth_attention_kernels()
+    D = partial.shape[-1]
+    Q = queries.shape[0]
+    K = blocks.shape[0]
+    TG = _depth_row_threads(D)
+    rows = partial.size // D
+    scale = mx.array(D ** -0.5, dtype=mx.float32)
+    return fwd_kernel(
+        inputs=[
+            mx.contiguous(blocks.astype(mx.float32)),
+            mx.contiguous(partial.astype(mx.float32)),
+            mx.contiguous(queries.astype(mx.float32)),
+            scale,
+        ],
+        template=[("K", K), ("D", D), ("Q", Q), ("TG", TG)],
+        grid=(rows * TG, 1, 1),
+        threadgroup=(TG, 1, 1),
+        output_shapes=[partial.shape[:-1] + (Q, D)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+@depth_attention_with_vjp.vjp
+def _depth_attention_vjp(primals, cotangent, output):
+    blocks, partial, queries = primals
+    _, bwd_kernel = _depth_attention_kernels()
+    D = partial.shape[-1]
+    Q = queries.shape[0]
+    K = blocks.shape[0]
+    TG = _depth_row_threads(D)
+    rows = partial.size // D
+    scale = mx.array(D ** -0.5, dtype=mx.float32)
+    grad_blocks, grad_partial, grad_q_rows = bwd_kernel(
+        inputs=[
+            mx.contiguous(blocks.astype(mx.float32)),
+            mx.contiguous(partial.astype(mx.float32)),
+            mx.contiguous(queries.astype(mx.float32)),
+            mx.contiguous(cotangent.astype(mx.float32)),
+            scale,
+        ],
+        template=[("K", K), ("D", D), ("Q", Q), ("TG", TG)],
+        grid=(rows * TG, 1, 1),
+        threadgroup=(TG, 1, 1),
+        output_shapes=[blocks.shape, partial.shape, (rows, Q, D)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    grad_queries = mx.sum(grad_q_rows, axis=0)
+    return (
+        grad_blocks.astype(blocks.dtype),
+        grad_partial.astype(partial.dtype),
+        grad_queries.astype(queries.dtype),
+    )
+
+
+def _inkling():
+    """Make Inkling-2 trainable with Metal depth_attention VJP and bounded attention memory."""
+    module = sys.modules.get("mlx_lm.models.inkling2.layers")
+    if module is None or not hasattr(module, "_use_kernels"):
+        return False
+    orig_depth = getattr(module, "_depth_attention", None)
+    if orig_depth is not None and not getattr(orig_depth, "__songe__", False):
+        def differentiable_depth_attention(block_states, partial_block_states, query, _orig=orig_depth):
+            if mx.default_device() == mx.gpu and mx.metal.is_available():
+                return depth_attention_with_vjp(
+                    block_states, partial_block_states, query.astype(mx.float32)
+                )
+            return _orig(block_states, partial_block_states, query)
+
+        differentiable_depth_attention.__songe__ = True
+        module._depth_attention = differentiable_depth_attention
+
+    if not getattr(module._use_kernels, "__songe__", False):
+        def reference_kernels():
+            return False
+
+        reference_kernels.__songe__ = True
+        module._use_kernels = reference_kernels
+
+    original = getattr(module, "_attention_reference", None)
+    if original is not None and not getattr(original, "__songe_query_blocks__", False):
+        def attention_reference(query, key, value, position_bias, sinks, *,
+                                scale, window, query_positions, key_positions, _orig=original):
+            def block(q, k, v, bias, sink, qpos, kpos):
+                return _orig(q, k, v, bias, sink, scale=scale, window=window,
+                             query_positions=mx.stop_gradient(qpos),
+                             key_positions=mx.stop_gradient(kpos))
+
+            checkpointed = mx.checkpoint(block)
+            return mx.concatenate([
+                checkpointed(query[:, :, start:start + 128], key, value,
+                             position_bias[:, start:start + 128],
+                             sinks[:, start:start + 128],
+                             query_positions[..., start:start + 128], key_positions)
+                for start in range(0, query.shape[2], 128)
+            ], axis=1)
+
+        attention_reference.__songe_query_blocks__ = True
+        module._attention_reference = attention_reference
+
+    model_mod = sys.modules.get("mlx_lm.models.inkling2.model")
+    text_cls = getattr(model_mod, "TextModel", None)
+    orig_run_loop = getattr(text_cls, "_run_loop", None)
+    if orig_run_loop is not None and not getattr(orig_run_loop, "__songe_folded_msg__", False):
+        orig_decoder_call = module.DecoderLayer.__call__
+
+        def _folded_run_loop(self, hidden_states, cache, conv_mask):
+            if not self.training:
+                return orig_run_loop(self, hidden_states, cache, conv_mask)
+            core = self.args.loop_core
+            caches = iter(cache)
+
+            def run(layers, hidden_states, block_states, bank=None):
+                for i, layer in enumerate(layers):
+                    c = next(caches)
+                    if bank is None:
+                        hidden_states, block_states = layer(
+                            hidden_states, block_states, cache=c, conv_mask=conv_mask, messages=None,
+                        )
+                    else:
+                        b0, b1 = bank
+
+                        def inner(params, h, bs, rb0, rb1, _layer=layer, _i=i, _c=c):
+                            _layer.update(params)
+                            msgs = self.message_input((rb0, rb1), _i)
+                            return orig_decoder_call(
+                                _layer, h, bs, cache=_c, conv_mask=conv_mask, messages=msgs,
+                            )
+
+                        hidden_states, block_states = mx.checkpoint(inner)(
+                            layer.trainable_parameters(), hidden_states, block_states, b0, b1,
+                        )
+                return hidden_states, block_states
+
+            prelude = run(self.layers[: core.start], hidden_states, None)
+            hidden_states, block_states = prelude
+            for loop_pass in range(self.args.loop_config["num_passes"]):
+                bank = None
+                if loop_pass > 0:
+                    bank = (
+                        block_states[prelude[1].shape[0] + 1 :],
+                        module.unweighted_rms_norm(hidden_states.astype(mx.float32)),
+                    )
+                    hidden_states, block_states = prelude
+                hidden_states, block_states = run(
+                    self.layers[core.start : core.stop], hidden_states, block_states, bank,
+                )
+            return run(self.layers[core.stop :], hidden_states, block_states)
+
+        _folded_run_loop.__songe_folded_msg__ = True
+        text_cls._run_loop = _folded_run_loop
+    return True
+
+
 def _qwen4_exp():
     """Stop gradients on integer token ids passed into Qwen4 NGramEmbedding under mx.checkpoint.
 
@@ -145,6 +509,7 @@ def apply():
         ("gated_delta", _gated_delta),
         ("attention_sinks", _sinks),
         ("sinkhorn", _sinkhorn),
+        ("inkling_metal_vjp", _inkling),
         ("qwen4_exp_stop_gradient", _qwen4_exp),
     ):
         if patch():
