@@ -54,3 +54,78 @@ def view_key(hindsight, teacher_prompt, y):
     whose weights read it (the teacher, or the frozen base), the context and
     the answer."""
     return (bool(hindsight), len(teacher_prompt), hash(tuple(teacher_prompt)), tuple(y))
+
+
+def _log1mexp(mx, neg_logp):
+    """Numerically stable log(1 - exp(x)) for x <= 0 (clamped away from 0)."""
+    x = mx.minimum(neg_logp.astype(mx.float32), mx.array(-1e-6, dtype=mx.float32))
+    half = mx.array(-math.log(2.0), dtype=mx.float32)
+    return mx.where(
+        x < half,
+        mx.log1p(-mx.exp(x)),
+        mx.log(mx.maximum(-mx.expm1(x), mx.array(1e-12, dtype=mx.float32))),
+    )
+
+
+def orpo_loss(
+    mx,
+    chosen_mean_logp,
+    rejected_mean_logp,
+    *,
+    beta=0.1,
+    orpo_lambda=0.1,
+):
+    """Odds Ratio Preference Optimization (ORPO) loss without a reference model.
+
+    Combines masked SFT NLL on the chosen trajectory with a log-odds preference
+    margin against the rejected trajectory:
+
+        log_odds(p) = log(p) - log(1 - p)
+        L_orpo = -chosen_mean_logp - orpo_lambda * log(sigmoid(beta * (log_odds_c - log_odds_r)))
+
+    Accepts scalar or 1-D arrays of per-example mean log-probabilities (<= 0).
+    Returns a scalar mean loss.
+    """
+    c = chosen_mean_logp.astype(mx.float32)
+    r = rejected_mean_logp.astype(mx.float32)
+    log_odds_c = c - _log1mexp(mx, c)
+    log_odds_r = r - _log1mexp(mx, r)
+    margin = beta * (log_odds_c - log_odds_r)
+    # -log(sigmoid(m)) == softplus(-m) == logaddexp(0, -m)
+    zero = mx.array(0.0, dtype=mx.float32)
+    pref_loss = mx.logaddexp(zero, -margin)
+    total = -c + float(orpo_lambda) * pref_loss
+    return total.mean()
+
+
+def anchored_orpo_loss(
+    mx,
+    chosen_mean_logp,
+    rejected_mean_logp,
+    anchor_student=None,
+    anchor_teacher=None,
+    *,
+    beta=0.1,
+    orpo_lambda=0.1,
+    kl_weight=0.5,
+    kl_top_k=32,
+):
+    """ORPO preference loss anchored by exact top-k + tail-bucket forward KL on
+    held-out general prompts to prevent catastrophic forgetting / loop drift."""
+    loss = orpo_loss(
+        mx,
+        chosen_mean_logp,
+        rejected_mean_logp,
+        beta=beta,
+        orpo_lambda=orpo_lambda,
+    )
+    if anchor_student is not None and anchor_teacher is not None and kl_weight > 0:
+        kl = divergence(
+            mx,
+            anchor_student,
+            anchor_teacher,
+            kind="forward_kl",
+            top_k=kl_top_k,
+        )
+        loss = loss + float(kl_weight) * kl
+    return loss
