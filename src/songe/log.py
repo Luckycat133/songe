@@ -1150,10 +1150,18 @@ class Store:
                     db.execute("INSERT OR IGNORE INTO prefixes VALUES (?,?,?)",
                                (digest(step["context"] + [step["action"]]), step_id, root))
                 db.execute("INSERT OR REPLACE INTO state VALUES ('prefix_keys_v2', 'true')")
-            rows = db.execute(
-                "SELECT e.* FROM exchanges e LEFT JOIN reconstructed r ON r.exchange_id=e.id WHERE r.exchange_id IS NULL OR r.resolved=0 ORDER BY r.exchange_id IS NOT NULL,e.created,e.id LIMIT ?",
-                (batch,),
-            ).fetchall()
+            ids = [
+                r[0]
+                for r in db.execute(
+                    "SELECT e.id FROM exchanges e LEFT JOIN reconstructed r ON r.exchange_id=e.id WHERE r.exchange_id IS NULL OR r.resolved=0 ORDER BY r.exchange_id IS NOT NULL,e.created,e.id LIMIT ?",
+                    (batch,),
+                ).fetchall()
+            ]
+            rows = [
+                r
+                for eid in ids
+                if (r := db.execute("SELECT * FROM exchanges WHERE id=?", (eid,)).fetchone()) is not None
+            ]
             cache = {}
             for raw in rows:
                 turned = False
@@ -1168,6 +1176,10 @@ class Store:
                         if isinstance(row["request"], dict)
                         else []
                     )
+                    if len(messages) > 512:
+                        raise ValueError(
+                            f"exchange {raw['id']} has {len(messages)} messages (>512)"
+                        )
                     prefixes, parents = {}, {}
                     bare = unsummarised(messages) or []
                     for key in [k for n in range(1, len(messages) + 1) for k in prefix_keys(messages[:n])] + [
@@ -1589,59 +1601,77 @@ class Store:
             "user_correction",
         }
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS observations (
                 step_id TEXT PRIMARY KEY, day TEXT, binding TEXT, task TEXT,
                 error_key TEXT, call_valid INTEGER, drift REAL)""")
-            # Stream payloads: even a one-time upgrade never builds an entire
-            # exchange log in the serving process. This method runs in a child.
-            cache = {}
-            for saved in db.execute(
-                "SELECT steps.* FROM steps JOIN metric_dirty ON step_id=steps.id WHERE retired_at IS NULL"
-            ):
-                step = parts.payload(db, saved, cache)
-                source = db.execute(
-                    "SELECT created,binding,response FROM exchanges WHERE id=?",
-                    (step["source_id"],),
-                ).fetchone()
-                if source is None:
-                    continue
-                failed = step.get("signal") in errors or any(
-                    tool_outcome(m) in errors
-                    for m in step["hindsight"]
-                    if m.get("role") == "tool"
-                )
-                action = step["action"]
-                key = (
-                    digest(
-                        [c.get("function", c) for c in tool_calls(action)]
-                        or action
+        # Drain dirty steps in bounded micro-batches so a large backlog never
+        # starves concurrent serving writes with "database is locked".
+        while True:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                dirty_ids = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT step_id FROM metric_dirty LIMIT 100"
+                    ).fetchall()
+                ]
+                if not dirty_ids:
+                    break
+                cache = {}
+                placeholders = ",".join("?" * len(dirty_ids))
+                for saved in db.execute(
+                    f"SELECT * FROM steps WHERE id IN ({placeholders}) AND retired_at IS NULL",
+                    dirty_ids,
+                ):
+                    step = parts.payload(db, saved, cache)
+                    source = db.execute(
+                        "SELECT created,binding,response FROM exchanges WHERE id=?",
+                        (step["source_id"],),
+                    ).fetchone()
+                    if source is None:
+                        continue
+                    failed = step.get("signal") in errors or any(
+                        tool_outcome(m) in errors
+                        for m in step["hindsight"]
+                        if m.get("role") == "tool"
                     )
-                    if failed
-                    else None
-                )
-                response = json.loads(source["response"]) or {}
-                drift = (response.get("metrics") or {}).get("general_drift")
-                day = (
-                    datetime.fromtimestamp(source["created"], timezone.utc)
-                    .date()
-                    .isoformat()
-                )
+                    action = step["action"]
+                    key = (
+                        digest(
+                            [c.get("function", c) for c in tool_calls(action)]
+                            or action
+                        )
+                        if failed
+                        else None
+                    )
+                    response = json.loads(source["response"]) or {}
+                    drift = (response.get("metrics") or {}).get("general_drift")
+                    day = (
+                        datetime.fromtimestamp(source["created"], timezone.utc)
+                        .date()
+                        .isoformat()
+                    )
+                    db.execute(
+                        "INSERT OR REPLACE INTO observations VALUES (?,?,?,?,?,?,?)",
+                        (
+                            step["id"],
+                            day,
+                            source["binding"],
+                            step.get("task") or step["conversation"],
+                            key,
+                            int(valid_action(action, step["tools"]))
+                            if action.get("tool_calls")
+                            else None,
+                            drift if isinstance(drift, (float, int)) else None,
+                        ),
+                    )
                 db.execute(
-                    "INSERT OR REPLACE INTO observations VALUES (?,?,?,?,?,?,?)",
-                    (
-                        step["id"],
-                        day,
-                        source["binding"],
-                        step.get("task") or step["conversation"],
-                        key,
-                        int(valid_action(action, step["tools"]))
-                        if action.get("tool_calls")
-                        else None,
-                        drift if isinstance(drift, (float, int)) else None,
-                    ),
+                    f"DELETE FROM metric_dirty WHERE step_id IN ({placeholders})",
+                    dirty_ids,
                 )
-            db.execute("DELETE FROM metric_dirty")
+            time.sleep(0.01)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM scoreboard")
             db.execute("""INSERT INTO scoreboard SELECT day,binding,
                 CASE WHEN COUNT(error_key)>0 THEN 1.0-COUNT(DISTINCT error_key)*1.0/COUNT(error_key) ELSE 0.0 END,
