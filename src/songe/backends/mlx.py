@@ -15,6 +15,52 @@ from ..steps import tool_outcome
 from ..storage import private_dir, write_json
 from .objective import divergence, view_key
 
+# Safe 7-projection LoRA target whitelist for Qwen3.5 / Qwen3.8 / Qwen4 hybrid
+# GatedDeltaNet + full-attention architectures:
+# - Excludes linear_attn.in_proj_{a,b} (narrow SSM decay/beta gates -> loop risk)
+# - Excludes dense/shared_expert MLP projections (higher KL drift & incompatible
+#   with native Splash --lora-adapter loaders).
+SPLASH_SAFE_HYBRID_LORA_KEYS = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.out_proj",
+)
+
+
+def configure_metal_allocator(mx, memory_limit_bytes, *, max_cache_gb=4.0):
+    """Bound MLX's Metal allocator cache pool so freed buffers are reused
+    across micro-steps without retaining unbounded RSS."""
+    cache_limit = int(min(max_cache_gb * 1e9, max(memory_limit_bytes // 4, 256 * 1024 * 1024)))
+    setter = getattr(mx, "set_cache_limit", None) or getattr(
+        getattr(mx, "metal", None), "set_cache_limit", None
+    )
+    if setter is not None:
+        setter(cache_limit)
+        return cache_limit
+    return None
+
+
+def resolve_lora_keys(model, configured=None):
+    """Resolve explicit LoRA target keys, falling back to the safe 7-target
+    hybrid whitelist for Qwen3.5/3.8/Qwen4 GatedDeltaNet models when available."""
+    if configured:
+        return list(configured)
+    module_names = [name for name, _ in model.named_modules()]
+    has_gdn = any("linear_attn.in_proj_qkv" in n for n in module_names)
+    if has_gdn:
+        matched = [
+            key
+            for key in SPLASH_SAFE_HYBRID_LORA_KEYS
+            if any(n.endswith(key) for n in module_names)
+        ]
+        if matched:
+            return matched
+    return None
+
 
 class Backend:
     kind = "mlx"
@@ -41,15 +87,15 @@ class Backend:
 
         hardware = probe()
         if hardware.available:
-            mx.set_memory_limit(
-                int(
-                    min(
-                        hardware.total_gb * config.memory_fraction,
-                        hardware.free_gb,
-                    )
-                    * 1e9
+            mem_limit = int(
+                min(
+                    hardware.total_gb * config.memory_fraction,
+                    hardware.free_gb,
                 )
+                * 1e9
             )
+            mx.set_memory_limit(mem_limit)
+            configure_metal_allocator(mx, mem_limit)
         mx.random.seed(7613)
         self.model, self.tokenizer = load(config.model)
         from ..sleep.compat import apply as make_trainable
@@ -61,14 +107,18 @@ class Backend:
         self.wrappers = []
         if train:
             self.model.freeze()
+            lora_params = {
+                "rank": config.rank,
+                "scale": config.lora_scale,
+                "dropout": 0.0,
+            }
+            keys = resolve_lora_keys(self.model, getattr(config, "lora_targets", None))
+            if keys:
+                lora_params["keys"] = keys
             self.adapter_config = {
                 "fine_tune_type": "lora",
                 "num_layers": len(self.model.layers),
-                "lora_parameters": {
-                    "rank": config.rank,
-                    "scale": config.lora_scale,
-                    "dropout": 0.0,
-                },
+                "lora_parameters": lora_params,
             }
             linear_to_lora_layers(
                 self.model,
