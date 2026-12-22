@@ -1196,3 +1196,52 @@ def test_similarity_index_respects_threshold_monkeypatch(monkeypatch):
     assert index.first_match("alpha beta") is None
     assert index.any_match("alpha beta") is False
 
+
+def test_harness_xml_wrappers_and_compact_prompts_never_enter_quick_dream(config, store):
+    """Bridged agent harness notifications (<task-notification>, <SYSTEM_MESSAGE>,
+    etc.) and truncated compaction prompts ("CRITICAL: Respond with TEXT ONLY. Do NOT
+    call any tools.") must not enter Quick Dream or Deep Dream practice."""
+    from songe.reading import rules, timeline
+
+    assert rules.user_text("<task-notification>\n<task-id>abc</task-id>\nDone\n</task-notification>") == ""
+    assert rules.is_harness_wrapper("<task-notification>\n<task-id>abc</task-id>\n</task-notification>") is True
+    assert rules.is_harness_wrapper("<SYSTEM_MESSAGE>\nTask finished\n</SYSTEM_MESSAGE>") is True
+    assert rules.user_text("<system-reminder>hook</system-reminder>\nAlways use pytest.") == "Always use pytest."
+    assert rules.is_harness_wrapper("<system-reminder>hook</system-reminder>\nAlways use pytest.") is False
+    assert rules.summary_context("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.") is True
+
+    # Timeline turns standalone <task-notification> into a harness_only checkpoint, not a user turn.
+    items = timeline.build([
+        (1, {"messages": [
+            {"role": "user", "content": "<task-notification>\n<task-id>a1</task-id>\n</task-notification>"},
+        ]}, {"choices": [{"message": {"role": "assistant", "content": "Noted."}}]}, 200),
+    ])
+    assert not any(it["kind"] == "user" for it in items)
+    assert any(it["kind"] == "checkpoint" and it.get("harness_only") for it in items)
+
+    # Already-stored signals from harness wrappers or compaction directives are rejected.
+    bad_signals = [
+        {
+            "id": "bad1", "session": "s1", "type": "approval", "source": "user",
+            "lesson": "Treat background completion notices as informational.",
+            "generality": "always", "revision": 1, "turn_kind": "lasting",
+            "text": "<task-notification>\n<task-id>a1</task-id>\n</task-notification>",
+        },
+        {
+            "id": "bad2", "session": "s2", "type": "correction", "source": "user",
+            "from": "rules", "lesson": "Do NOT call any tools.",
+            "generality": "always", "revision": 2, "turn_kind": "lasting",
+            "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.",
+        },
+    ]
+    for s in bad_signals:
+        assert quick.suitable(s) is False
+        assert quick.evidenced(s) is False
+        with store.connect() as db:
+            db.execute("INSERT INTO signals VALUES (?,?,?,?,?,NULL)",
+                       (s["id"], store.model_id, s["session"], s["revision"], json.dumps(s)))
+
+    add_signal(store, "good1", "Always answer in Chinese.", revision=3)
+    quick.quick_dream(store, config)
+    assert [lesson["text"] for lesson in quick.active(store)] == ["Always answer in Chinese."]
+
