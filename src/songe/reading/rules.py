@@ -251,7 +251,11 @@ def rule_sentence(text):
     words, and does not point back at the conversation. Or None."""
     body = user_text(text)
     if summary_context(body):
-        return None
+        # A full compaction/summary directive carries no user rule, but a bare
+        # compaction prefix without the compaction task is still user feedback:
+        # read any genuine rule sentence that follows the harness banner.
+        if body.startswith(CLAUDE_SUMMARY) or CLAUDE_COMPACT_TASK in body[:1024]:
+            return None
     for sentence in SENTENCES.split(unquoted(" ".join(body.split()))):
         if DEICTIC.search(sentence) or not 12 <= len(sentence) <= 160:
             continue
