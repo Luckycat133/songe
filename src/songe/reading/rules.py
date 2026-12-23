@@ -252,7 +252,7 @@ def user_text(text):
 
 def summary_context(text):
     body = user_text(text)
-    return body.startswith(CLAUDE_SUMMARY) or body.startswith(CLAUDE_COMPACT_PREFIX) or (
+    return body.startswith(CLAUDE_SUMMARY) or (
         CLAUDE_COMPACT_PREFIX in body[:256] and CLAUDE_COMPACT_TASK in body[:1024]
     )
 

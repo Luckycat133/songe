@@ -1208,7 +1208,18 @@ def test_harness_xml_wrappers_and_compact_prompts_never_enter_quick_dream(config
     assert rules.is_harness_wrapper("<SYSTEM_MESSAGE>\nTask finished\n</SYSTEM_MESSAGE>") is True
     assert rules.user_text("<system-reminder>hook</system-reminder>\nAlways use pytest.") == "Always use pytest."
     assert rules.is_harness_wrapper("<system-reminder>hook</system-reminder>\nAlways use pytest.") is False
-    assert rules.summary_context("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.") is True
+    # The compaction prefix alone is the user's own instruction ("Do NOT call any
+    # tools."), i.e. real feedback: the task marker is what makes it a compaction
+    # prompt, and a truncated one still has both parts at its start.
+    assert rules.summary_context("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.") is False
+    assert rules.summary_context(
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n"
+        "Your task is to create a detailed summary of the conversation so far."
+    ) is True
+    assert rules.summary_context(
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n"
+        "Your task is to create a detailed summary of the conversation so far"
+    ) is True
 
     # Timeline turns standalone <task-notification> into a harness_only checkpoint, not a user turn.
     items = timeline.build([
@@ -1231,7 +1242,7 @@ def test_harness_xml_wrappers_and_compact_prompts_never_enter_quick_dream(config
             "id": "bad2", "session": "s2", "type": "correction", "source": "user",
             "from": "rules", "lesson": "Do NOT call any tools.",
             "generality": "always", "revision": 2, "turn_kind": "lasting",
-            "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.",
+            "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far.",
         },
     ]
     for s in bad_signals:
