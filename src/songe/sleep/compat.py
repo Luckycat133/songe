@@ -2,9 +2,10 @@
 
 Some mlx-lm models call GPU kernels that only implement the forward pass, so
 gradients either fail or fall back to a path that is too slow to use. Each
-patch below replaces exactly one such call with a differentiable equivalent
-and is applied only to modules that are already loaded. All three were
-verified numerically against the original on 2026-11-10 (see docs/evidence).
+patch below replaces a forward-only op VJP or attaches training-only memory/loop
+hooks, and is applied only to modules that are already loaded. All three
+original patches were verified numerically against the original on 2026-11-10
+(see docs/evidence).
 
 - Gated DeltaNet (Qwen3.5 / 3.6 / 3.8, Qwen3-Next, Ling, Kimi linear layers):
   in training mode mlx-lm uses a token-by-token Python loop. MLX >= 0.32.4
@@ -13,8 +14,11 @@ verified numerically against the original on 2026-11-10 (see docs/evidence).
   attention has no gradient when sinks are present. Compute it with plain ops.
 - DeepSeek V4.1 sinkhorn: a forward-only kernel runs on the GPU even when
   training; its pure-ops fallback is differentiable.
+- Inkling-2: forward-only Metal ``depth_attention`` VJP plus training-only
+  query-block checkpointing, kernel gating, and folded loop hooks.
 """
 
+import contextvars
 import sys
 
 import mlx.core as mx
@@ -378,8 +382,18 @@ def _depth_attention_vjp(primals, cotangent, output):
     )
 
 
+_INKLING_TRAINING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_inkling_training", default=False
+)
+
+
 def _inkling():
-    """Make Inkling-2 trainable with Metal depth_attention VJP and bounded attention memory."""
+    """Make Inkling-2 trainable with Metal depth_attention VJP and training-only hooks.
+
+    Optional import: ``mlx_lm.models.inkling2`` is only looked up from
+    ``sys.modules`` here as a safe no-op on ``mlx-lm 0.32.x`` until upstream
+    ``mlx-lm`` ships ``inkling2``.
+    """
     module = sys.modules.get("mlx_lm.models.inkling2.layers")
     if module is None or not hasattr(module, "_use_kernels"):
         return False
@@ -395,8 +409,11 @@ def _inkling():
         differentiable_depth_attention.__songe__ = True
         module._depth_attention = differentiable_depth_attention
 
-    if not getattr(module._use_kernels, "__songe__", False):
-        def reference_kernels():
+    orig_use_kernels = module._use_kernels
+    if not getattr(orig_use_kernels, "__songe__", False):
+        def reference_kernels(*args, _orig=orig_use_kernels, **kwargs):
+            if not _INKLING_TRAINING.get():
+                return _orig(*args, **kwargs)
             return False
 
         reference_kernels.__songe__ = True
@@ -405,7 +422,15 @@ def _inkling():
     original = getattr(module, "_attention_reference", None)
     if original is not None and not getattr(original, "__songe_query_blocks__", False):
         def attention_reference(query, key, value, position_bias, sinks, *,
-                                scale, window, query_positions, key_positions, _orig=original):
+                                scale, window, query_positions, key_positions,
+                                _orig=original):
+            if not _INKLING_TRAINING.get():
+                return _orig(
+                    query, key, value, position_bias, sinks,
+                    scale=scale, window=window,
+                    query_positions=query_positions, key_positions=key_positions,
+                )
+
             def block(q, k, v, bias, sink, qpos, kpos):
                 return _orig(q, k, v, bias, sink, scale=scale, window=window,
                              query_positions=mx.stop_gradient(qpos),
@@ -432,45 +457,49 @@ def _inkling():
         def _folded_run_loop(self, hidden_states, cache, conv_mask):
             if not self.training:
                 return orig_run_loop(self, hidden_states, cache, conv_mask)
-            core = self.args.loop_core
-            caches = iter(cache)
+            token = _INKLING_TRAINING.set(True)
+            try:
+                core = self.args.loop_core
+                caches = iter(cache)
 
-            def run(layers, hidden_states, block_states, bank=None):
-                for i, layer in enumerate(layers):
-                    c = next(caches)
-                    if bank is None:
-                        hidden_states, block_states = layer(
-                            hidden_states, block_states, cache=c, conv_mask=conv_mask, messages=None,
-                        )
-                    else:
-                        b0, b1 = bank
-
-                        def inner(params, h, bs, rb0, rb1, _layer=layer, _i=i, _c=c):
-                            _layer.update(params)
-                            msgs = self.message_input((rb0, rb1), _i)
-                            return orig_decoder_call(
-                                _layer, h, bs, cache=_c, conv_mask=conv_mask, messages=msgs,
+                def run(layers, hidden_states, block_states, bank=None):
+                    for i, layer in enumerate(layers):
+                        c = next(caches)
+                        if bank is None:
+                            hidden_states, block_states = layer(
+                                hidden_states, block_states, cache=c, conv_mask=conv_mask, messages=None,
                             )
+                        else:
+                            b0, b1 = bank
 
-                        hidden_states, block_states = mx.checkpoint(inner)(
-                            layer.trainable_parameters(), hidden_states, block_states, b0, b1,
+                            def inner(params, h, bs, rb0, rb1, _layer=layer, _i=i, _c=c):
+                                _layer.update(params)
+                                msgs = self.message_input((rb0, rb1), _i)
+                                return orig_decoder_call(
+                                    _layer, h, bs, cache=_c, conv_mask=conv_mask, messages=msgs,
+                                )
+
+                            hidden_states, block_states = mx.checkpoint(inner)(
+                                layer.trainable_parameters(), hidden_states, block_states, b0, b1,
+                            )
+                    return hidden_states, block_states
+
+                prelude = run(self.layers[: core.start], hidden_states, None)
+                hidden_states, block_states = prelude
+                for loop_pass in range(self.args.loop_config["num_passes"]):
+                    bank = None
+                    if loop_pass > 0:
+                        bank = (
+                            block_states[prelude[1].shape[0] + 1 :],
+                            module.unweighted_rms_norm(hidden_states.astype(mx.float32)),
                         )
-                return hidden_states, block_states
-
-            prelude = run(self.layers[: core.start], hidden_states, None)
-            hidden_states, block_states = prelude
-            for loop_pass in range(self.args.loop_config["num_passes"]):
-                bank = None
-                if loop_pass > 0:
-                    bank = (
-                        block_states[prelude[1].shape[0] + 1 :],
-                        module.unweighted_rms_norm(hidden_states.astype(mx.float32)),
+                        hidden_states, block_states = prelude
+                    hidden_states, block_states = run(
+                        self.layers[core.start : core.stop], hidden_states, block_states, bank,
                     )
-                    hidden_states, block_states = prelude
-                hidden_states, block_states = run(
-                    self.layers[core.start : core.stop], hidden_states, block_states, bank,
-                )
-            return run(self.layers[core.stop :], hidden_states, block_states)
+                return run(self.layers[core.stop :], hidden_states, block_states)
+            finally:
+                _INKLING_TRAINING.reset(token)
 
         _folded_run_loop.__songe_folded_msg__ = True
         text_cls._run_loop = _folded_run_loop

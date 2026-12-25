@@ -289,9 +289,185 @@ def test_inkling_compat_patches_depth_attention_and_query_blocks(monkeypatch):
     monkeypatch.setitem(sys.modules, "mlx_lm.models.inkling2.layers", fake_mod)
 
     assert compat._inkling() is True
-    assert fake_mod._use_kernels() is False
     assert getattr(fake_mod._depth_attention, "__songe__", False) is True
     assert getattr(fake_mod._attention_reference, "__songe_query_blocks__", False) is True
+
+    # Inference / training=False keeps fast path.
+    assert fake_mod._use_kernels() is True
+    q = mx.zeros((1, 2, 4, 8))
+    k = mx.zeros((1, 2, 4, 8))
+    v = mx.zeros((1, 2, 4, 8))
+    bias = mx.zeros((1, 4, 4))
+    sinks = mx.zeros((1, 4))
+    qpos = mx.arange(4)
+    kpos = mx.arange(4)
+    out = fake_mod._attention_reference(
+        q, k, v, bias, sinks, scale=0.25, window=4, query_positions=qpos, key_positions=kpos
+    )
+    assert out.shape == q.shape
+
+    # Training scope forces reference kernels off and restores cleanly on exit.
+    token = compat._INKLING_TRAINING.set(True)
+    try:
+        assert fake_mod._use_kernels() is False
+    finally:
+        compat._INKLING_TRAINING.reset(token)
+    assert fake_mod._use_kernels() is True
+
+
+def test_inkling_attention_reference_128_block_parity_non_multiple(monkeypatch):
+    from types import ModuleType
+
+    from songe.sleep import compat
+
+    seen_lens = []
+
+    def orig_attn(q, k, v, bias, sinks, *, scale, window, query_positions, key_positions):
+        # Match mlx_lm.models.inkling2.layers._attention_reference:
+        # takes query (B, Hq, L, D) and returns (B, L, Hq, D).
+        seen_lens.append(q.shape[2])
+        q_pos = query_positions.astype(mx.float32)[None, None, :, None]
+        return (q * scale + bias[:, None, :, :1] + sinks[:, None, :, None] + q_pos * 1e-3).transpose(
+            0, 2, 1, 3
+        )
+
+    fake_mod = ModuleType("mlx_lm.models.inkling2.layers")
+    fake_mod._use_kernels = lambda: True
+    fake_mod._attention_reference = orig_attn
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.inkling2.layers", fake_mod)
+
+    assert compat._inkling() is True
+
+    seq_len = 160
+    mx.random.seed(7)
+    q = mx.random.normal((1, 2, seq_len, 8))
+    k = mx.random.normal((1, 2, seq_len, 8))
+    v = mx.random.normal((1, 2, seq_len, 8))
+    bias = mx.random.normal((1, seq_len, 4))
+    sinks = mx.random.normal((1, seq_len))
+    qpos = mx.arange(seq_len)
+    kpos = mx.arange(seq_len)
+
+    expected = orig_attn(
+        q, k, v, bias, sinks, scale=0.5, window=160, query_positions=qpos, key_positions=kpos
+    )
+    # Inference stays unwrapped (single full call).
+    seen_lens.clear()
+    eval_out = fake_mod._attention_reference(
+        q, k, v, bias, sinks, scale=0.5, window=160, query_positions=qpos, key_positions=kpos
+    )
+    mx.eval(expected, eval_out)
+    assert seen_lens == [160]
+    assert eval_out.shape == (1, seq_len, 2, 8)
+    assert mx.allclose(expected, eval_out, atol=1e-5).item()
+
+    # Training splits into 128-query checkpointed blocks and concatenates along axis=1.
+    seen_lens.clear()
+    token = compat._INKLING_TRAINING.set(True)
+    try:
+        actual = fake_mod._attention_reference(
+            q, k, v, bias, sinks, scale=0.5, window=160, query_positions=qpos, key_positions=kpos
+        )
+    finally:
+        compat._INKLING_TRAINING.reset(token)
+    mx.eval(actual)
+    assert seen_lens == [128, 32]
+    assert actual.shape == (1, seq_len, 2, 8)
+    assert mx.allclose(expected, actual, atol=1e-5).item()
+
+
+def test_inkling_folded_run_loop_matches_original_two_passes(monkeypatch):
+    from types import ModuleType, SimpleNamespace
+
+    from songe.sleep import compat
+
+    layers_mod = ModuleType("mlx_lm.models.inkling2.layers")
+    layers_mod._use_kernels = lambda: True
+    layers_mod.unweighted_rms_norm = lambda x: x
+    kernel_flags = []
+
+    class FakeLayer:
+        def __init__(self, delta):
+            self.delta = delta
+
+        def trainable_parameters(self):
+            return {"delta": self.delta}
+
+        def update(self, params):
+            self.delta = params["delta"]
+
+        def __call__(self, h, bs, cache=None, conv_mask=None, messages=None):
+            kernel_flags.append(layers_mod._use_kernels())
+            next_h = h + self.delta + (0.0 if messages is None else messages * 0.1)
+            next_bs = mx.concatenate([bs, next_h[:1]], axis=0) if bs is not None else next_h[:1]
+            return next_h, next_bs
+
+    layers_mod.DecoderLayer = FakeLayer
+
+    def orig_run_loop(model, hidden_states, cache, conv_mask):
+        core = model.args.loop_core
+        caches = iter(cache)
+
+        def run(layers, h, bs, bank=None):
+            for i, layer in enumerate(layers):
+                c = next(caches)
+                msgs = None if bank is None else model.message_input(bank, i)
+                h, bs = layer(h, bs, cache=c, conv_mask=conv_mask, messages=msgs)
+            return h, bs
+
+        prelude = run(model.layers[: core.start], hidden_states, None)
+        h, bs = prelude
+        for loop_pass in range(model.args.loop_config["num_passes"]):
+            bank = None
+            if loop_pass > 0:
+                bank = (
+                    bs[prelude[1].shape[0] + 1 :],
+                    layers_mod.unweighted_rms_norm(h.astype(mx.float32)),
+                )
+                h, bs = prelude
+            h, bs = run(model.layers[core.start : core.stop], h, bs, bank)
+        return run(model.layers[core.stop :], h, bs)
+
+    class FakeTextModel:
+        def __init__(self, training):
+            self.training = training
+            self.args = SimpleNamespace(
+                loop_core=SimpleNamespace(start=1, stop=2),
+                loop_config={"num_passes": 2},
+            )
+            self.layers = [FakeLayer(0.1), FakeLayer(0.2), FakeLayer(0.3)]
+
+        def message_input(self, bank, layer_idx):
+            return bank[1] * (layer_idx + 1)
+
+        _run_loop = staticmethod(orig_run_loop)
+
+    model_mod = ModuleType("mlx_lm.models.inkling2.model")
+    model_mod.TextModel = FakeTextModel
+
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.inkling2.layers", layers_mod)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.inkling2.model", model_mod)
+
+    assert compat._inkling() is True
+
+    h0 = mx.ones((2, 4))
+    cache = [None, None, None, None]
+
+    ref_train = FakeTextModel(training=True)
+    expected_train = orig_run_loop(ref_train, h0, list(cache), None)
+    kernel_flags.clear()
+    actual_train = FakeTextModel(training=True)._run_loop(h0, list(cache), None)
+    mx.eval(expected_train[0], actual_train[0])
+    assert kernel_flags == [False, False, False, False]
+    assert mx.allclose(expected_train[0], actual_train[0], atol=1e-5).item()
+
+    ref_eval = FakeTextModel(training=False)
+    expected_eval = orig_run_loop(ref_eval, h0, list(cache), None)
+    kernel_flags.clear()
+    actual_eval = FakeTextModel(training=False)._run_loop(h0, list(cache), None)
+    mx.eval(expected_eval[0], actual_eval[0])
+    assert kernel_flags == [True, True, True, True]
+    assert mx.allclose(expected_eval[0], actual_eval[0], atol=1e-5).item()
 
 
 def test_depth_attention_metal_vjp_matches_reference():
@@ -313,9 +489,13 @@ def test_depth_attention_metal_vjp_matches_reference():
         weights = mx.softmax((stacked @ q.T) * scale, axis=-2, precise=True)
         return weights.swapaxes(-1, -2) @ stacked
 
-    ref_out, ref_grads = mx.vjp(ref, [blocks, partial, queries], [cot])
+    # Compute the float32 reference on CPU so Apple M5 NAX reduced-precision matmul
+    # does not introduce ~7e-4 noise into the reference VJP.
+    with mx.stream(mx.cpu):
+        ref_out, ref_grads = mx.vjp(ref, [blocks, partial, queries], [cot])
+        mx.eval(ref_out, ref_grads)
     met_out, met_grads = mx.vjp(compat.depth_attention_with_vjp, [blocks, partial, queries], [cot])
-    mx.eval(ref_out, ref_grads, met_out, met_grads)
+    mx.eval(met_out, met_grads)
 
     assert float(mx.max(mx.abs(ref_out[0] - met_out[0])).item()) < 1e-5
     for rg, mg in zip(ref_grads, met_grads, strict=True):
