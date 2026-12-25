@@ -1176,10 +1176,6 @@ class Store:
                         if isinstance(row["request"], dict)
                         else []
                     )
-                    if len(messages) > 512:
-                        raise ValueError(
-                            f"exchange {raw['id']} has {len(messages)} messages (>512)"
-                        )
                     prefixes, parents = {}, {}
                     bare = unsummarised(messages) or []
                     for key in [k for n in range(1, len(messages) + 1) for k in prefix_keys(messages[:n])] + [
