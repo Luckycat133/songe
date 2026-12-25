@@ -1043,10 +1043,11 @@ def test_measuring_covers_the_practice_scenes_a_dream_trains_on(config, store):
     # Under dreams, before any training slice has marked the store.
     dreams = replace(config, learning="dreams")
     samples, _, key = measure_pool(dreams, store, Tokenizer())
+    real_lengths = {s["id"]: s["teacher_sequence"] for s in measure_pool(config, store, Tokenizer())[0]}
     lengths = {s["id"]: s["teacher_sequence"] for s in samples}
-    assert set(lengths) == {"sample-1"} | {f"practice:sig{i}#v1" for i in range(3)}
+    assert set(lengths) == {f"practice:sig{i}#v1" for i in range(3)}
     assert lengths["practice:sig0#v1"] == 38 + 400 + dreams.response_tokens
-    assert lengths["practice:sig0#v1"] > lengths["sample-1"]
+    assert lengths["practice:sig0#v1"] > real_lengths["sample-1"]
     # The check that runs on every refresh counts the same pool without
     # decoding it; a different key would ask for measuring again, for ever.
     assert key == revisions_key(sample_revisions(store, dreams))
