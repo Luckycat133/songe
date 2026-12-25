@@ -810,7 +810,7 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
     # The user's own rules first, then the most recurrent, before the cut;
     # published ones win a tie.
     pool.sort(key=lambda lesson: (not lesson.get("rule"), -lesson["count"]))
-    lessons, used, taken = [], 0, set()
+    lessons, used, taken, added_texts = [], 0, set(), []
     for c in pool[: config.prompt_lessons]:
         text = c["text"]
         if used + len(text) > PROMPT_CHARS and lessons:
@@ -821,6 +821,8 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
                                               or set(lesson["signals"]) & set(c["signals"]))), None)
         if old:
             taken.add(old["id"])
+        else:
+            added_texts.append(text)
         lessons.append(
             {
                 "id": old["id"] if old else digest([text])[:16],
@@ -833,10 +835,10 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
             | ({"joined": True} if c.get("joined") else {})
             | ({"edited": True} if c.get("edited") else {})
         )
-    added = sum(1 for lesson in lessons if lesson["added_at"] == now)
+    added = len(added_texts)
     before = {lesson["id"]: lesson["text"] for lesson in current["lessons"]}
     changes = {
-        "added": [lesson["text"] for lesson in lessons if lesson["added_at"] == now],
+        "added": added_texts,
         "reworded": [
             {"before": before[lesson["id"]], "after": lesson["text"]}
             for lesson in lessons
@@ -1025,9 +1027,17 @@ def moment(store, lesson):
                      key=lambda s: s.get("revision") or 0, reverse=True)
     for s in signals:
         exchange = None
-        if s.get("exchanges"):
-            exchange = s["exchanges"][min(s["exchanges"], key=int)]
-        elif s.get("item") is not None:
+        exchanges = s.get("exchanges")
+        if isinstance(exchanges, dict):
+            parsed = []
+            for k, v in exchanges.items():
+                try:
+                    parsed.append((int(k), v))
+                except (ValueError, TypeError):
+                    continue
+            if parsed:
+                exchange = min(parsed, key=lambda pair: pair[0])[1]
+        if exchange is None and s.get("item") is not None:
             with store.connect() as db:
                 ids = timeline.sessions(db).get(s.get("session"))
             if ids:
