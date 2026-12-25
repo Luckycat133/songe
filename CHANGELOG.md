@@ -38,6 +38,9 @@ What changed in each release of Songe, from the pull requests merged into
   sets (#422).
 - Results from tools whose names are capitalized, such as Bash or Edit, are no
   longer missed when learning from a conversation.
+- Grouping and deduplicating lessons (`quick.admitted`, `practice.store.clusters`, and `inherit.importable`) now uses an exact inverted similarity index instead of quadratic scans, removing CPU stalls on large lesson libraries.
+- Deep Dream check resumes now persist per-scale `kept_back` lessons and judged answer names, preserve cloud-judge fields across fused evaluation, load the reported scale before fallback answers (fixing `0.0` tie selection), and update the gate's tool-call and empty-answer health checks to use the tokenizer's own parser delimiters while ignoring `<think>` blocks (bumping the gate measurement/answer cache version so pre-upgrade incumbent rows are re-measured).
+- New conversations no longer trigger repeated memory re-calibration once Deep Dream practice scenes exist and calibration already covers the configured length.
 - A practice scene the model writes in the wrong shape (a word where a step belongs, a number where a list belongs) is dropped instead of crashing the scene writer and burning its retries.
 
 ### Machines and model servers
@@ -51,6 +54,7 @@ What changed in each release of Songe, from the pull requests merged into
 - Captured records whose optional tool lists are null are read as empty
   (#374).
 - Dependencies: the python group updated (#375).
+- Live status and snapshot reporting now use a running night's canonical `model_id` for scoping, config lookup, and activity reporting when `scheduler.active_model` is missing or stale.
 
 ### Docs
 - README, DESIGN and ROADMAP agree on Ollama, Linux and Windows support,

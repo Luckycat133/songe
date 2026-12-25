@@ -21,7 +21,7 @@ import json
 import re
 
 from ..parts import request_of
-from .evaluate import health
+from .evaluate import has_tool_call, health
 from .prompts import UnusableStep, paired_prompts, render
 
 LESSON_TYPES = ("correction", "retry", "tool_error", "failed_result", "outcome")
@@ -124,7 +124,7 @@ def practice_moments(store, steps, split):
 def answer(text, tokenizer, tools):
     """The text, parsed tool calls, and whether it is well-formed: any tool
     call parses and names a known tool (the gate's own health check)."""
-    marked = bool(re.search(r"<tool_call>|<\|tool_call|<function=", text or ""))
+    marked = has_tool_call(text or "", tokenizer)
     checked = health(text or "", tokenizer, tools, marked)
     calls = [
         {"name": c.get("name"), "arguments": c.get("arguments")}
