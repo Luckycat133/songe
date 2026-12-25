@@ -212,25 +212,48 @@ CONDITIONAL = re.compile(r"^(please\s+)?(when|whenever|if)\b[^,.;]{3,80},\s*(ple
 # Only closed blocks are stripped: an unclosed opener must not swallow the
 # rest of the message, and a reminder is treated as harness context only when
 # it stands at the very start of the message (to end of its line).
-SYSTEM_REMINDER_BLOCK = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder\s*>", re.I | re.S)
-UNCLOSURE_REMINDER_AT_START = re.compile(r"^<system-reminder\b[^>]*>[^\n]*", re.I)
+HARNESS_TAGS = (
+    r"task-notification|system-reminder|local-command-caveat|"
+    r"command-message|SYSTEM_MESSAGE|CONTEXT_SUMMARY|user-notification"
+)
+HARNESS_WRAPPER_BLOCK = re.compile(
+    rf"<({HARNESS_TAGS})\b[^>]*>.*?</\1\s*>",
+    re.I | re.S,
+)
+UNCLOSED_HARNESS_AT_START = re.compile(
+    rf"^\s*<(?:{HARNESS_TAGS})\b[^>]*>[^\n]*",
+    re.I,
+)
 CLAUDE_SUMMARY = "This session is being continued from a previous conversation"
 CLAUDE_COMPACT_PREFIX = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
 CLAUDE_COMPACT_TASK = "Your task is to create a detailed summary of the conversation so far"
 
 
+def is_harness_wrapper(text):
+    """Return True if a message contains only harness/system-injected XML blocks."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    return bool(HARNESS_WRAPPER_BLOCK.search(raw) or UNCLOSED_HARNESS_AT_START.match(raw)) and not user_text(raw)
+
+
 def user_text(text):
-    """Remove harness reminders while retaining the user's surrounding text."""
+    """Remove harness wrappers/reminders while retaining the user's surrounding text."""
     body = str(text or "")
-    body = SYSTEM_REMINDER_BLOCK.sub("", body)
-    body = UNCLOSURE_REMINDER_AT_START.sub("", body)
+    body = HARNESS_WRAPPER_BLOCK.sub("", body)
+    # Strip repeated leading unclosed harness openers (e.g. truncated <task-notification> lines).
+    while True:
+        stripped = UNCLOSED_HARNESS_AT_START.sub("", body)
+        if stripped == body:
+            break
+        body = stripped
     return body.strip()
 
 
 def summary_context(text):
     body = user_text(text)
     return body.startswith(CLAUDE_SUMMARY) or (
-        body.startswith(CLAUDE_COMPACT_PREFIX) and CLAUDE_COMPACT_TASK in body[:1024]
+        CLAUDE_COMPACT_PREFIX in body[:256] and CLAUDE_COMPACT_TASK in body[:1024]
     )
 
 

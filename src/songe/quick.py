@@ -33,8 +33,10 @@ from .reading.rules import (  # noqa: F401
     DEICTIC,
     RULE_START,
     SENTENCES,
+    is_harness_wrapper,
     rule_sentence,
     stated_sentence,
+    summary_context,
 )
 from .redact import redact_secrets
 from .steps import digest
@@ -244,6 +246,9 @@ def suitable(signal):
     lesson = (signal.get("lesson") or "").strip()
     if not lesson or signal.get("source") != "user":
         return False
+    raw_text = signal.get("text")
+    if raw_text and (is_harness_wrapper(raw_text) or summary_context(raw_text)):
+        return False
     if signal.get("preference"):
         # A preference of the user's own, in their words: it holds whatever
         # the lesson written beside it or the turn around it was read as. (The
@@ -289,6 +294,9 @@ def evidenced(signal):
     itself (a tool's output, a failed step), or one read before turns were
     judged, has no judged turn to weigh and counts as it is."""
     if not (signal.get("lesson") or "").strip():
+        return False
+    raw_text = signal.get("text")
+    if signal.get("source") == "user" and raw_text and (is_harness_wrapper(raw_text) or summary_context(raw_text)):
         return False
     if signal.get("preference"):
         return stated_sentence(signal) is not None
