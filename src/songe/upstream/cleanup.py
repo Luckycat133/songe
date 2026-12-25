@@ -10,7 +10,7 @@ from ..artifacts.runtime import remove_owned
 
 
 async def purge_imports(upstream, store, identifiers=None):
-    from .ollama import _tag
+    from .ollama import _entry_name, _tag
 
     imports = store.get("runtime_imports", {})
     for identifier, version in list(imports.items()):
@@ -21,7 +21,15 @@ async def purge_imports(upstream, store, identifiers=None):
                 "External import ownership is unverifiable; recovery records preserved"
             )
         tags = (await upstream._request("GET", "/api/tags")).get("models", [])
-        tag = next((m for m in tags if _tag(m["name"]) == _tag(identifier)), None)
+        tag = next(
+            (
+                m
+                for m in tags
+                if (name := _entry_name(m)) is not None
+                and _tag(name) == _tag(identifier)
+            ),
+            None,
+        )
         if tag is None and version.get("state") != "created":
             raise RuntimeError(
                 "External publication is unconfirmed; recovery records preserved"
@@ -38,7 +46,8 @@ async def purge_imports(upstream, store, identifiers=None):
             running = [
                 m
                 for m in await upstream._running()
-                if _tag(m.get("name", m.get("model"))) == _tag(identifier)
+                if (name := _entry_name(m)) is not None
+                and _tag(name) == _tag(identifier)
             ]
             if running and (
                 not tag.get("digest")
@@ -57,8 +66,11 @@ async def purge_imports(upstream, store, identifiers=None):
                 if exc.response.status_code != 404:
                     raise
         remaining = (await upstream._request("GET", "/api/tags")).get("models", [])
-        if any(_tag(m["name"]) == _tag(identifier) for m in remaining) or any(
-            _tag(m.get("name", m.get("model"))) == _tag(identifier)
+        if any(
+            (name := _entry_name(m)) is not None and _tag(name) == _tag(identifier)
+            for m in remaining
+        ) or any(
+            (name := _entry_name(m)) is not None and _tag(name) == _tag(identifier)
             for m in await upstream._running()
         ):
             raise RuntimeError(
