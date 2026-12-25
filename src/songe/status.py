@@ -303,7 +303,9 @@ def practice_wait(config, store, supported):
     return "no new conversations to learn from since the last attempt"
 
 
-def activity(config, store, scheduler, training, models, *, live, ready=None):
+def activity(
+    config, store, scheduler, training, models, *, live, ready=None, active_model=None
+):
     from .models.library import model_name
 
     paused = bool(store.get("paused", False))
@@ -315,8 +317,10 @@ def activity(config, store, scheduler, training, models, *, live, ready=None):
         if live and scheduler and hasattr(scheduler, "last_traffic")
         else None
     )
-    candidate = (ready or {}).get("model_id") or getattr(
-        scheduler, "active_model", None
+    candidate = (
+        (ready or {}).get("model_id")
+        or active_model
+        or getattr(scheduler, "active_model", None)
     )
     if not candidate and live and hasattr(scheduler, "choose_model"):
         candidate = scheduler.choose_model()
