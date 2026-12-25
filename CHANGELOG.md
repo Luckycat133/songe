@@ -40,6 +40,7 @@ What changed in each release of Songe, from the pull requests merged into
   longer missed when learning from a conversation.
 - Grouping and deduplicating lessons (`quick.admitted`, `practice.store.clusters`, and `inherit.importable`) now uses an exact inverted similarity index instead of quadratic scans, removing CPU stalls on large lesson libraries.
 - Deep Dream check resumes now persist per-scale `kept_back` lessons and judged answer names, preserve cloud-judge fields across fused evaluation, load the reported scale before fallback answers (fixing `0.0` tie selection), and update the gate's tool-call and empty-answer health checks to use the tokenizer's own parser delimiters while ignoring `<think>` blocks (bumping the gate measurement/answer cache version so pre-upgrade incumbent rows are re-measured).
+- New conversations no longer trigger repeated memory re-calibration once Deep Dream practice scenes exist and calibration already covers the configured length.
 - Check: with Frontier distillation on, the cloud judge now batches verdicts for
   any cloud provider (HTTP API as well as agent CLIs), asks multiple batches
   concurrently, skips the redundant local judge when the cloud decides, and
