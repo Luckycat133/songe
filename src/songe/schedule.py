@@ -915,108 +915,128 @@ class Scheduler:
         )
 
     async def finish(self):
-        await self.process.wait()
-        # Errors back off and retry forever; memory stops and interruptions
-        # are waits, not errors; a clean run clears the count.
-        code = getattr(self.process, "returncode", None)
-        if code == 0:
-            self.store.set("failures", None)
-            self.store.event("done", "finished")
-        elif code == MEMORY_EXIT or self.memory_stop_sample is not None:
-            # Errors count only back to back; a run that got this far clears them.
-            self.store.set("failures", None)
-            self.store.event("stop", "memory is short · retries automatically")
-        elif self.cancelled_at is not None:
-            self.store.event(
-                "stop", f"paused · {self.interrupted_by or 'the model is in use'}"
-            )
-        elif code is not None:
-            from .wording import duration
+        try:
+            await self.process.wait()
+            # Errors back off and retry forever; memory stops and interruptions
+            # are waits, not errors; a clean run clears the count.
+            code = getattr(self.process, "returncode", None)
+            if code == 0:
+                self.store.set("failures", None)
+                self.store.event("done", "finished")
+            elif code == MEMORY_EXIT or self.memory_stop_sample is not None:
+                # Errors count only back to back; a run that got this far clears them.
+                self.store.set("failures", None)
+                self.store.event("stop", "memory is short · retries automatically")
+            elif self.cancelled_at is not None:
+                self.store.event(
+                    "stop", f"paused · {self.interrupted_by or 'the model is in use'}"
+                )
+            elif code is not None:
+                from .wording import duration
 
-            count = (self.store.get("failures") or {}).get("count", 0) + 1
-            self.store.set("failures", {"count": count, "at": time.time()})
-            why = exit_reason(code, self.store.root / WORKER_ERR)
-            # The worker's own record of a Python error is the more precise;
-            # otherwise the exit itself says why.
-            if not self.store.get("child_error"):
-                self.store.set("child_error", f"Learning stopped: {why}")
-            logger.warning("worker_failed %s", why)
-            self.store.event(
-                "error",
-                f"failed ({why.splitlines()[0][:120]}) · retry in {duration(retry_wait(count))} · songe doctor",
+                count = (self.store.get("failures") or {}).get("count", 0) + 1
+                self.store.set("failures", {"count": count, "at": time.time()})
+                why = exit_reason(code, self.store.root / WORKER_ERR)
+                # The worker's own record of a Python error is the more precise;
+                # otherwise the exit itself says why.
+                if not self.store.get("child_error"):
+                    self.store.set("child_error", f"Learning stopped: {why}")
+                logger.warning("worker_failed %s", why)
+                self.store.event(
+                    "error",
+                    f"failed ({why.splitlines()[0][:120]}) · retry in {duration(retry_wait(count))} · songe doctor",
+                )
+            err = getattr(self, "worker_err", None)
+            if err is not None:
+                err.close()
+                self.worker_err = None
+            self.note_progress(
+                calibration_clean=bool(
+                    self.calibrating and code == 0 and self.memory_stop_sample is None
+                )
             )
-        err = getattr(self, "worker_err", None)
-        if err is not None:
-            err.close()
-            self.worker_err = None
-        self.note_progress(
-            calibration_clean=bool(
-                self.calibrating and code == 0 and self.memory_stop_sample is None
-            )
-        )
-        self.guard_stop.set()
-        if self.guard_task:
-            await self.guard_task
-            self.guard_task = None
-        if self.memory_stop_sample is not None:
-            record_memory_stop(
-                self.store,
-                self.memory_stop_sample,
-                calibration=self.calibrating,
-                nights_before=self.memory_nights_before,
-            )
-            self.memory_stop_sample = None
-            if not self.calibrating and not self.exporting:
-                from .sleep.sizing import learn_peak
+            self.guard_stop.set()
+            if self.guard_task:
+                await self.guard_task
+                self.guard_task = None
+            if self.memory_stop_sample is not None:
+                record_memory_stop(
+                    self.store,
+                    self.memory_stop_sample,
+                    calibration=self.calibrating,
+                    nights_before=self.memory_nights_before,
+                )
+                self.memory_stop_sample = None
+                if not self.calibrating and not self.exporting:
+                    from .sleep.sizing import learn_peak
 
-                if learn_peak(self.store, self.store.get("last_memory_stop")):
-                    self.store.event(
-                        "stop",
-                        "used more memory than measured · next run is sized for it",
+                    if learn_peak(self.store, self.store.get("last_memory_stop")):
+                        self.store.event(
+                            "stop",
+                            "used more memory than measured · next run is sized for it",
+                        )
+            self.process = None
+            self.exporting = False
+            if self.calibrating:
+                from .config import Config
+                from .sleep.calibrate import collect_calibration, derive_keys
+
+                collect_calibration(self.root, self.store)
+                calibrated = (
+                    Config.for_model(self.root, self.config.model_key)
+                    if self.config.model_key
+                    else Config.load(self.root)
+                )
+                for key in derive_keys():
+                    setattr(self.config, key, getattr(calibrated, key))
+                self.calibrating = False
+            if self.caffeinate:
+                self.caffeinate.close()
+                self.caffeinate = None
+            for night in self.store.nights():
+                if night["status"] == "running":
+                    record = night["record"]
+                    if self.interrupted_by:
+                        record["reason"] = self.interrupted_by
+                    self.store.night(
+                        night["id"],
+                        status="interrupted" if self.cancelled_at else "failed",
+                        record=record,
                     )
-        self.process = None
-        self.exporting = False
-        if self.calibrating:
-            from .config import Config
-            from .sleep.calibrate import collect_calibration, derive_keys
-
-            collect_calibration(self.root, self.store)
-            calibrated = (
-                Config.for_model(self.root, self.config.model_key)
-                if self.config.model_key
-                else Config.load(self.root)
-            )
-            for key in derive_keys():
-                setattr(self.config, key, getattr(calibrated, key))
-            self.calibrating = False
-        if self.caffeinate:
-            self.caffeinate.close()
-            self.caffeinate = None
-        for night in self.store.nights():
-            if night["status"] == "running":
-                record = night["record"]
-                if self.interrupted_by:
-                    record["reason"] = self.interrupted_by
-                self.store.night(
-                    night["id"],
-                    status="interrupted" if self.cancelled_at else "failed",
-                    record=record,
-                )
-        for work_slice in self.store.slices():
-            if work_slice["ended"] is None:
-                self.store.slice(
-                    work_slice["id"],
-                    phase=work_slice["phase"],
-                    units_done=work_slice["units_done"],
-                    interrupted_by=self.interrupted_by
-                    or ("worker interrupted" if self.cancelled_at else "worker exit"),
-                )
-        await self.restore()
-        self.cancelled_at = None
-        self.interrupted_by = None
-        self.state = "awake"
-        if self.store.get("disk_wait") or self.store.get("child_error"):
-            self.reason = self.store.get("disk_wait") or self.store.get("child_error")
+            for work_slice in self.store.slices():
+                if work_slice["ended"] is None:
+                    self.store.slice(
+                        work_slice["id"],
+                        phase=work_slice["phase"],
+                        units_done=work_slice["units_done"],
+                        interrupted_by=self.interrupted_by
+                        or ("worker interrupted" if self.cancelled_at else "worker exit"),
+                    )
+            try:
+                await self.restore()
+            finally:
+                self.cancelled_at = None
+                self.interrupted_by = None
+                self.state = "awake"
+            if self.store.get("disk_wait") or self.store.get("child_error"):
+                self.reason = self.store.get("disk_wait") or self.store.get("child_error")
+        finally:
+            err = getattr(self, "worker_err", None)
+            if err is not None:
+                try:
+                    err.close()
+                except Exception:
+                    pass
+                self.worker_err = None
+            if getattr(self, "caffeinate", None):
+                try:
+                    self.caffeinate.close()
+                except Exception:
+                    pass
+                self.caffeinate = None
+            self.cancelled_at = None
+            self.interrupted_by = None
+            self.state = "awake"
 
     async def fetch_original(self):
         """A GGUF's original weights, once the user chose them (songe models
@@ -1602,6 +1622,17 @@ class Scheduler:
                 revision = self.traffic_revision
                 start = time.monotonic()
 
+                def can_commit():
+                    return (
+                        not any(self.in_flight.values())
+                        and self.traffic_revision == revision
+                        and not self.store.get("paused", False)
+                        and record.get("generation")
+                        == self.store.get("candidate_generation")
+                        and record.get("configuration")
+                        == training_fingerprint(self.config)
+                    )
+
                 def load():
                     return install(
                         self.store,
@@ -1610,15 +1641,7 @@ class Scheduler:
                         candidate,
                         expected,
                         generation=record.get("generation"),
-                        can_commit=lambda: (
-                            not any(self.in_flight.values())
-                            and self.traffic_revision == revision
-                            and not self.store.get("paused", False)
-                            and record.get("generation")
-                            == self.store.get("candidate_generation")
-                            and record.get("configuration")
-                            == training_fingerprint(self.config)
-                        ),
+                        can_commit=can_commit,
                     )
 
                 import httpx
@@ -1639,6 +1662,9 @@ class Scheduler:
                                 "parked_models", parked
                             )
                         )
+                        if not can_commit():
+                            await self.restore()
+                            return
                         try:
                             installed = await load()
                         except BaseException:
@@ -1774,9 +1800,32 @@ class Scheduler:
             self.runner.cancel()
             await asyncio.gather(self.runner, return_exceptions=True)
         await self.wake()
-        await self.upstream.close()
-        if hasattr(self, "lease"):
-            self.lease.close()
+        pending = []
+        for attr in ("dream_task", "reading_task", "review_task"):
+            task = getattr(self, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+                pending.append(task)
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        release_tasks = getattr(self, "release_tasks", None)
+        if isinstance(release_tasks, dict):
+            for task in list(release_tasks.values()):
+                if task is not None and not task.done():
+                    task.cancel()
+                    pending.append(task)
+            release_tasks.clear()
+        for attr in ("pressing", "press_loads"):
+            container = getattr(self, attr, None)
+            if isinstance(container, (dict, set, list)):
+                container.clear()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await self.upstream.close()
+        finally:
+            if hasattr(self, "lease"):
+                self.lease.close()
 
 
 MEMORY_TRIES = 3     # memory stops of a pressed Deep Dream before its note
