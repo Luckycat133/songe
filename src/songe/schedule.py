@@ -2421,39 +2421,44 @@ class ModelScheduler(Scheduler):
         arrives while it releases sends it back here to wait; nothing drops
         Songe's claim on an instance it did not release."""
         interval = getattr(self.installation_config, "guard_min_interval", 0.1)
-        while True:
-            held = self.press_loads.get(model)
-            if not held:
-                return
-            if held["used"]:
-                self.press_loads.pop(model, None)
-                logger.info("press_load_kept %s: the agent uses it", model)
-                return
-            if (
-                any(self.in_flight.values())
-                or model in (getattr(self, "reading_activity", None) or {})
-                or model in self.pressing
-            ):
-                await asyncio.sleep(interval)  # retried, never dropped
-                continue
+        try:
+            while True:
+                held = self.press_loads.get(model)
+                if not held:
+                    return
+                if held["used"]:
+                    self.press_loads.pop(model, None)
+                    logger.info("press_load_kept %s: the agent uses it", model)
+                    return
+                if (
+                    any(self.in_flight.values())
+                    or model in (getattr(self, "reading_activity", None) or {})
+                    or model in self.pressing
+                ):
+                    await asyncio.sleep(interval)  # retried, never dropped
+                    continue
 
-            def still_ours(held=held):
-                # Checked again right before the unload and while it waits:
-                # any request admitted meanwhile (its model not known yet)
-                # stops it, and the loop above decides.
-                return not held["used"] and not any(self.in_flight.values())
+                def still_ours(held=held):
+                    # Checked again right before the unload and while it waits:
+                    # any request admitted meanwhile (its model not known yet)
+                    # stops it, and the loop above decides.
+                    return not held["used"] and not any(self.in_flight.values())
 
-            try:
-                released = await self.upstream.unload(held["version"], still=still_ours)
-            except Exception as exc:
-                logger.warning("press_release_failed %s: %s", model, exc)
+                try:
+                    released = await self.upstream.unload(held["version"], still=still_ours)
+                except Exception as exc:
+                    logger.warning("press_release_failed %s: %s", model, exc)
+                    self.press_loads.pop(model, None)
+                    return
+                if released is False:
+                    await asyncio.sleep(interval)  # interrupted by a request: wait, then decide again
+                    continue
+                logger.info("press_released %s", held["version"]["identifier"])
                 self.press_loads.pop(model, None)
                 return
-            if released is False:
-                continue  # interrupted by a request: wait, then decide again
-            logger.info("press_released %s", held["version"]["identifier"])
-            self.press_loads.pop(model, None)
-            return
+        finally:
+            if self.release_tasks.get(model) is asyncio.current_task():
+                self.release_tasks.pop(model, None)
 
     def dream_blocked(self, model):
         """Why Dream can do nothing for this model right now, or None."""
@@ -3448,6 +3453,7 @@ class ModelScheduler(Scheduler):
                     ),
                 )
                 # What the cycle record shows while there is no night yet.
+                activity_id = row["id"]
                 activity = {
                     "stage": "read",
                     "started_at": time.time(),
@@ -3463,7 +3469,11 @@ class ModelScheduler(Scheduler):
                     "found": [],       # signals found in this run, newest last
                     "found_count": 0,
                 }
-                self.reading_activity = {row["id"]: activity}
+                reading_activity = getattr(self, "reading_activity", None)
+                if not isinstance(reading_activity, dict):
+                    reading_activity = {}
+                    self.reading_activity = reading_activity
+                reading_activity[activity_id] = activity
 
                 async def read_then_write(
                     learner=learner, reader=reader, per_signal=per_signal,
@@ -3578,7 +3588,9 @@ class ModelScheduler(Scheduler):
                     return done  # The user came back; the rest is read later.
                 finally:
                     self.reading_task = None
-                    self.reading_activity = {}
+                    reading_activity = getattr(self, "reading_activity", None)
+                    if isinstance(reading_activity, dict) and reading_activity.get(activity_id) is activity:
+                        reading_activity.pop(activity_id, None)
                     await reader.close()
                 if read:
                     logger.info("read_and_practice %s with %s", read, identifier)
@@ -3591,6 +3603,7 @@ class ModelScheduler(Scheduler):
                     # next_model is tick's own gate: a candidate tick would
                     # actually start (enough kept practice, calibration
                     # growth, or measuring), never a premature yield.
+                    previous = (self.active_model, self.config, self.store)
                     try:
                         ready = await self.next_model()
                     except asyncio.CancelledError:
@@ -3600,6 +3613,7 @@ class ModelScheduler(Scheduler):
                         ready = None
                     finally:
                         self.active_model = None
+                        self.config, self.store = previous[1], previous[2]
                     if ready is not None:
                         return done
             return done
