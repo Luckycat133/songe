@@ -104,7 +104,7 @@ def collect_work(store, config, protected=()):
                             )
                             if (
                                 data.get("installation_id") == identity
-                                and Path(data.get("adapter", "/")).is_relative_to(work)
+                                and Path(data.get("adapter", "/")).resolve().is_relative_to(work)
                                 and artifact.resolve() not in keep
                             ):
                                 collect_derived(store.root, work, [artifact], keep)
@@ -122,7 +122,7 @@ def collect_work(store, config, protected=()):
                     data = json.loads(artifact_marker.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     continue
-                adapter = Path(data.get("adapter", "/"))
+                adapter = Path(data.get("adapter", "/")).resolve()
                 if data.get(
                     "installation_id"
                 ) != identity or not adapter.is_relative_to(work):
@@ -155,7 +155,7 @@ def collect_derived(root, work, artifacts, retained):
         for marker in (directory / "models").glob("*/songe_conversion.json")
     ):
         try:
-            if marker.parent.is_symlink():
+            if marker.is_symlink() or marker.parent.is_symlink():
                 continue
             sources[marker.parent.resolve()] = Path(
                 json.loads(marker.read_text(encoding="utf-8"))["source"]
@@ -176,4 +176,5 @@ def collect_derived(root, work, artifacts, retained):
             break
         doomed.update(added)
     for cache in doomed:
-        shutil.rmtree(cache)
+        if cache.is_dir() and not cache.is_symlink():
+            shutil.rmtree(cache)
