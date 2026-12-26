@@ -117,11 +117,13 @@ def test_serve_closes_stacks_file_and_unregisters_sigusr2(
         faulthandler,
         "register",
         lambda sig, file=None, all_threads=True: registered.append((sig, file, all_threads)),
+        raising=False,
     )
     monkeypatch.setattr(
         faulthandler,
         "unregister",
         lambda sig: unregistered.append(sig),
+        raising=False,
     )
 
     real_open = open
