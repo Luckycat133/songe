@@ -171,8 +171,12 @@ class LlamaServer:
             except TimeoutError:
                 kill(process)
                 # After escalation, the owned server can need longer to
-                # release its allocations.
-                await released()
+                # release its allocations, but cap the wait so stop() cannot hang.
+                escalation_timeout = max(grace * 4, 1.0) if grace else 1.0
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        released(timeout=escalation_timeout), escalation_timeout
+                    )
         self.finished.set()
         if self.watcher:
             await self.watcher
