@@ -260,9 +260,20 @@ def fetch(platform, *, machine=None, transport=None, manifest=None):
             if p.is_file()
         }
         (staging / "checksums.json").write_text(json.dumps(checks), encoding="utf-8")
-        if installed.exists():
-            shutil.rmtree(installed)
-        staging.rename(installed)
+        backup = cache / f".backup-{staging.name}"
+        moved_old = False
+        try:
+            if installed.exists():
+                installed.rename(backup)
+                moved_old = True
+            staging.rename(installed)
+        except Exception:
+            if moved_old and backup.exists() and not installed.exists():
+                backup.rename(installed)
+            raise
+        else:
+            if moved_old and backup.exists():
+                shutil.rmtree(backup)
         return _tools(installed, name)
     finally:
         if staging.exists():
