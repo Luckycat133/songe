@@ -39,6 +39,18 @@ HOP = {
 CAPTURE_LIMIT = 16 * 1024 * 1024
 
 
+class ClosingStreamingResponse(StreamingResponse):
+    def __init__(self, *args, close, **kwargs):
+        self.close = close
+        super().__init__(*args, **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.close()
+
+
 def headers(raw, changed=False):
     nominated = set()
     for k, v in raw:
@@ -301,6 +313,55 @@ async def open_upstream(client, upstream_request, request):
         await asyncio.gather(watching, sending, return_exceptions=True)
 
 
+async def prepare_chat(dual, model, version, learner, config, request):
+    async def preparing():
+        route = await dual.chat(model, version, learner, config)
+        request.scope["songe_dual_reserved"] = True
+        return route
+
+    async def disconnected():
+        while True:
+            if (await request.receive())["type"] == "http.disconnect":
+                return
+
+    working = asyncio.create_task(preparing())
+    watching = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait(
+            {working, watching}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if watching in done:
+            await watching
+            raise ClientDisconnect()
+        return await working
+    finally:
+        watching.cancel()
+        if not working.done():
+            working.cancel()
+        await asyncio.gather(watching, working, return_exceptions=True)
+
+
+def model_catalog(config, store):
+    from .models import registry
+    from .models.names import catalog
+
+    rows = []
+    seen = set()
+    primary = config.model_ref.get("serving_id") or config.base_identifier
+    for raw, public in catalog(config, store).items():
+        if public in seen:
+            continue
+        seen.add(public)
+        row = {"id": public, "object": "model", "owned_by": "songe"}
+        registered = registry.find(store, raw)
+        context = (registered["config"].get("context_window") if registered
+                   else config.context_window if raw == primary else None)
+        if isinstance(context, int) and not isinstance(context, bool) and context > 0:
+            row["context_length"] = context
+        rows.append(row)
+    return rows
+
+
 async def until_disconnect(request, work):
     """work's result; ClientDisconnect, with work cancelled, if the client
     leaves first."""
@@ -341,10 +402,19 @@ def create_app(config=None, store=None, client=None, scheduler=None):
     cached_version = store.version()
     owns_client = client is None
     client = client or httpx.AsyncClient(
-        timeout=httpx.Timeout(600, connect=5),
+        timeout=httpx.Timeout(None if config.splash_bindings_file else 600, connect=5),
         trust_env=False,
         limits=httpx.Limits(max_connections=128, max_keepalive_connections=32),
     )
+    dual = None
+    if config.splash_bindings_file:
+        if scheduler is None:
+            raise ValueError("Private Splash chat requires the existing ModelScheduler")
+        from .dual_engine import DualEngine
+
+        dual = DualEngine(config, store.root, scheduler.upstream, client)
+        dual.scheduler = scheduler
+        scheduler.dual_engine = dual
     tasks = set()
     # Recordings get their own thread: a write waiting on the database lock
     # (Store.record retries for up to a minute) must not take the shared
@@ -431,6 +501,8 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                 await asyncio.gather(refresh_task, return_exceptions=True)
             if scheduler:
                 await scheduler.close()
+            if dual:
+                await dual.close()
             if owns_client:
                 await client.aclose()
 
@@ -441,10 +513,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             return JSONResponse(
                 {
                     "object": "list",
-                    "data": [
-                        {"id": model, "object": "model", "owned_by": "songe"}
-                        for model in dict.fromkeys(catalog(config, store).values())
-                    ],
+                    "data": model_catalog(config, store),
                 }
             )
         if scheduler:
@@ -453,7 +522,10 @@ def create_app(config=None, store=None, client=None, scheduler=None):
         try:
             if scheduler:
                 try:
-                    await scheduler.wake()
+                    if dual:
+                        await dual.wake_chat()
+                    else:
+                        await scheduler.wake()
                 except Exception as exc:
                     # The agent gets an error it can show, not a bare 500.
                     logging.getLogger("songe").warning("wake_failed", exc_info=True)
@@ -470,6 +542,9 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                     )
             return await relay(request)
         finally:
+            if dual and request.scope.get("songe_dual_reserved") and not request.scope.get("songe_stream_claimed"):
+                dual.finish_chat()
+                request.scope["songe_dual_reserved"] = False
             if scheduler:
                 scheduler.release("admission")
 
@@ -509,7 +584,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                 refs = ()
                 if (
                     model == requested
-                    and requested.startswith("songe/")
+                    and not is_alias
                     and not await asyncio.to_thread(registry.find, store, requested)
                 ):
                     # A Songe name nobody registered: a model downloaded
@@ -524,12 +599,15 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                     except Exception:
                         logger.warning("library_lookup_failed", exc_info=True)
                         ref = None
-                    model, refs = (ref.serving_id, (ref,)) if ref else (None, ())
+                    model, refs = (ref.serving_id, (ref,)) if ref else ((None if requested.startswith("songe/") else model), ())
                     if model is None:
                         # Passed on as asked (the server answers 404), not
                         # served by the primary model's version.
                         version, binding = None, f"{requested}:base"
                 if model:
+                    if dual and model not in aliases and registry.find(store, model) is None:
+                        return JSONResponse({"error": {"message": f"Model {requested!r} is not exposed by Songe",
+                            "type": "invalid_request_error", "code": "model_not_found"}}, 404)
                     row = await asyncio.to_thread(
                         registry.observe, config, store, model, refs
                     )
@@ -551,7 +629,13 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                         )
                         if serving:
                             binding = serving["id"]
-                    if serving and scheduler and hasattr(scheduler, "ensure_model"):
+                    chat_route = None
+                    if dual:
+                        chat_route = await prepare_chat(
+                            dual, model, version, selected, selected_config, request
+                        )
+                        binding = chat_route["revision"]
+                    if not chat_route and serving and scheduler and hasattr(scheduler, "ensure_model"):
                         await scheduler.ensure_model(model, serving)
             if isinstance(original, dict) and (
                 is_alias or (version or serving) and requested

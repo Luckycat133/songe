@@ -43,6 +43,7 @@ class Config:
     server_command: list[str] = field(default_factory=list)
     server_owned: bool = False
     server_source_url: str = ""
+    splash_bindings_file: str = ""  # optional private owned chat engine manifest
     replace_loaded_model: bool = False
     port: int = 7613
     lms: str = "lms"
@@ -384,9 +385,16 @@ class Config:
         ):
             if getattr(self, key) <= 0:
                 raise ValueError(f"{key} must be positive")
-        prefix, _, name = self.public_model.partition("/")
-        if prefix != NAME or not name:
-            raise ValueError("public_model must start with songe/")
+        if self.splash_bindings_file and not Path(self.splash_bindings_file).is_absolute():
+            raise ValueError("splash_bindings_file must be an absolute private metadata file")
+        if (
+            not isinstance(self.public_model, str)
+            or not self.public_model
+            or self.public_model != self.public_model.strip()
+            or self.public_model.startswith("-")
+            or any(ord(char) < 32 or ord(char) == 127 for char in self.public_model)
+        ):
+            raise ValueError("public_model must be a non-empty valid model identifier")
 
     def save(self, root: Path | None = None):
         self.validate()
