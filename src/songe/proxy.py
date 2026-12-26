@@ -660,6 +660,12 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                     mapped["model"] = scheduler.upstream.request_model(serving)
                 if config.upstream == "mlx":
                     mapped["adapters"] = version.get("adapter") if version else None
+                if chat_route:
+                    mapped["model"] = chat_route["model"]
+                    if chat_route.get("kind") == "splash":
+                        mapped.pop("adapters", None)
+                    else:
+                        mapped["adapters"] = chat_route.get("adapter")
                 if request.url.path == "/v1/chat/completions" and learner is not None:
                     # Quick Dream: the session's lessons in the system message.
                     # The recorded request stays the agent's own (original).
@@ -698,9 +704,12 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             )
         # A Songe-owned server runs only while Songe needs it; what no version
         # claims goes to the user's own server, which is always up.
-        upstream_url = config.server_source_url or config.upstream_url
-        if serving and hasattr(getattr(scheduler, "upstream", None), "request_url"):
-            upstream_url = scheduler.upstream.request_url(serving)
+        if chat_route:
+            upstream_url = f"http://127.0.0.1:{chat_route['port']}/v1"
+        else:
+            upstream_url = config.server_source_url or config.upstream_url
+            if serving and hasattr(getattr(scheduler, "upstream", None), "request_url"):
+                upstream_url = scheduler.upstream.request_url(serving)
         url = upstream_url.rstrip("/") + request.url.path[3:]
         if request.url.query:
             url += "?" + request.url.query
@@ -744,6 +753,8 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             finished = True
             if scheduler:
                 scheduler.release(binding)
+            if chat_route and dual:
+                dual.finish_chat()
             await upstream.aclose()
 
         # Compressed bodies pass untouched: renaming would need to decode them.
