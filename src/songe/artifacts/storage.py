@@ -147,12 +147,14 @@ def artifact_roots(root):
     ):
         path = Path(entry)
         marker = path / MARKER
+        if path.is_symlink() or marker.is_symlink():
+            continue
         try:
             owned = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if (
-            not path.is_symlink()
+            marker.resolve().parent == path.resolve()
             and path.resolve() != root
             and owned == {"installation_id": identity, "data_root": str(root)}
         ):
@@ -467,6 +469,8 @@ def collect_scratch(store):
             *root.glob(".mlx-export-*/songe_owned.json"),
         ]
         for marker in markers:
+            if marker.is_symlink() or marker.parent.is_symlink():
+                continue
             try:
                 owned = (
                     json.loads(marker.read_text(encoding="utf-8")).get(
@@ -476,29 +480,39 @@ def collect_scratch(store):
                 )
             except (OSError, ValueError):
                 continue
-            if owned and not marker.parent.is_symlink():
+            if owned and marker.parent.resolve().is_relative_to(root.resolve()):
                 shutil.rmtree(marker.parent)
         for marker in root.glob(".*/songe_fusing.json"):
+            if marker.is_symlink() or marker.parent.is_symlink():
+                continue
             try:
                 meta = json.loads(marker.read_text(encoding="utf-8"))
                 work = Path(meta["adapter"]).parent
                 destination = Path(meta["destination"])
             except (OSError, ValueError, KeyError):
                 continue
-            if marker.parent.is_symlink() or not marker.parent.name.startswith(
-                "." + destination.name + "-"
+            if (
+                not marker.parent.resolve().is_relative_to(root.resolve())
+                or not marker.parent.name.startswith("." + destination.name + "-")
             ):
                 continue
+            work_marker = work / "songe_work.json"
             try:
-                owned = json.loads(
-                    (work / "songe_work.json").read_text(encoding="utf-8")
-                ).get("installation_id")
+                if work.is_symlink() or work_marker.is_symlink():
+                    owned = None
+                else:
+                    owned = json.loads(
+                        work_marker.read_text(encoding="utf-8")
+                    ).get("installation_id")
             except (OSError, ValueError):
                 # The work it belonged to is gone (a measuring run that was
                 # stopped mid-fuse): inside our own root it is ours to remove.
                 owned = (
                     identity
-                    if not work.exists() and destination.is_relative_to(root)
+                    if not work.exists()
+                    and not work.is_symlink()
+                    and not destination.is_symlink()
+                    and destination.resolve().is_relative_to(root.resolve())
                     else None
                 )
             if owned == identity:
