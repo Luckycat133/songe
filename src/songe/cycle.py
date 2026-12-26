@@ -8,6 +8,7 @@ progress show as the upcoming cycle.
 """
 
 import json
+import math
 import re
 
 SIGNAL_TYPES = ("correction", "retry", "approval", "tool_error", "failed_result", "outcome")
@@ -121,18 +122,43 @@ def train_summary(record):
     }
 
 
+def _scale_float(value):
+    try:
+        parsed = float(value)
+    except (ValueError, TypeError):
+        return float("-inf")
+    return parsed if math.isfinite(parsed) else float("-inf")
+
+
+def _dict_scales(record):
+    evaluations = record.get("scale_evaluations")
+    if not isinstance(evaluations, dict):
+        return {}
+    return {k: v for k, v in evaluations.items() if isinstance(v, dict)}
+
+
 def gate_entries(record):
     """(before, after) measured values: the incumbent, and the strength that
     was adopted (else the last one tried), preferring its exported form."""
     values = record.get("gate_values") or {}
     before = next((v for k, v in values.items() if k.startswith("before-")), None)
     scale = record.get("wake_scale")
-    evaluations = record.get("scale_evaluations") or {}
+    evaluations = _dict_scales(record)
+
+    def _heldout_sort_key(key):
+        heldout = evaluations[key].get("heldout_change")
+        if (
+            isinstance(heldout, (int, float))
+            and not isinstance(heldout, bool)
+            and math.isfinite(heldout)
+        ):
+            return -float(heldout)
+        return float("inf")
+
     # The strength adopted; else the one that came closest (as the report
     # shows), then any other tried that has values (live: a night resumed
     # after a cancel kept values for one strength only).
-    order = [str(scale)] if scale is not None else sorted(
-        evaluations, key=lambda k: -(evaluations[k].get("heldout_change") or float("-inf")))
+    order = [str(scale)] if scale is not None else sorted(evaluations, key=_heldout_sort_key)
     order += [k for k in evaluations if k not in order]
     for chosen in order:
         for prefix in (f"fused-evaluation-{chosen}-", f"scale-{chosen}-"):
@@ -196,8 +222,9 @@ def checks(record, config, finished):
                 row["count"] = {"done": n, "total": n}
         elif key == "health":
             row.update(gates=True)
-            if record.get("scale_evaluations"):
-                failed = [e.get("reason") for e in record["scale_evaluations"].values()
+            scales = _dict_scales(record)
+            if scales:
+                failed = [e.get("reason") for e in scales.values()
                           if any(f in (e.get("reason") or "") for f in HEALTH_FAILS)]
                 # gate.decide checks health only once a strength is better:
                 # adopted = passed; failed on it = failed; else not reached.
@@ -236,8 +263,8 @@ def result(night, finished):
         if text.startswith("No adapter scale passed"):
             # Every strength failed: why the strongest one did (the others
             # fail the same way or for less gain).
-            scales = record.get("scale_evaluations") or {}
-            strongest = max(scales, key=float, default=None)
+            scales = _dict_scales(record)
+            strongest = max(scales, key=_scale_float, default=None)
             text = (scales.get(strongest) or {}).get("reason") or text
         reason = next((code for phrase, code in REASONS if phrase in text), "other")
     improved = record.get("improved") or {"count": None, "checked": None, "available": None}
@@ -281,14 +308,14 @@ def dream_report(record, store, drift_limit):
     from . import quick
     from .reading.store import signals
 
-    scales = record.get("scale_evaluations") or {}
+    scales = _dict_scales(record)
     if not scales:
         return None
     adopted = record.get("wake_scale")
     # The strength adopted, else the strongest one whose moments were judged
     # (one refused for drift first has none).
     judged = [k for k, ev in scales.items() if ev.get("judged")] or list(scales)
-    strength = str(adopted) if adopted is not None and str(adopted) in scales else max(judged, key=float)
+    strength = str(adopted) if adopted is not None and str(adopted) in scales else max(judged, key=_scale_float)
     rows = scales[strength].get("judged") or []
     alone = bool(rows) and all("alone_by" in r for r in rows)
     outcome, by = ("alone", "alone_by") if alone else ("outcome", "by")
@@ -311,7 +338,7 @@ def dream_report(record, store, drift_limit):
             "said": next((said[s] for s in sigs if said.get(s)), None),
         })
     refused = []
-    for scale, ev in sorted(scales.items(), key=lambda kv: -float(kv[0])):
+    for scale, ev in sorted(scales.items(), key=lambda kv: -_scale_float(kv[0])):
         if ev.get("accepted"):
             break
         text = ev.get("reason") or ""
