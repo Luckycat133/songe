@@ -381,9 +381,6 @@ def mmap_ngram_embeddings(mx, model, model_path):
     index_path = root / "model.safetensors.index.json"
     if not index_path.is_file():
         return 0
-    import mlx.nn as nn
-    import numpy as np
-
     candidates = [
         (prefix, mod)
         for prefix, mod in model.named_modules()
@@ -402,6 +399,11 @@ def mmap_ngram_embeddings(mx, model, model_path):
         for t in mod.ngram_embedding
     )
     if total_bytes < _NGRAM_MMAP_MIN_BYTES:
+        return 0
+    try:
+        import mlx.nn as nn
+        import numpy as np
+    except ImportError:
         return 0
     try:
         weight_map = (

@@ -82,10 +82,15 @@ def test_index_aware_weight_files_scopes_glob(tmp_path: Path):
 
     fake_glob = types.SimpleNamespace(glob=std_glob.glob)
     fake_utils = types.SimpleNamespace(glob=fake_glob)
-    with patch.dict(sys.modules, {"mlx_lm.utils": fake_utils}):
+    fake_mlx_lm = types.SimpleNamespace(utils=fake_utils)
+    with patch.dict(
+        sys.modules,
+        {"mlx_lm": fake_mlx_lm, "mlx_lm.utils": fake_utils},
+    ):
         with wio.index_aware_weight_files(tmp_path):
             matched = fake_utils.glob.glob(str(tmp_path / "model*.safetensors"))
             assert matched == [
+                str(tmp_path / "engram8-000.safetensors"),
                 str(tmp_path / "model-00001.safetensors"),
             ]
         assert fake_utils.glob is fake_glob
@@ -119,6 +124,22 @@ def test_mmap_ngram_embeddings_missing_or_small(tmp_path: Path):
     assert wio.mmap_ngram_embeddings(fake_mx, model, tmp_path) == 0
     (tmp_path / "model.safetensors.index.json").write_text('{"weight_map": {}}')
     assert wio.mmap_ngram_embeddings(fake_mx, model, tmp_path) == 0
+
+
+def test_mmap_ngram_embeddings_without_mlx_returns_zero(tmp_path: Path):
+    (tmp_path / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"a.weight": "model-00001.safetensors"}}'
+    )
+    large_tensor = types.SimpleNamespace(
+        weight=types.SimpleNamespace(nbytes=wio._NGRAM_MMAP_MIN_BYTES),
+        scales=types.SimpleNamespace(nbytes=0),
+        biases=types.SimpleNamespace(nbytes=0),
+    )
+    mod = types.SimpleNamespace(ngram_embedding=[large_tensor])
+    model = types.SimpleNamespace(named_modules=lambda: [("m", mod)])
+    fake_mx = types.SimpleNamespace()
+    with patch.dict(sys.modules, {"mlx": None, "mlx.nn": None}):
+        assert wio.mmap_ngram_embeddings(fake_mx, model, tmp_path) == 0
 
 
 def test_precompute_ngram_embeddings_context_lifecycle():
