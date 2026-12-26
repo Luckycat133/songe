@@ -1081,6 +1081,9 @@ def main(argv=None):
                     open(root / "stacks.txt", "a", encoding="utf-8"),
                     all_threads=True,
                 )
+            bindings_path = root / "splash-chat-bindings.json"
+            if not config.splash_bindings_file and bindings_path.is_file():
+                config.splash_bindings_file = str(bindings_path)
             upstream = create(config, root)
             scheduler = ModelScheduler(config, store, upstream)
             server = uvicorn.Server(
