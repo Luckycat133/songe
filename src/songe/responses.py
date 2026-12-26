@@ -482,69 +482,7 @@ class StreamTranslator:
                     self.output.append(item)
                     self.calls[position] = len(self.output) - 1
                 item = self.output[self.calls[position]]
-                if call.get("id") and not first:
-                    item["call_id"] = call["id"]
-                if function.get("name") and not first and not item["added"]:
-                    item["name"] += function["name"]
-                if function.get("arguments"):
-                    out.append(self._ensure_call_added(position))
-                    item["arguments"] += function["arguments"]
-                    if item["kind"] == "function_call":
-                        out.append(self.emit("response.function_call_arguments.delta", item_id=item["id"],
-                                             output_index=self.calls[position], delta=function["arguments"]))
-            if choice.get("finish_reason"):
-                self.finish = choice["finish_reason"]
-        return b"".join(out)
-        out = []
-        if data.get("usage"):
-            self.used = usage(data["usage"])
-        for choice in data.get("choices") or ():
-            if choice.get("index", 0) != 0:
-                continue
-            delta = choice.get("delta") or {}
-            thought = delta.get("reasoning_content") or delta.get("reasoning")
-            if thought:
-                if self.thought is None:
-                    item = {"type": "reasoning", "id": "rs_0", "summary": [], "content": []}
-                    index, added = self.open(item)
-                    self.thought = (index, item)
-                    item["content"].append({"type": "reasoning_text", "text": ""})
-                    out.append(added)
-                index, item = self.thought
-                item["content"][0]["text"] += thought
-                out.append(self.emit("response.reasoning_text.delta", item_id=item["id"],
-                                     output_index=index, content_index=0, delta=thought))
-            if delta.get("content"):
-                out.append(self.close_thought())
-                if self.text is None:
-                    item = {"type": "message", "id": "msg_0", "role": "assistant",
-                            "status": "in_progress", "content": []}
-                    index, added = self.open(item)
-                    self.text = (index, item)
-                    part = {"type": "output_text", "text": "", "annotations": []}
-                    item["content"].append(part)
-                    out.append(added + self.emit("response.content_part.added", item_id="msg_0",
-                                                 output_index=index, content_index=0,
-                                                 part={**part}))
-                index, item = self.text
-                item["content"][0]["text"] += delta["content"]
-                out.append(self.emit("response.output_text.delta", item_id="msg_0",
-                                     output_index=index, content_index=0, delta=delta["content"]))
-            for call in delta.get("tool_calls") or ():
-                out.append(self.close_thought())
-                position = call.get("index", 0)
-                function = call.get("function") or {}
-                first = position not in self.calls
-                if first:
-                    # The chat names, kept to build the final item; the event
-                    # shows the call as the agent named it.
-                    item = {"type": "call", "call_id": call.get("id") or new_call_id(),
-                            "name": function.get("name") or "", "arguments": "",
-                            "added": False, "id": None, "kind": None}
-                    self.output.append(item)
-                    self.calls[position] = len(self.output) - 1
-                item = self.output[self.calls[position]]
-                if call.get("id") and not first:
+                if call.get("id") and not first and not item["added"]:
                     item["call_id"] = call["id"]
                 if function.get("name") and not first and not item["added"]:
                     item["name"] += function["name"]
