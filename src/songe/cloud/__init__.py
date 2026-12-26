@@ -292,16 +292,17 @@ def _send(store, settings, key, messages, *, purpose, max_tokens, temperature, d
     }
     if settings.agent:
         return _send_agent(store, settings, safe, row, check_budget=check_budget)
-    if check_budget:
-        left = remaining(store, settings)
-        cost = estimate(settings, sent_chars, max_tokens)
-        if cost > left:
-            reason = (
-                f"tonight's budget of {_money(settings.budget_usd)} would be passed"
-                f" ({_money(max(left, 0.0))} left)"
-            )
-            ledger.record(store, **row, sent=0, ok=0, error=f"not sent: {reason}")
-            raise Unavailable(reason)
+    estimated_cost = estimate(settings, sent_chars, max_tokens)
+    row_id, reason = ledger.reserve(
+        store,
+        row=row,
+        estimated_cost=estimated_cost,
+        budget_usd=settings.budget_usd,
+        check_budget=check_budget,
+        money_fmt=_money,
+    )
+    if row_id is None:
+        raise Unavailable(reason)
     try:
         reply = _client().chat(
             provider=settings.provider,
@@ -315,17 +316,27 @@ def _send(store, settings, key, messages, *, purpose, max_tokens, temperature, d
             pricing=prices(settings)[0],
         )
     except CloudError as exc:
-        ledger.record(store, **row, sent=1, ok=0, error=exc.reason, cost_usd=0.0,
-                      cost_source="provider")
+        ledger.finalize(
+            store,
+            row_id,
+            sent=int(exc.sent),
+            ok=0,
+            error=exc.reason,
+            cost_usd=0.0,
+            cost_source="provider",
+        )
+        raise
+    except BaseException:
+        ledger.finalize(store, row_id, sent=0, ok=0, cost_usd=0.0)
         raise
     if reply.cost_usd is None:
         # No usage reported either: the most the call could have cost.
-        reply = replace(reply, cost_usd=estimate(settings, sent_chars, max_tokens), cost_source="estimate")
+        reply = replace(reply, cost_usd=estimated_cost, cost_source="estimate")
     elif reply.cost_source == "pricing":
         reply = replace(reply, cost_source=prices(settings)[1])
-    ledger.record(
+    ledger.finalize(
         store,
-        **row,
+        row_id,
         sent=1,
         ok=1,
         prompt_tokens=reply.prompt_tokens,
@@ -337,20 +348,35 @@ def _send(store, settings, key, messages, *, purpose, max_tokens, temperature, d
 
 
 def _send_agent(store, settings, safe, row, *, check_budget):
-    if check_budget and calls_left(store, settings) <= 0:
-        reason = f"tonight's {settings.budget_calls} calls are used up"
-        ledger.record(store, **row, sent=0, ok=0, error=f"not sent: {reason}")
+    row_id, reason = ledger.reserve(
+        store,
+        row=row,
+        budget_calls=settings.budget_calls,
+        check_budget=check_budget,
+    )
+    if row_id is None:
         raise Unavailable(reason)
     try:
         reply = agents.chat(settings.provider, settings.model, safe, path=settings.agent_path)
     except CloudError as exc:
         # Not installed or could not start: nothing was sent, nothing counted.
-        ledger.record(store, **row, sent=int(exc.sent), ok=0, error=exc.reason, cost_usd=0.0,
-                      cost_source="subscription")
+        ledger.finalize(
+            store,
+            row_id,
+            sent=int(exc.sent),
+            ok=0,
+            error=exc.reason,
+            cost_usd=0.0,
+            cost_source="subscription",
+        )
         raise
-    ledger.record(
+    except BaseException:
+        ledger.finalize(store, row_id, sent=0, ok=0, cost_usd=0.0)
+        raise
+    ledger.finalize(
         store,
-        **(row | {"model": settings.model or reply.model}),
+        row_id,
+        model=settings.model or reply.model,
         sent=1,
         ok=1,
         prompt_tokens=reply.prompt_tokens,

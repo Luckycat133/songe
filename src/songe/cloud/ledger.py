@@ -62,6 +62,129 @@ def record(store, **row) -> int:
         return cursor.lastrowid
 
 
+def reserve(
+    store,
+    *,
+    row: dict,
+    estimated_cost: float | None = None,
+    budget_usd: float | None = None,
+    budget_calls: int | None = None,
+    check_budget: bool = True,
+    money_fmt=None,
+) -> tuple[int | None, str | None]:
+    """Atomically check budget and reserve a cloud_calls row in BEGIN IMMEDIATE."""
+    at = row.get("at")
+    if at is None:
+        at = time.time()
+    night = row.get("night") or night_key(at)
+    base = {
+        "at": at,
+        "night": night,
+        "dream": row.get("dream"),
+        "purpose": row["purpose"],
+        "provider": row["provider"],
+        "model": row["model"],
+        "sent_chars": row.get("sent_chars", 0),
+        "preview": (row.get("preview") or "")[:PREVIEW_CHARS],
+    }
+
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(SCHEMA)
+
+        if check_budget and budget_usd is not None:
+            spent_usd = db.execute(
+                "SELECT COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0) FROM cloud_calls WHERE night=? AND sent=1",
+                (night,),
+            ).fetchone()[0]
+            left = max(0.0, float(budget_usd) - float(spent_usd or 0.0))
+            est = float(estimated_cost or 0.0)
+            if est > left:
+                fmt = money_fmt or (lambda v: f"${v:.2f}")
+                reason = (
+                    f"tonight's budget of {fmt(budget_usd)} would be passed"
+                    f" ({fmt(left)} left)"
+                )
+                refused = {
+                    **base,
+                    "sent": 0,
+                    "ok": 0,
+                    "error": f"not sent: {reason}",
+                    "cost_usd": None,
+                    "cost_source": "unknown",
+                }
+                cols = ",".join(refused)
+                db.execute(
+                    f"INSERT INTO cloud_calls ({cols}) VALUES ({','.join('?' * len(refused))})",
+                    tuple(refused.values()),
+                )
+                return None, reason
+
+        if check_budget and budget_calls is not None:
+            counted_calls = db.execute(
+                "SELECT COUNT(*) FROM cloud_calls WHERE night=? AND sent=1 AND purpose!='test'",
+                (night,),
+            ).fetchone()[0]
+            if int(counted_calls) >= int(budget_calls):
+                reason = f"tonight's {budget_calls} calls are used up"
+                refused = {
+                    **base,
+                    "sent": 0,
+                    "ok": 0,
+                    "error": f"not sent: {reason}",
+                    "cost_usd": None,
+                    "cost_source": "unknown",
+                }
+                cols = ",".join(refused)
+                db.execute(
+                    f"INSERT INTO cloud_calls ({cols}) VALUES ({','.join('?' * len(refused))})",
+                    tuple(refused.values()),
+                )
+                return None, reason
+
+        reserved = {
+            **base,
+            "sent": 1,
+            "ok": 0,
+            "error": None,
+            "cost_usd": float(estimated_cost or 0.0) if budget_usd is not None else 0.0,
+            "cost_source": "estimate" if budget_usd is not None else "subscription",
+        }
+        cols = ",".join(reserved)
+        cursor = db.execute(
+            f"INSERT INTO cloud_calls ({cols}) VALUES ({','.join('?' * len(reserved))})",
+            tuple(reserved.values()),
+        )
+        return cursor.lastrowid, None
+
+
+def finalize(store, row_id: int | None, **fields) -> None:
+    """Update a reserved cloud_calls row with final outcome and accounting fields."""
+    if row_id is None or not fields:
+        return
+    allowed = {
+        "sent",
+        "ok",
+        "error",
+        "prompt_tokens",
+        "completion_tokens",
+        "cost_usd",
+        "cost_source",
+        "model",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return
+    assignments = ", ".join(f"{k}=?" for k in updates)
+    with store.connect() as db:
+        if not _exists(db):
+            return
+        db.execute(
+            f"UPDATE cloud_calls SET {assignments} WHERE id=?",
+            (*updates.values(), row_id),
+        )
+
+
 def calls(store, *, night=None, dream=None, since=None, until=None, limit=200):
     """Calls, oldest first, filtered by night, Dream id or time window."""
     where, args = [], []
@@ -155,4 +278,4 @@ def latest_night(store):
 def forget_previews(db) -> None:
     """`songe forget`: what was sent goes; the night's spending stays."""
     if _exists(db):
-        db.execute("UPDATE cloud_calls SET preview=''")
+        db.execute("UPDATE cloud_calls SET preview='', error=NULL")
