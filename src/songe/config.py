@@ -398,31 +398,49 @@ class Config:
             return
         root = private_dir(data_dir(root))
 
-        def value(v):
-            return str(v).lower() if isinstance(v, bool) else json.dumps(v)
+        import math
 
-        atomic_write(
-            root / "config.toml",
-            (
-                "\n".join(
-                    [
-                        f"{k} = {value(v)}"
-                        for k, v in asdict(self).items()
-                        if not isinstance(v, dict)
-                    ]
-                    + [
-                        line
-                        for k, v in asdict(self).items()
-                        if isinstance(v, dict)
-                        for line in [
-                            f"\n[{k}]",
-                            *(f"{json.dumps(a)} = {value(b)}" for a, b in v.items()),
-                        ]
-                    ]
+        def _toml_value(v):
+            if isinstance(v, bool):
+                return "true" if v else "false"
+            if isinstance(v, (int, float)):
+                if isinstance(v, float) and not math.isfinite(v):
+                    raise ValueError(f"Non-finite float in config: {v!r}")
+                return json.dumps(v)
+            if isinstance(v, str):
+                return json.dumps(v)
+            if isinstance(v, (list, tuple)):
+                return "[" + ", ".join(_toml_value(x) for x in v if x is not None) + "]"
+            if isinstance(v, dict):
+                return (
+                    "{ "
+                    + ", ".join(
+                        f"{json.dumps(str(k))} = {_toml_value(val)}"
+                        for k, val in v.items()
+                        if val is not None
+                    )
+                    + " }"
                 )
-                + "\n"
-            ).encode(),
-        )
+            return json.dumps(v)
+
+        lines = []
+        for k, v in asdict(self).items():
+            if isinstance(v, dict):
+                continue
+            if v is None:
+                continue
+            lines.append(f"{k} = {_toml_value(v)}")
+        for k, v in asdict(self).items():
+            if not isinstance(v, dict):
+                continue
+            lines.append(f"\n[{k}]")
+            for a, b in v.items():
+                if b is None:
+                    continue
+                lines.append(f"{json.dumps(str(a))} = {_toml_value(b)}")
+        rendered = "\n".join(lines) + "\n"
+        tomllib.loads(rendered)
+        atomic_write(root / "config.toml", rendered.encode())
 
 
 # What a night computes: the weights it starts from, how it trains, how its
