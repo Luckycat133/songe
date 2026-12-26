@@ -51,7 +51,10 @@ class Backend:
                 )
             )
         mx.random.seed(7613)
-        self.model, self.tokenizer = load(config.model)
+        from .mlx_weight_io import load_eager_bounded, uncached_weight_reads
+
+        with uncached_weight_reads(mx, config.model):
+            self.model, self.tokenizer = load_eager_bounded(mx, load, config.model)
         from ..sleep.compat import apply as make_trainable
 
         # Replace forward-only kernels the loaded architecture uses with
@@ -527,10 +530,11 @@ class Backend:
         tail = prompt[split:] if state is not None else prompt
         positions = response_positions(tail, y)
 
+        ids_arr = mx.array([tail + y[:-1]])
+
         def hidden():
-            ids = mx.array([tail + y[:-1]])
             cache = self.frozen(state) if state is not None else None
-            return self._hidden_model()(ids, cache=cache)[:, positions]
+            return self._hidden_model()(ids_arr, cache=cache)[:, positions]
 
         def head_divergence(hidden_chunk, teacher_chunk):
             teacher = (
@@ -567,12 +571,16 @@ class Backend:
 
         # Recurrent architectures select differentiable operations only in
         # training mode. Sampling and the frozen teacher always use eval.
-        self.model.train()
-        try:
-            value, grads = self.nn.value_and_grad(self.model, loss_fn)(self.model)
-            mx.eval(value, grads)
-        finally:
-            self.model.eval()
+        from .mlx_weight_io import precompute_ngram_embeddings
+
+        pre_cache = self.frozen(state) if state is not None else None
+        with precompute_ngram_embeddings(mx, self.model, ids_arr, pre_cache):
+            self.model.train()
+            try:
+                value, grads = self.nn.value_and_grad(self.model, loss_fn)(self.model)
+                mx.eval(value, grads)
+            finally:
+                self.model.eval()
         # The shared loop weights this sample mean by its response-token count.
         return float(value), grads, len(y)
 
