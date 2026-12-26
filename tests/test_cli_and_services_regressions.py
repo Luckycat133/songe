@@ -1,14 +1,14 @@
 from __future__ import annotations
 
+import faulthandler
 import io
 import signal
-import sys
 import types
 from pathlib import Path
 
 import pytest
 
-from songe import cli
+from songe import agents, cli, proxy, schedule, telemetry, upstream
 from songe.platform.services import TaskScheduler
 
 
@@ -31,21 +31,11 @@ def test_task_scheduler_write_definition_rejects_unserializable_env_before_writi
 def _install_serve_mocks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ran: list[bool]
 ) -> None:
-    agents_mod = types.ModuleType("songe.agents")
-    agents_mod.migrate = lambda config, root: None
-    proxy_mod = types.ModuleType("songe.proxy")
-    proxy_mod.create_app = lambda config, store, scheduler=None: object()
-    schedule_mod = types.ModuleType("songe.schedule")
+    import uvicorn
 
     class DummyScheduler:
-        def __init__(self, config, store, upstream) -> None:
+        def __init__(self, config, store, up) -> None:
             self.shutdown = lambda: None
-
-    schedule_mod.ModelScheduler = DummyScheduler
-    telemetry_mod = types.ModuleType("songe.telemetry")
-    telemetry_mod.configure = lambda root: None
-    upstream_mod = types.ModuleType("songe.upstream")
-    upstream_mod.create = lambda config, root: object()
 
     class DummyServer:
         def __init__(self, config) -> None:
@@ -55,16 +45,13 @@ def _install_serve_mocks(
         def run(self) -> None:
             ran.append(True)
 
-    uvicorn_mod = types.ModuleType("uvicorn")
-    uvicorn_mod.Config = lambda *args, **kwargs: object()
-    uvicorn_mod.Server = DummyServer
-
-    monkeypatch.setitem(sys.modules, "songe.agents", agents_mod)
-    monkeypatch.setitem(sys.modules, "songe.proxy", proxy_mod)
-    monkeypatch.setitem(sys.modules, "songe.schedule", schedule_mod)
-    monkeypatch.setitem(sys.modules, "songe.telemetry", telemetry_mod)
-    monkeypatch.setitem(sys.modules, "songe.upstream", upstream_mod)
-    monkeypatch.setitem(sys.modules, "uvicorn", uvicorn_mod)
+    monkeypatch.setattr(agents, "migrate", lambda config, root: None)
+    monkeypatch.setattr(proxy, "create_app", lambda config, store, scheduler=None: object())
+    monkeypatch.setattr(schedule, "ModelScheduler", DummyScheduler)
+    monkeypatch.setattr(telemetry, "configure", lambda root: None)
+    monkeypatch.setattr(upstream, "create", lambda config, root: object())
+    monkeypatch.setattr(uvicorn, "Config", lambda *args, **kwargs: object())
+    monkeypatch.setattr(uvicorn, "Server", DummyServer)
 
     monkeypatch.setattr(cli, "acquire_lock", lambda path: None)
     monkeypatch.setattr(
@@ -78,21 +65,28 @@ def _install_serve_mocks(
     monkeypatch.setattr(cli, "Store", lambda root: object())
 
 
+def _ensure_sigusr2(monkeypatch: pytest.MonkeyPatch) -> int:
+    if hasattr(signal, "SIGUSR2"):
+        return signal.SIGUSR2
+    monkeypatch.setattr(signal, "SIGUSR2", 31, raising=False)
+    return 31
+
+
 def test_serve_skips_sigusr2_when_stacks_file_oserror(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ran: list[bool] = []
     _install_serve_mocks(tmp_path, monkeypatch, ran)
+    _ensure_sigusr2(monkeypatch)
 
     real_open = open
 
     def fake_open(path, *args, **kwargs):
-        if Path(path).name == "stacks.txt":
+        if isinstance(path, (str, Path)) and Path(path).name == "stacks.txt":
             raise PermissionError("permission denied")
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr("builtins.open", fake_open)
-    monkeypatch.setattr(signal, "SIGUSR2", 31, raising=False)
 
     rc = cli.main(["--data-dir", str(tmp_path), "serve"])
     assert rc in (0, None)
@@ -104,6 +98,7 @@ def test_serve_closes_stacks_file_and_unregisters_sigusr2(
 ) -> None:
     ran: list[bool] = []
     _install_serve_mocks(tmp_path, monkeypatch, ran)
+    sigusr2 = _ensure_sigusr2(monkeypatch)
 
     class TrackedStream(io.StringIO):
         def __init__(self) -> None:
@@ -117,8 +112,6 @@ def test_serve_closes_stacks_file_and_unregisters_sigusr2(
     stream = TrackedStream()
     registered = []
     unregistered = []
-
-    import faulthandler
 
     monkeypatch.setattr(
         faulthandler,
@@ -134,16 +127,16 @@ def test_serve_closes_stacks_file_and_unregisters_sigusr2(
     real_open = open
 
     def fake_open(path, *args, **kwargs):
-        if Path(path).name == "stacks.txt":
+        if isinstance(path, (str, Path)) and Path(path).name == "stacks.txt":
             return stream
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr("builtins.open", fake_open)
-    monkeypatch.setattr(signal, "SIGUSR2", 31, raising=False)
 
     rc = cli.main(["--data-dir", str(tmp_path), "serve"])
     assert rc in (0, None)
     assert ran == [True]
     assert len(registered) == 1
-    assert unregistered == [31]
+    assert registered[0][0] == sigusr2
+    assert unregistered == [sigusr2]
     assert stream.closed_flag is True
