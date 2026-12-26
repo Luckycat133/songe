@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -12,6 +13,20 @@ from pathlib import Path
 from ..config import Config, data_dir
 from ..log import Store
 from ..storage import write_json
+
+MAX_TEACHER_CALIBRATION_SEQUENCE = 65536
+
+
+def _cap_teacher_target(target: int) -> int:
+    """Cap synthetic teacher calibration length so a single giant tool-dump
+    session (e.g. 247K tokens) cannot force swap-thrashing probes on unified
+    memory. Longer real steps are already deferred cleanly by worker admission."""
+    raw = os.environ.get("SONGE_MAX_TEACHER_CALIBRATION_SEQUENCE")
+    try:
+        cap = int(raw) if raw else MAX_TEACHER_CALIBRATION_SEQUENCE
+    except ValueError:
+        cap = MAX_TEACHER_CALIBRATION_SEQUENCE
+    return min(target, cap) if cap > 0 else target
 
 
 def full_length_sampler(backend):
@@ -552,17 +567,6 @@ def _measure(config, root, lengths):
         != [(a.kind, a.memory_total) for a in baseline.vram]
     ):
         saved, rows, failures = {}, [], []
-    # Python 3.11/3.12's Windows monotonic clock can round short probes to zero.
-    # Use the high-resolution performance counter for measured phase costs.
-    loading = time.perf_counter()
-    backend_type = choose(policy, platform)
-    with Meter(platform, baseline, interval=policy.guard_min_interval) as load_meter:
-        backend = backend_type(
-            replace(policy, response_tokens=1, token_chunk=1, accumulation=1),
-            lambda: None,
-        )
-    load_seconds = time.perf_counter() - loading
-    backend.prepare()
     smallest_step = {
         "id": "calibration",
         "conversation": "calibration",
@@ -571,6 +575,79 @@ def _measure(config, root, lengths):
         "hindsight": [{"role": "user", "content": "Be concise."}],
         "tools": [],
     }
+    backend_type = choose(policy, platform)
+    if rows and getattr(backend_type, "kind", None) == "mlx" and policy.model:
+        model_dir = Path(policy.model).expanduser()
+        if model_dir.is_dir():
+            try:
+                from mlx_lm.tokenizer_utils import load_tokenizer
+
+                from .calibration_state import progress as calibration_progress
+
+                tok = load_tokenizer(model_dir)
+                fast_prompts = paired_prompts(
+                    tok,
+                    smallest_step,
+                    replace(policy, response_tokens=1, hindsight_tokens=1),
+                    check_length=False,
+                )
+                fast_min = len(fast_prompts[0]) + 1
+                fast_samples, fast_target, fast_pool = measure_pool(
+                    policy, store, tok
+                )
+                fast_teacher = _cap_teacher_target(
+                    max((s["teacher_sequence"] for s in fast_samples), default=0)
+                )
+                fast_target = max(
+                    fast_min,
+                    fast_target
+                    or max(
+                        (n for n in lengths if n <= policy.max_sequence),
+                        default=fast_min,
+                    ),
+                )
+                fast_kind = candidate_kind(policy, platform)
+                fast_saved = saved | {
+                    "model": policy.model,
+                    "artifact_kind": fast_kind,
+                    "rows": rows,
+                    "capacity_limits": failures,
+                    "samples": fast_samples,
+                    "teacher_target_sequence": fast_teacher,
+                    "hardware": hardware.dict(),
+                    "memory_baseline": asdict(baseline),
+                }
+                if calibration_progress(policy, fast_saved, fast_target, fast_pool)[
+                    "complete"
+                ]:
+                    fast_saved["budget"] = derive(
+                        rows,
+                        baseline.total * policy.memory_fraction / 1e9,
+                        policy.accumulation,
+                        policy.response_tokens,
+                        device_free_gb=min(
+                            (a.memory_total / 1e9 for a in baseline.vram),
+                            default=float("inf"),
+                        ),
+                    )
+                    save_progress(policy, store, fast_saved, fast_target, fast_pool)
+                    mark_capacity_samples(policy, store, fast_saved)
+                    for key in derive_keys():
+                        setattr(config, key, fast_saved["budget"][key])
+                    config.save(root)
+                    return rows
+            except Exception:
+                pass
+    # Python 3.11/3.12's Windows monotonic clock can round short probes to zero.
+    # Use the high-resolution performance counter for measured phase costs.
+    loading = time.perf_counter()
+    with Meter(platform, baseline, interval=policy.guard_min_interval) as load_meter:
+        backend = backend_type(
+            replace(policy, response_tokens=1, token_chunk=1, accumulation=1),
+            lambda: None,
+        )
+    load_seconds = time.perf_counter() - loading
+    backend.prepare()
     prompts = paired_prompts(
         backend.tokenizer,
         smallest_step,
@@ -583,7 +660,9 @@ def _measure(config, root, lengths):
     # and included in the admission envelope alongside teacher/train/export.
     with Meter(platform, baseline, backend, policy.guard_min_interval) as summarizing:
         samples, target, pool = measure_pool(policy, store, backend.tokenizer)
-    teacher_target = max((s["teacher_sequence"] for s in samples), default=0)
+    teacher_target = _cap_teacher_target(
+        max((s["teacher_sequence"] for s in samples), default=0)
+    )
     backend.sample = full_length_sampler(backend)
     # Explicit calibration without experience still measures the requested
     # grid. With experience, its intact token distribution sets the goal.
