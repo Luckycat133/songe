@@ -726,11 +726,15 @@ def uncached_weight_reads(mx, model):
     if not report["enabled"]:
         yield report
         return
-    import fcntl
-
     try:
         scope = Path(model).expanduser().resolve(strict=True)
     except OSError:
+        report["enabled"] = False
+        yield report
+        return
+    try:
+        import fcntl
+    except ImportError:
         report["enabled"] = False
         yield report
         return
