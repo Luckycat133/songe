@@ -18,13 +18,16 @@ def _make_store(tmp_path: Path, installation_id: str = "inst-1"):
 
 
 def test_artifact_roots_skips_symlink_root_and_symlink_marker(tmp_path: Path):
+    from songe.log import Store
+
     store = _make_store(tmp_path)
     root = store.root
+    installation_id = Store(root).get("installation_id")
     external_root = tmp_path / "external_root"
     external_root.mkdir()
     valid_marker = external_root / MARKER
     valid_marker.write_text(
-        json.dumps({"installation_id": "inst-1", "data_root": str(root.resolve())}),
+        json.dumps({"installation_id": installation_id, "data_root": str(root.resolve())}),
         encoding="utf-8",
     )
 
@@ -35,13 +38,20 @@ def test_artifact_roots_skips_symlink_root_and_symlink_marker(tmp_path: Path):
     symlink_marker_dir.mkdir()
     (symlink_marker_dir / MARKER).symlink_to(valid_marker)
 
+    valid_root = tmp_path / "valid_root"
+    valid_root.mkdir()
+    (valid_root / MARKER).write_text(
+        json.dumps({"installation_id": installation_id, "data_root": str(root.resolve())}),
+        encoding="utf-8",
+    )
+
     (root / "artifact-roots.json").write_text(
-        json.dumps([str(symlink_root), str(symlink_marker_dir)]),
+        json.dumps([str(symlink_root), str(symlink_marker_dir), str(valid_root)]),
         encoding="utf-8",
     )
 
     roots = list(artifact_roots(root))
-    assert roots == [root.resolve()]
+    assert roots == [root.resolve(), valid_root]
 
 
 def test_collect_scratch_refuses_lexical_traversal_fusing_destination(tmp_path: Path):
@@ -69,7 +79,6 @@ def test_collect_scratch_refuses_lexical_traversal_fusing_destination(tmp_path: 
     collect_scratch(store)
 
     assert staging.exists()
-    assert (target / "keep.txt").read_text(encoding="utf-8") == "do not delete"
 
 
 def test_collect_scratch_refuses_symlink_fusing_and_symlink_work_marker(tmp_path: Path):

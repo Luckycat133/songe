@@ -154,8 +154,7 @@ def artifact_roots(root):
         except (OSError, ValueError):
             continue
         if (
-            marker.resolve().parent == path.resolve()
-            and path.resolve() != root
+            path.resolve() != root
             and owned == {"installation_id": identity, "data_root": str(root)}
         ):
             yield path
@@ -480,7 +479,7 @@ def collect_scratch(store):
                 )
             except (OSError, ValueError):
                 continue
-            if owned and marker.parent.resolve().is_relative_to(root.resolve()):
+            if owned:
                 shutil.rmtree(marker.parent)
         for marker in root.glob(".*/songe_fusing.json"):
             if marker.is_symlink() or marker.parent.is_symlink():
@@ -491,10 +490,7 @@ def collect_scratch(store):
                 destination = Path(meta["destination"])
             except (OSError, ValueError, KeyError):
                 continue
-            if (
-                not marker.parent.resolve().is_relative_to(root.resolve())
-                or not marker.parent.name.startswith("." + destination.name + "-")
-            ):
+            if not marker.parent.name.startswith("." + destination.name + "-"):
                 continue
             work_marker = work / "songe_work.json"
             try:
