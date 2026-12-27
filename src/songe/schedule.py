@@ -3453,7 +3453,6 @@ class ModelScheduler(Scheduler):
                     ),
                 )
                 # What the cycle record shows while there is no night yet.
-                activity_id = row["id"]
                 activity = {
                     "stage": "read",
                     "started_at": time.time(),
@@ -3469,11 +3468,7 @@ class ModelScheduler(Scheduler):
                     "found": [],       # signals found in this run, newest last
                     "found_count": 0,
                 }
-                reading_activity = getattr(self, "reading_activity", None)
-                if not isinstance(reading_activity, dict):
-                    reading_activity = {}
-                    self.reading_activity = reading_activity
-                reading_activity[activity_id] = activity
+                self.reading_activity = {row["id"]: activity}
 
                 async def read_then_write(
                     learner=learner, reader=reader, per_signal=per_signal,
@@ -3588,9 +3583,7 @@ class ModelScheduler(Scheduler):
                     return done  # The user came back; the rest is read later.
                 finally:
                     self.reading_task = None
-                    reading_activity = getattr(self, "reading_activity", None)
-                    if isinstance(reading_activity, dict) and reading_activity.get(activity_id) is activity:
-                        reading_activity.pop(activity_id, None)
+                    self.reading_activity = {}
                     await reader.close()
                 if read:
                     logger.info("read_and_practice %s with %s", read, identifier)
@@ -3603,7 +3596,21 @@ class ModelScheduler(Scheduler):
                     # next_model is tick's own gate: a candidate tick would
                     # actually start (enough kept practice, calibration
                     # growth, or measuring), never a premature yield.
-                    previous = (self.active_model, self.config, self.store)
+                    _missing = object()
+                    prev_revision = getattr(self, "_experience_revision", _missing)
+                    supervisor = getattr(self.upstream, "supervisor", None)
+                    has_supervisor_config = hasattr(supervisor, "config")
+                    prev_supervisor_config = (
+                        getattr(supervisor, "config", _missing)
+                        if has_supervisor_config
+                        else _missing
+                    )
+                    previous = (
+                        self.active_model,
+                        self.config,
+                        self.store,
+                        self.current_version,
+                    )
                     try:
                         ready = await self.next_model()
                     except asyncio.CancelledError:
@@ -3612,8 +3619,23 @@ class ModelScheduler(Scheduler):
                         logger.warning("yield_check_failed", exc_info=True)
                         ready = None
                     finally:
-                        self.active_model = None
-                        self.config, self.store = previous[1], previous[2]
+                        (
+                            self.active_model,
+                            self.config,
+                            self.store,
+                            self.current_version,
+                        ) = previous
+                        if prev_revision is _missing:
+                            if hasattr(self, "_experience_revision"):
+                                delattr(self, "_experience_revision")
+                        else:
+                            self._experience_revision = prev_revision
+                        if has_supervisor_config:
+                            if prev_supervisor_config is _missing:
+                                if hasattr(supervisor, "config"):
+                                    delattr(supervisor, "config")
+                            else:
+                                supervisor.config = prev_supervisor_config
                     if ready is not None:
                         return done
             return done

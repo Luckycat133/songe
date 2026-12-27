@@ -60,7 +60,7 @@ async def test_release_press_load_sleeps_on_false_and_cleans_task(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_sessions_yield_check_restores_config_store_and_preserves_other_activity(
+async def test_read_sessions_yield_check_restores_scheduler_and_supervisor_state(
     config, store, monkeypatch
 ):
     config.learning = "dreams"
@@ -70,12 +70,19 @@ async def test_read_sessions_yield_check_restores_config_store_and_preserves_oth
     record_session(store)
 
     scheduler, _ = scheduler_for(config, store, monkeypatch, loaded=["learner"])
+    orig_active_model = scheduler.active_model
     orig_config = scheduler.config
     orig_store = scheduler.store
+    orig_version = scheduler.current_version
+    orig_revision = "rev-42"
+    scheduler._experience_revision = orig_revision
+    supervisor = SimpleNamespace(config=SimpleNamespace(name="orig-supervisor-cfg"))
+    scheduler.upstream.supervisor = supervisor
+    orig_supervisor_config = supervisor.config
+
     other_config = SimpleNamespace(name="other-cfg")
     other_store = SimpleNamespace(name="other-store")
-    sentinel_activity = {"stage": "read", "other": True}
-    scheduler.reading_activity = {"other-model": sentinel_activity}
+    other_supervisor_config = SimpleNamespace(name="other-supervisor-cfg")
 
     probed = []
 
@@ -84,6 +91,9 @@ async def test_read_sessions_yield_check_restores_config_store_and_preserves_oth
         scheduler.config = other_config
         scheduler.store = other_store
         scheduler.active_model = "other-model"
+        scheduler.current_version = "v-other"
+        scheduler._experience_revision = None
+        supervisor.config = other_supervisor_config
         return None
 
     async def fake_write(learner, reader, per_signal):
@@ -103,7 +113,9 @@ async def test_read_sessions_yield_check_restores_config_store_and_preserves_oth
 
     assert done >= 1
     assert probed == [True]
-    assert scheduler.active_model is None
+    assert scheduler.active_model == orig_active_model
     assert scheduler.config is orig_config
     assert scheduler.store is orig_store
-    assert scheduler.reading_activity == {"other-model": sentinel_activity}
+    assert scheduler.current_version == orig_version
+    assert scheduler._experience_revision == orig_revision
+    assert supervisor.config is orig_supervisor_config
