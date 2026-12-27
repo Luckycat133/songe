@@ -1269,15 +1269,15 @@ class Store:
                             prefixes[key] = link
                             parents.setdefault(link[0], None)
 
-                    def _load_parent(parent_id):
-                        if parent_id not in known_sids:
+                    def _load_parent(parent_id, _known_sids=known_sids, _cache=cache):
+                        if parent_id not in _known_sids:
                             return None
                         srow = db.execute(
                             "SELECT * FROM steps WHERE id=?", (parent_id,)
                         ).fetchone()
                         if srow is None:
                             return None
-                        return Step.load(parts.payload(db, srow, cache))
+                        return Step.load(parts.payload(db, srow, _cache))
 
                     # Waited long enough for a parent that was never
                     # recorded: read as a conversation of its own (#263).

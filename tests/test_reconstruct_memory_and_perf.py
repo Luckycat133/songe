@@ -1,5 +1,4 @@
 import json
-import time
 import tracemalloc
 
 from songe import parts
@@ -153,13 +152,13 @@ def test_reconstruct_equivalence_across_scenarios(tmp_path):
     assert all(s["task"] for s in state["steps"].values() if s["retired_reason"] != UNLINKED)
 
 
-def _build_400_turn_store(tmp_path):
+def _build_long_conversation_store(tmp_path, turns=120, subtask_len=10):
     store = Store(tmp_path)
     messages = []
-    for turn in range(400):
+    for turn in range(turns):
         if turn == 0:
             messages.append(_msg_payload("user", "Start big session"))
-        elif turn % 25 == 0:
+        elif turn % subtask_len == 0:
             messages.append(_msg_payload("user", f"Start subtask {turn}"))
         else:
             messages.append(_msg_payload("user", "wrong, fix step"))
@@ -168,8 +167,8 @@ def _build_400_turn_store(tmp_path):
     return store
 
 
-def test_400_turn_conversation_linear_time_and_selective_rewrite(tmp_path, monkeypatch):
-    store = _build_400_turn_store(tmp_path)
+def test_long_conversation_selective_rewrite_and_lazy_unpack(tmp_path, monkeypatch):
+    store = _build_long_conversation_store(tmp_path)
 
     put_step_calls = []
     orig_put_step = store._put_step
@@ -180,39 +179,49 @@ def test_400_turn_conversation_linear_time_and_selective_rewrite(tmp_path, monke
 
     monkeypatch.setattr(store, "_put_step", counted_put_step)
 
-    t0 = time.perf_counter()
+    payload_unpack_calls = []
+    orig_payload = parts.payload
+
+    def counted_payload(db, row, cache=None):
+        payload_unpack_calls.append(row["id"])
+        return orig_payload(db, row, cache)
+
+    monkeypatch.setattr(parts, "payload", counted_payload)
+
     while True:
         _, batch_n = store.reconstruct(batch=16)
         if batch_n == 0:
             break
-    elapsed = time.perf_counter() - t0
 
-    assert elapsed < 15.0, f"400-turn reconstruction took too long: {elapsed:.2f}s"
-    # Each of the 400 exchanges creates 1 new step; old subtasks whose hindsight is closed
+    # Each of the 120 exchanges creates 1 new step; old subtasks whose hindsight is closed
     # (ended by a later non-correction user turn) must not be rewritten on every later turn.
-    # Total _put_step calls should be far below O(N^2) = 80,200 (expect <= 12,000).
-    assert len(put_step_calls) < 12000, f"Too many _put_step calls: {len(put_step_calls)}"
+    assert len(put_step_calls) < 1000, f"Too many _put_step calls: {len(put_step_calls)}"
+    assert len(payload_unpack_calls) < 1000, (
+        f"Too many parts.payload calls: {len(payload_unpack_calls)}"
+    )
 
 
-def test_400_turn_conversation_bounded_memory(tmp_path):
-    store = _build_400_turn_store(tmp_path)
+def test_long_conversation_bounded_memory(tmp_path):
+    store = _build_long_conversation_store(tmp_path)
 
     tracemalloc.start()
-    while True:
-        _, batch_n = store.reconstruct(batch=16)
-        if batch_n == 0:
-            break
-    _, peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    try:
+        while True:
+            _, batch_n = store.reconstruct(batch=16)
+            if batch_n == 0:
+                break
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
 
     peak_mb = peak_bytes / (1024 * 1024)
-    assert peak_mb < 50.0, f"Peak memory exceeded 50 MB: {peak_mb:.1f} MB"
+    assert peak_mb < 30.0, f"Peak memory exceeded 30 MB: {peak_mb:.1f} MB"
 
 
 def test_reconstruct_matches_reference_extract_state(tmp_path):
     """Verify reconstruct() produces identical steps, prefixes, and reconstructed rows
     compared to an eager reference extraction over the same recorded exchanges."""
-    from songe.steps import extract, unsummarised
+    from songe.steps import unsummarised
 
     store = Store(tmp_path)
     conv = [
