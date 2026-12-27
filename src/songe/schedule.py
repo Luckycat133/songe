@@ -1012,12 +1012,7 @@ class Scheduler:
                         interrupted_by=self.interrupted_by
                         or ("worker interrupted" if self.cancelled_at else "worker exit"),
                     )
-            try:
-                await self.restore()
-            finally:
-                self.cancelled_at = None
-                self.interrupted_by = None
-                self.state = "awake"
+            await self.restore()
             if self.store.get("disk_wait") or self.store.get("child_error"):
                 self.reason = self.store.get("disk_wait") or self.store.get("child_error")
         finally:
@@ -1034,9 +1029,10 @@ class Scheduler:
                 except Exception:
                     pass
                 self.caffeinate = None
-            self.cancelled_at = None
-            self.interrupted_by = None
-            self.state = "awake"
+            if self.process is None:
+                self.cancelled_at = None
+                self.interrupted_by = None
+                self.state = "awake"
 
     async def fetch_original(self):
         """A GGUF's original weights, once the user chose them (songe models
@@ -1815,10 +1811,6 @@ class Scheduler:
                     task.cancel()
                     pending.append(task)
             release_tasks.clear()
-        for attr in ("pressing", "press_loads"):
-            container = getattr(self, attr, None)
-            if isinstance(container, (dict, set, list)):
-                container.clear()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         try:

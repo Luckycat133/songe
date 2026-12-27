@@ -102,7 +102,6 @@ async def test_model_scheduler_close_drains_tasks_before_upstream_close():
     assert reading_task.done() and sched.reading_task is None
     assert review_task.done() and sched.review_task is None
     assert release_task.done() and sched.release_tasks == {}
-    assert sched.pressing == {} and sched.press_loads == {}
     sched.upstream.close.assert_awaited_once()
     sched.lease.close.assert_called_once()
 
@@ -144,6 +143,56 @@ async def test_finish_restore_cancelled_cleans_up_state():
     assert sched.state == "awake"
     assert sched.cancelled_at is None
     assert sched.interrupted_by is None
+
+
+@pytest.mark.asyncio
+async def test_finish_cancelled_during_guard_task_preserves_interruption():
+    guard_started = asyncio.Event()
+    release_guard = asyncio.Event()
+
+    async def _guard():
+        guard_started.set()
+        await release_guard.wait()
+
+    guard_task = asyncio.create_task(_guard())
+    sched = _make_scheduler(
+        process=SimpleNamespace(returncode=None, wait=AsyncMock(return_value=None)),
+        guard_task=guard_task,
+        cancelled_at="2026-12-26T00:00:00Z",
+        interrupted_by="user",
+    )
+    worker_err = sched.worker_err
+    caffeinate = sched.caffeinate
+
+    finish_task = asyncio.create_task(sched.finish())
+    await guard_started.wait()
+    finish_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await finish_task
+
+    assert sched.process is not None
+    assert sched.cancelled_at == "2026-12-26T00:00:00Z"
+    assert sched.interrupted_by == "user"
+    assert sched.state == "sleeping"
+    worker_err.close.assert_called_once()
+    caffeinate.close.assert_called_once()
+    assert sched.worker_err is None
+    assert sched.caffeinate is None
+
+    release_guard.set()
+    with pytest.raises(asyncio.CancelledError):
+        await guard_task
+    sched.process = SimpleNamespace(returncode=None, wait=AsyncMock(return_value=None))
+    sched.guard_task = None
+    await sched.finish()
+
+    assert sched.store.event.call_count == 2
+    assert all(call == (("stop", "paused · user"), {}) for call in sched.store.event.call_args_list)
+    assert sched.process is None
+    assert sched.cancelled_at is None
+    assert sched.interrupted_by is None
+    assert sched.state == "awake"
 
 
 @pytest.mark.asyncio
