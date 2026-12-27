@@ -2,6 +2,7 @@
 import asyncio
 import contextvars
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,9 @@ class Learner:
 
     def set(self, *args):
         pass
+
+    def get(self, key):
+        return None
 
     def nights(self):
         return []
@@ -283,4 +287,110 @@ def test_switching_and_cold_load_race_resolve_current_store_version(profile):
         assert third['kind'] == 'native' and third['adapter'] == '/other/adapter'
         dual.finish_chat()
         assert not dual.chat_slot.locked() and dual.active == 0
+    asyncio.run(run())
+
+
+def test_chat_skips_clear_when_splash_export_pending_already_none(profile):
+    async def run():
+        binding, learner = profile
+        set_calls = []
+        learner.get = lambda key: None
+        learner.set = lambda *args: set_calls.append(args)
+
+        class Native:
+            url, process = 'http://127.0.0.1:17613/v1', None
+
+            async def park(self):
+                pass
+
+            async def ensure(self, version):
+                pass
+
+        class Serving:
+            process, binding = SimpleNamespace(returncode=None), None
+
+            async def ensure(self, selected):
+                self.binding = selected
+
+            async def stop(self):
+                pass
+
+        class Lease:
+            fd = None
+
+            async def acquire(self, timeout):
+                self.fd = 1
+
+            def release(self):
+                self.fd = None
+
+        dual = object.__new__(DualEngine)
+        dual.bindings, dual.native, dual.splash, dual.lease = {'qwen4': binding}, Native(), Serving(), Lease()
+        dual.transition, dual.chat_slot = asyncio.Lock(), asyncio.Lock()
+        dual.available = asyncio.Event()
+        dual.available.set()
+        dual.active, dual.engine_key, dual.native_active = 0, None, False
+        dual.frontend_native = contextvars.ContextVar('test-native', default=False)
+        dual._artifact_cache = {}
+        config = SimpleNamespace(model=binding['artifact'], upstream_timeout=1)
+        route = await dual.chat('qwen4', None, learner, config)
+        assert route['kind'] == 'splash' and route['learned']
+        assert set_calls == []
+        dual.finish_chat()
+    asyncio.run(run())
+
+
+def test_chat_tolerates_sqlite_locked_on_export_pending_get_and_set(profile):
+    async def run():
+        binding, learner = profile
+        learner.nights = lambda: [
+            {'id': 'night-30', 'status': 'accepted', 'record': {'accepted': True}},
+        ]
+        learner.current = {**learner.base, 'id': 'night-30', 'kind': 'mlx-fused', 'artifact': binding['artifact'], 'night': 'night-30'}
+
+        def fail_locked(*args):
+            raise sqlite3.OperationalError('database is locked')
+
+        learner.get = fail_locked
+        learner.set = fail_locked
+
+        class Native:
+            url, process = 'http://127.0.0.1:17613/v1', None
+
+            async def park(self):
+                pass
+
+            async def ensure(self, version):
+                pass
+
+        class Serving:
+            process, binding = None, None
+
+            async def ensure(self, selected):
+                pass
+
+            async def stop(self):
+                pass
+
+        class Lease:
+            fd = None
+
+            async def acquire(self, timeout):
+                self.fd = 1
+
+            def release(self):
+                self.fd = None
+
+        dual = object.__new__(DualEngine)
+        dual.bindings, dual.native, dual.splash, dual.lease = {'qwen4': binding}, Native(), Serving(), Lease()
+        dual.transition, dual.chat_slot = asyncio.Lock(), asyncio.Lock()
+        dual.available = asyncio.Event()
+        dual.available.set()
+        dual.active, dual.engine_key, dual.native_active = 0, None, False
+        dual.frontend_native = contextvars.ContextVar('test-native', default=False)
+        dual._artifact_cache = {}
+        config = SimpleNamespace(model=binding['artifact'], upstream_timeout=1)
+        route = await dual.chat('qwen4', None, learner, config)
+        assert route['kind'] == 'splash'
+        dual.finish_chat()
     asyncio.run(run())

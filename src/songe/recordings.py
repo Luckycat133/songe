@@ -113,6 +113,7 @@ def dedupe(store, stop=None):
                 )
             if len(rows) < DEDUPE_BATCH:
                 break
+            time.sleep(0.05)
     if rewritten:
         logger.info("recordings_deduped rows=%s", rewritten)
     return rewritten

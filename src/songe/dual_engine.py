@@ -7,8 +7,10 @@ import asyncio
 import contextvars
 import hashlib
 import json
+import logging
 import os
 import socket
+import sqlite3
 import stat
 import sys
 import threading
@@ -20,6 +22,8 @@ from urllib.parse import urlparse
 import httpx
 
 from .gpu_lease import GPULease
+
+logger = logging.getLogger(__name__)
 
 
 class DualEngineBusy(RuntimeError):
@@ -703,13 +707,35 @@ class DualEngine:
                     selected = (await asyncio.to_thread(select_artifact, model, binding, version, learner, config.model, self._verify_artifact)
                                 if binding is not None else None)
                     if binding is not None and learned_version(version):
-                        if selected is not None and selected.get("learned"):
-                            learner.set("splash_export_pending", None)
-                        else:
-                            night = next((n for n in learner.nights() if n["id"] == version.get("night") and n["status"] == "accepted"), None)
-                            if night and (night.get("record") or {}).get("accepted") is True:
-                                learner.set("splash_export_pending", {"model_id": model, "version_id": version["id"],
-                                    "requested_at": time.time(), "reason": "accepted_fused_missing"})
+                        pending_read_ok = True
+                        try:
+                            pending = learner.get("splash_export_pending")
+                        except sqlite3.OperationalError as exc:
+                            pending_read_ok = False
+                            pending = None
+                            logger.warning("splash_export_pending_read_failed: %s", exc)
+                        if pending_read_ok:
+                            if selected is not None and selected.get("learned"):
+                                if pending is not None:
+                                    try:
+                                        learner.set("splash_export_pending", None)
+                                    except sqlite3.OperationalError as exc:
+                                        logger.warning("splash_export_pending_clear_failed: %s", exc)
+                            else:
+                                night = next((n for n in learner.nights() if n["id"] == version.get("night") and n["status"] == "accepted"), None)
+                                if night and (night.get("record") or {}).get("accepted") is True:
+                                    desired_version_id = version["id"]
+                                    already_pending = (
+                                        isinstance(pending, dict)
+                                        and pending.get("model_id") == model
+                                        and pending.get("version_id") == desired_version_id
+                                    )
+                                    if not already_pending:
+                                        try:
+                                            learner.set("splash_export_pending", {"model_id": model, "version_id": desired_version_id,
+                                                "requested_at": time.time(), "reason": "accepted_fused_missing"})
+                                        except sqlite3.OperationalError as exc:
+                                            logger.warning("splash_export_pending_set_failed: %s", exc)
                     if selected is not None:
                         key = ("splash", model, selected["revision"], selected["artifact"], selected["splash_revision"])
                         route = {**selected, "url": f"http://127.0.0.1:{selected['port']}/v1", "kind": "splash"}
