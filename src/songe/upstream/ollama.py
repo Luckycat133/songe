@@ -23,6 +23,13 @@ def _tls():
     return httpx.create_ssl_context(trust_env=False)
 
 
+def _entry_name(entry):
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("name") or entry.get("model")
+    return name if isinstance(name, str) and name else None
+
+
 def _tag(identifier):
     return (
         identifier if ":" in identifier.rsplit("/", 1)[-1] else identifier + ":latest"
@@ -83,9 +90,9 @@ class Ollama:
         except (httpx.HTTPError, ValueError):
             return None
         names = {
-            _tag(m.get("name") or m.get("model"))
+            _tag(name)
             for m in running
-            if m.get("name") or m.get("model")
+            if (name := _entry_name(m)) is not None
         }
         found = set()
         for name in names:
@@ -100,11 +107,12 @@ class Ollama:
         4096 by default), from /api/ps. A model that is not loaded is not
         listed and keeps the fallback. Songe's own loads set no num_ctx, so
         every value is the user's server setting."""
-        return {
-            m["name"]: int(m["context_length"])
-            for m in await self._running()
-            if m.get("name") and m.get("context_length")
-        }
+        contexts = {}
+        for m in await self._running():
+            name = _entry_name(m)
+            if name is not None and m.get("context_length"):
+                contexts[name] = int(m["context_length"])
+        return contexts
 
     async def digest(self, version):
         def fingerprint():
@@ -145,7 +153,11 @@ class Ollama:
         return bool(match and "sha256:" + match[1] == expected)
 
     async def resident(self, version):
-        running = {_tag(m.get("name", m.get("model"))) for m in await self._running()}
+        running = {
+            _tag(name)
+            for m in await self._running()
+            if (name := _entry_name(m)) is not None
+        }
         if _tag(version["identifier"]) not in running:
             return False
         if not await self.same_weights(version):
@@ -159,7 +171,7 @@ class Ollama:
         self.routes.pop(identifier, None)
         running = await self._running()
         if _tag(identifier) not in {
-            _tag(m.get("name", m.get("model"))) for m in running
+            _tag(name) for m in running if (name := _entry_name(m)) is not None
         }:
             getattr(self, "owned", {}).pop(identifier, None)
         expected = version.get("digest") or await self.digest(version)
@@ -167,9 +179,13 @@ class Ollama:
         # supplied, and otherwise verify the GGUF layer via /api/show.
         for model in sorted(
             running,
-            key=lambda m: _tag(m.get("name", m.get("model"))) != _tag(identifier),
+            key=lambda m: (
+                (name := _entry_name(m)) is None or _tag(name) != _tag(identifier)
+            ),
         ):
-            name = model.get("name", model.get("model"))
+            name = _entry_name(model)
+            if name is None:
+                continue
             same = (
                 bool(version.get("manifest_digest"))
                 and model.get("digest") == version["manifest_digest"]
@@ -200,7 +216,8 @@ class Ollama:
             (
                 m
                 for m in await self._running()
-                if _tag(m.get("name", m.get("model"))) == _tag(ticket["identifier"])
+                if (name := _entry_name(m)) is not None
+                and _tag(name) == _tag(ticket["identifier"])
             ),
             None,
         )
@@ -230,7 +247,11 @@ class Ollama:
             if exc.response.status_code != 404:
                 raise
             details = None
-        running = {_tag(m.get("name", m.get("model"))) for m in await self._running()}
+        running = {
+            _tag(name)
+            for m in await self._running()
+            if (name := _entry_name(m)) is not None
+        }
         if details is not None:
             # Verify the GGUF blob behind an existing tag; never overwrite it.
             # https://github.com/ollama/ollama/blob/main/docs/api.md#show-model-information
@@ -301,7 +322,8 @@ class Ollama:
                 (
                     m.get("digest")
                     for m in tags
-                    if _tag(m["name"]) == _tag(version["identifier"])
+                    if (name := _entry_name(m)) is not None
+                    and _tag(name) == _tag(version["identifier"])
                 ),
                 None,
             )
@@ -325,8 +347,9 @@ class Ollama:
             try:
                 async with asyncio.timeout(self.timeout):
                     while _tag(identifier) in {
-                        _tag(m.get("name", m.get("model")))
+                        _tag(name)
                         for m in await self._running()
+                        if (name := _entry_name(m)) is not None
                     }:
                         if still is not None and not still():
                             return False  # a request arrived meanwhile
@@ -347,7 +370,9 @@ class Ollama:
         identifier = version["identifier"]
         if identifier in getattr(self, "owned", {}):
             if still is not None and _tag(identifier) not in {
-                _tag(m.get("name", m.get("model"))) for m in await self._running()
+                _tag(name)
+                for m in await self._running()
+                if (name := _entry_name(m)) is not None
             }:
                 # Already gone: an empty generate would load it again.
                 self.owned.pop(identifier, None)
@@ -390,7 +415,7 @@ class Ollama:
         return sum(
             int(m.get("size_vram", 0))
             for m in await self._running()
-            if _tag(m.get("name", m.get("model"))) in owned
+            if (name := _entry_name(m)) is not None and _tag(name) in owned
         )
 
     async def close(self):
