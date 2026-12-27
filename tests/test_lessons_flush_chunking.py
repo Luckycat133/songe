@@ -1,13 +1,25 @@
+import contextlib
 import json
+import sqlite3
 
 from songe import lessons
 from songe.log import Store
 
 
-def test_flush_rewrites_chunks_over_sqlite_variable_limit(tmp_path):
+def test_flush_rewrites_chunks_over_sqlite_variable_limit(tmp_path, monkeypatch):
     store = Store(tmp_path)
     total = 1200
     signal_ids = [f"sig-{i:04d}" for i in range(total)]
+
+    orig_connect = store.connect
+
+    @contextlib.contextmanager
+    def connect_with_limit():
+        with orig_connect() as conn:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+            yield conn
+
+    monkeypatch.setattr(store, "connect", connect_with_limit)
 
     with store.connect() as db:
         for i in (0, 500, 1199):

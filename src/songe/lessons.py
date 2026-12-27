@@ -312,9 +312,6 @@ def edit(store, lesson_id, text):
     return label(text)
 
 
-REWRITE_CHUNK = 500
-
-
 def flush_rewrites(store):
     """Drop the scenes of reworded lessons, so they are written again from the
     user's words, once no Deep Dream of this model is under way. Returns how
@@ -323,10 +320,11 @@ def flush_rewrites(store):
     ids = current["rewrite"]
     if not ids or underway(store):
         return 0
+    from . import parts
+
     gone = 0
     with store.connect() as db:
-        for start in range(0, len(ids), REWRITE_CHUNK):
-            chunk = ids[start : start + REWRITE_CHUNK]
+        for chunk in parts._chunks(ids):
             gone += db.execute(
                 f"DELETE FROM practice WHERE model_id=? AND signal_id IN ({','.join('?' * len(chunk))})",
                 (store.model_id, *chunk),
