@@ -1026,77 +1026,97 @@ def api_routes(config, store, scheduler=None, *, release=None):
                     "Settings: model, upstream, schedule_default_seconds, replace_loaded_model, cloud,"
                     " deep_auto_start"
                 )
-            if "deep_auto_start" in payload:
-                on = payload.pop("deep_auto_start")
-                if not isinstance(on, bool):
+            has_deep_auto_start = "deep_auto_start" in payload
+            deep_auto_start = None
+            if has_deep_auto_start:
+                deep_auto_start = payload.pop("deep_auto_start")
+                if not isinstance(deep_auto_start, bool):
                     raise ValueError("deep_auto_start: true | false")
-                await asyncio.to_thread(store.set, "deep_auto_start", on)
-                if not payload:
-                    return JSONResponse(settings(config, store))
-            if "cloud" in payload:
-                # Learn with a cloud model: its own store entry, the key goes
-                # to the keychain. Turning it on runs the probe first.
-                from . import cloud
 
-                async with lock:
-                    await asyncio.to_thread(cloud.update, store, payload.pop("cloud"))
-                if not payload:
-                    return JSONResponse(settings(config, store))
+            has_cloud = "cloud" in payload
+            cloud_payload = payload.pop("cloud") if has_cloud else None
+
+            config_keys = {
+                "model",
+                "upstream",
+                "schedule_default_seconds",
+                "replace_loaded_model",
+            }
+            has_config = any(k in payload for k in config_keys)
+
             async with lock:
-                changes = {
-                    k: v
-                    for k, v in payload.items()
-                    if k not in {"schedule_default_seconds", "replace_loaded_model"}
-                }
-                if any(
-                    not isinstance(v, str) or not v.strip() for v in changes.values()
-                ):
-                    raise ValueError("Model and upstream: nonempty strings required")
-                if any(v != getattr(config, k) for k, v in changes.items()) and (
-                    store.version() or store.nights()
-                ):
-                    return JSONResponse(
-                        {
-                            "error": "Model/upstream change: fresh data directory required"
-                        },
-                        409,
-                    )
-                if scheduler and any(
-                    v != getattr(config, k) for k, v in changes.items()
-                ):
-                    return JSONResponse(
-                        {
-                            "error": "Serving binding: stopped service + initialization required"
-                        },
-                        409,
-                    )
-                if "replace_loaded_model" in payload:
-                    if not isinstance(payload["replace_loaded_model"], bool):
-                        raise ValueError("replace_loaded_model: true | false")
-                    changes["replace_loaded_model"] = payload["replace_loaded_model"]
-                candidate = replace(config, **changes)
-                candidate.validate()
-                saved = store.get("interface_settings", {})
-                if "schedule_default_seconds" in payload:
-                    seconds = payload["schedule_default_seconds"]
-                    if (
-                        isinstance(seconds, bool)
-                        or not isinstance(seconds, (float, int))
-                        or not math.isfinite(seconds)
-                        or seconds <= 0
+                candidate = None
+                saved = None
+                if has_config:
+                    changes = {
+                        k: v
+                        for k, v in payload.items()
+                        if k not in {"schedule_default_seconds", "replace_loaded_model"}
+                    }
+                    if any(
+                        not isinstance(v, str) or not v.strip()
+                        for v in changes.values()
                     ):
-                        raise ValueError(
-                            "Schedule default: positive finite seconds required"
+                        raise ValueError("Model and upstream: nonempty strings required")
+                    if any(v != getattr(config, k) for k, v in changes.items()) and (
+                        store.version() or store.nights()
+                    ):
+                        return JSONResponse(
+                            {
+                                "error": "Model/upstream change: fresh data directory required"
+                            },
+                            409,
                         )
-                    candidate.idle_default_seconds = seconds
-                await asyncio.to_thread(candidate.save, store.root)
-                if candidate != config:
-                    await asyncio.to_thread(store.invalidate_pending)
-                    if scheduler:
-                        scheduler.interrupt()
-                await asyncio.to_thread(store.set, "interface_settings", saved)
-                for field in fields(config):
-                    setattr(config, field.name, getattr(candidate, field.name))
+                    if scheduler and any(
+                        v != getattr(config, k) for k, v in changes.items()
+                    ):
+                        return JSONResponse(
+                            {
+                                "error": "Serving binding: stopped service + initialization required"
+                            },
+                            409,
+                        )
+                    if "replace_loaded_model" in payload:
+                        if not isinstance(payload["replace_loaded_model"], bool):
+                            raise ValueError("replace_loaded_model: true | false")
+                        changes["replace_loaded_model"] = payload[
+                            "replace_loaded_model"
+                        ]
+                    candidate = replace(config, **changes)
+                    candidate.validate()
+                    saved = store.get("interface_settings", {})
+                    if "schedule_default_seconds" in payload:
+                        seconds = payload["schedule_default_seconds"]
+                        if (
+                            isinstance(seconds, bool)
+                            or not isinstance(seconds, (float, int))
+                            or not math.isfinite(seconds)
+                            or seconds <= 0
+                        ):
+                            raise ValueError(
+                                "Schedule default: positive finite seconds required"
+                            )
+                        candidate.idle_default_seconds = seconds
+
+                if has_cloud:
+                    # Learn with a cloud model: its own store entry, the key goes
+                    # to the keychain. Turning it on runs the probe first.
+                    from . import cloud
+
+                    await asyncio.to_thread(cloud.update, store, cloud_payload)
+
+                if has_config:
+                    await asyncio.to_thread(candidate.save, store.root)
+                    if candidate != config:
+                        await asyncio.to_thread(store.invalidate_pending)
+                        if scheduler:
+                            scheduler.interrupt()
+                    await asyncio.to_thread(store.set, "interface_settings", saved)
+                    for field in fields(config):
+                        setattr(config, field.name, getattr(candidate, field.name))
+
+                if has_deep_auto_start:
+                    await asyncio.to_thread(store.set, "deep_auto_start", deep_auto_start)
         except (ValueError, TypeError, KeyError) as exc:
             return JSONResponse({"error": terse(exc)}, 400)
         except (OSError, sqlite3.Error) as exc:
