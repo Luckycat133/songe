@@ -1072,15 +1072,25 @@ def main(argv=None):
             from .upstream import create
 
             configure(root)
+            stacks_file = None
+            faulthandler_mod = None
             if hasattr(signal, "SIGUSR2"):
                 import faulthandler
 
+                faulthandler_mod = faulthandler
                 # `kill -USR2 <pid>` writes every thread's stack for diagnosis.
-                faulthandler.register(
-                    signal.SIGUSR2,
-                    open(root / "stacks.txt", "a", encoding="utf-8"),
-                    all_threads=True,
-                )
+                try:
+                    stacks_file = open(root / "stacks.txt", "a", encoding="utf-8")
+                except OSError as exc:
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "Failed to open stacks.txt for SIGUSR2 handler: %s", exc
+                    )
+                else:
+                    faulthandler.register(
+                        signal.SIGUSR2, stacks_file, all_threads=True
+                    )
             upstream = create(config, root)
             scheduler = ModelScheduler(config, store, upstream)
             server = uvicorn.Server(
@@ -1093,7 +1103,16 @@ def main(argv=None):
                 )
             )
             scheduler.shutdown = lambda: setattr(server, "should_exit", True)
-            server.run()
+            try:
+                server.run()
+            finally:
+                if stacks_file is not None:
+                    if faulthandler_mod is not None and hasattr(signal, "SIGUSR2"):
+                        try:
+                            faulthandler_mod.unregister(signal.SIGUSR2)
+                        except (ValueError, RuntimeError):
+                            pass
+                    stacks_file.close()
             if getattr(scheduler, "upgrade_exit", False):
                 # Non-zero so systemd (Restart=on-failure) restarts it too.
                 return 3

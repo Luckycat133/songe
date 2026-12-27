@@ -297,11 +297,17 @@ class TaskScheduler(OwnedService):
         import json
         import sys
 
+        # The JSON roundtrip rejects non-string/unserializable task input early.
+        env_dict = dict(env)
+        argv_list = list(argv)
+        json.dumps(env_dict)
+        json.dumps(argv_list)
+
         launcher = self.target.with_suffix(".py")
         script = (
             "import os, subprocess\n"
-            + f"os.environ.update({dict(env)!r})\n"
-            + f"argv = {list(argv)!r}\n"
+            + f"os.environ.update({env_dict!r})\n"
+            + f"argv = {argv_list!r}\n"
             + "raise SystemExit(subprocess.call(argv, env=os.environ))\n"
         )
         atomic_write(launcher, script.encode())
@@ -331,8 +337,6 @@ class TaskScheduler(OwnedService):
         ET.SubElement(action, "Arguments").text = subprocess.list2cmdline(
             [str(launcher)]
         )
-        # The JSON roundtrip rejects non-string/unserializable task input early.
-        json.dumps(env)
         atomic_write(
             self.target, ET.tostring(task, encoding="utf-16", xml_declaration=True)
         )
