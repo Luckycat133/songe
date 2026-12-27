@@ -236,6 +236,8 @@ def export(
                         platform=platform,
                         env=env,
                     )
+                if not result.is_file():
+                    raise RuntimeError("Converter did not produce a GGUF")
                 actual = read_gguf(result)
                 if info is not None and (
                     (not preserving and actual.file_type != info.file_type)
