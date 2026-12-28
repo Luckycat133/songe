@@ -623,3 +623,105 @@ async def test_learn_on_or_a_marker_in_a_tool_result_still_records(config, store
         {"role": "tool", "tool_call_id": "c1", "content": "README.md: start a chat with #nolearn"}]}
     recorded = await posted_twice(config, store, throwaway, {"X-Songe-Learn": "on"})
     assert len(recorded) == 2
+
+
+async def test_experience_queue_full_log_is_rate_limited(config, store, caplog, monkeypatch):
+    import threading
+
+    import songe.proxy as proxy_mod
+
+    monkeypatch.setattr(proxy_mod, "CAPTURE_LIMIT", 100)
+    clock = [1000.0]
+    monkeypatch.setattr(proxy_mod.time, "monotonic", lambda: clock[0])
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    def blocking_record(*args):
+        entered.set()
+        release.wait(timeout=5.0)
+
+    monkeypatch.setattr(store, "record", blocking_record)
+
+    big_answer = {"choices": [{"index": 0, "finish_reason": "stop",
+                              "message": {"role": "assistant", "content": "x" * 200}}]}
+
+    async def fast_handler(request):
+        return httpx.Response(
+            200,
+            stream=Chunks([json.dumps(big_answer).encode()]),
+            headers={"content-type": "application/json"},
+        )
+
+    app, upstream = await pair(config, store, fast_handler)
+    caplog.set_level("ERROR", logger="songe")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client,
+    ):
+        payload = {"model": "songe/test", "messages": [{"role": "user", "content": "hi"}]}
+        t1 = asyncio.create_task(client.post("/v1/chat/completions", json=payload))
+        await asyncio.to_thread(entered.wait, 5.0)
+        for _ in range(5):
+            r = await client.post("/v1/chat/completions", json=payload)
+            assert r.status_code == 200
+        clock[0] += 61.0
+        r = await client.post("/v1/chat/completions", json=payload)
+        assert r.status_code == 200
+        release.set()
+        await t1
+
+    await upstream.aclose()
+    full_logs = [rec for rec in caplog.records if "experience_queue_full" in rec.message]
+    assert len(full_logs) == 2
+    assert "suppressed_since_last_log=0" in full_logs[0].message
+    assert "suppressed_since_last_log=4" in full_logs[1].message
+
+
+async def test_experience_queue_full_logs_on_cold_boot(config, store, caplog, monkeypatch):
+    import threading
+
+    import songe.proxy as proxy_mod
+
+    monkeypatch.setattr(proxy_mod, "CAPTURE_LIMIT", 100)
+    monkeypatch.setattr(proxy_mod.time, "monotonic", lambda: 10.0)
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    def blocking_record(*args):
+        entered.set()
+        release.wait(timeout=5.0)
+
+    monkeypatch.setattr(store, "record", blocking_record)
+
+    big_answer = {"choices": [{"index": 0, "finish_reason": "stop",
+                              "message": {"role": "assistant", "content": "x" * 200}}]}
+
+    async def fast_handler(request):
+        return httpx.Response(
+            200,
+            stream=Chunks([json.dumps(big_answer).encode()]),
+            headers={"content-type": "application/json"},
+        )
+
+    app, upstream = await pair(config, store, fast_handler)
+    caplog.set_level("ERROR", logger="songe")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client,
+    ):
+        payload = {"model": "songe/test", "messages": [{"role": "user", "content": "hi"}]}
+        t1 = asyncio.create_task(client.post("/v1/chat/completions", json=payload))
+        await asyncio.to_thread(entered.wait, 5.0)
+        r = await client.post("/v1/chat/completions", json=payload)
+        assert r.status_code == 200
+        release.set()
+        await t1
+
+    await upstream.aclose()
+    full_logs = [rec for rec in caplog.records if "experience_queue_full" in rec.message]
+    assert len(full_logs) == 1
+    assert "suppressed_since_last_log=0" in full_logs[0].message
