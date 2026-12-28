@@ -382,7 +382,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                         ],
                     )
                     if result.returncode:
-                        logger.error("experience_refresh_failed")
+                        logger.error("experience_refresh_failed returncode=%s", result.returncode)
                         return
                 except Exception:
                     logger.exception("experience_refresh_deferred")
