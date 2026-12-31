@@ -417,10 +417,14 @@ def compact(store, minimum=COMPACT_MIN_BYTES, max_pages=COMPACT_MAX_PAGES):
                 else min(COMPACT_STEP_PAGES, max_pages - reclaimed)
             )
             with store.connect() as db:
+                before_free = db.execute("PRAGMA freelist_count").fetchone()[0]
+                if not before_free:
+                    break
                 db.execute(f"PRAGMA incremental_vacuum({step})").fetchall()
                 left = db.execute("PRAGMA freelist_count").fetchone()[0]
-            reclaimed += step
-            if not left:
+            freed = max(0, before_free - left)
+            reclaimed += freed
+            if not left or freed == 0:
                 break
     with store.connect() as db:
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()

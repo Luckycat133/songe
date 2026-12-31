@@ -366,7 +366,10 @@ def test_compact_respects_max_pages_and_skips_collect_without_orphans(store, mon
 
     assert recordings.compact(store, max_pages=4) == 0
     vacuum_calls = [s for s in calls if s.startswith("PRAGMA incremental_vacuum")]
-    assert len(vacuum_calls) == 2
+    assert 2 <= len(vacuum_calls) <= 4
+    with orig_connect() as db:
+        remaining_free = db.execute("PRAGMA freelist_count").fetchone()[0]
+    assert remaining_free > 0
     assert not any("BEGIN IMMEDIATE" in s for s in calls)
 
 
