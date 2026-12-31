@@ -856,6 +856,7 @@ async def test_inference_request_allocation_is_bounded(config, store, monkeypatc
     from songe import proxy
 
     monkeypatch.setattr(proxy, "CAPTURE_LIMIT", 32)
+    monkeypatch.setattr(proxy, "REQUEST_LIMIT", 32)
 
     async def forbidden(request):
         pytest.fail("oversized request reached upstream")

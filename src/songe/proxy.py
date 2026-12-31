@@ -37,6 +37,7 @@ HOP = {
     b"upgrade",
 }
 CAPTURE_LIMIT = 16 * 1024 * 1024
+REQUEST_LIMIT = 128 * 1024 * 1024
 
 
 def headers(raw, changed=False):
@@ -478,12 +479,15 @@ def create_app(config=None, store=None, client=None, scheduler=None):
         started = time.time()
         body = bytearray()
         async for chunk in request.stream():
-            if len(body) + len(chunk) > CAPTURE_LIMIT:
+            if len(body) + len(chunk) > REQUEST_LIMIT:
                 return JSONResponse(
                     {"error": "Request exceeds the local capture limit"}, 413
                 )
             body.extend(chunk)
         body = bytes(body)
+        request_overflow = len(body) > CAPTURE_LIMIT or bool(
+            (request.scope.get("extensions") or {}).get("songe", {}).get("skip_capture")
+        )
         original = None
         changed = False
         rename = None
@@ -706,7 +710,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                         # An odd server body is never allowed to break the
                         # agent's stream; it is recorded as incomplete.
                         complete = False
-                    if not learn_off(request.headers, original):
+                    if not learn_off(request.headers, original) and not request_overflow:
                         queue_record(
                             request.url.path,
                             original,
@@ -736,7 +740,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             return rejected
         raw = bytearray()
         async for chunk in request.stream():
-            if len(raw) + len(chunk) > CAPTURE_LIMIT:
+            if len(raw) + len(chunk) > REQUEST_LIMIT:
                 return JSONResponse({"error": "Request exceeds the local capture limit"}, 413)
             raw.extend(chunk)
         try:
@@ -765,7 +769,16 @@ def create_app(config=None, store=None, client=None, scheduler=None):
         if "session-id" in request.headers and "x-session-affinity" not in request.headers:
             kept.append((b"x-session-affinity", request.headers["session-id"].encode()))
         path = "/v1/chat/completions"
-        scope = {**request.scope, "path": path, "raw_path": path.encode(), "headers": kept}
+        scope = {
+            **request.scope,
+            "path": path,
+            "raw_path": path.encode(),
+            "headers": kept,
+            "extensions": {
+                **request.scope.get("extensions", {}),
+                "songe": {"skip_capture": len(raw) > CAPTURE_LIMIT},
+            },
+        }
         sent = False
 
         async def receive():

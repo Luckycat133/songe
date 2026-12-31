@@ -623,3 +623,107 @@ async def test_learn_on_or_a_marker_in_a_tool_result_still_records(config, store
         {"role": "tool", "tool_call_id": "c1", "content": "README.md: start a chat with #nolearn"}]}
     recorded = await posted_twice(config, store, throwaway, {"X-Songe-Learn": "on"})
     assert len(recorded) == 2
+
+
+async def test_large_request_between_capture_and_request_limit_forwards_and_skips_record(
+    config, store, monkeypatch
+):
+    from songe import proxy
+
+    monkeypatch.setattr(proxy, "CAPTURE_LIMIT", 64)
+    monkeypatch.setattr(proxy, "REQUEST_LIMIT", 256)
+
+    seen = []
+    wire = json.dumps(
+        {
+            "id": "chatcmpl-large",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        }
+    ).encode()
+
+    async def handler(request):
+        seen.append(request.url.path)
+        return httpx.Response(
+            200,
+            stream=Chunks([wire]),
+            headers={"content-type": "application/json"},
+        )
+
+    app, upstream = await pair(config, store, handler)
+    large_payload = json.dumps(
+        {
+            "model": "songe/test",
+            "messages": [{"role": "user", "content": "x" * 120}],
+        }
+    ).encode()
+    assert 64 < len(large_payload) <= 256
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client,
+    ):
+        ok_resp = await client.post(
+            "/v1/chat/completions", content=large_payload
+        )
+        assert ok_resp.status_code == 200
+        assert len(seen) == 1
+
+        oversized = b"{" + b"x" * 300
+        err_resp = await client.post(
+            "/v1/chat/completions", content=oversized
+        )
+        assert err_resp.status_code == 413
+
+    await upstream.aclose()
+    assert store.exchanges() == []
+
+
+async def test_responses_large_request_between_limits_forwards_and_skips_record(
+    config, store, monkeypatch
+):
+    from songe import proxy
+
+    monkeypatch.setattr(proxy, "CAPTURE_LIMIT", 64)
+    monkeypatch.setattr(proxy, "REQUEST_LIMIT", 512)
+
+    seen = []
+    wire = json.dumps(
+        {
+            "id": "chatcmpl-resp-large",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        }
+    ).encode()
+
+    async def handler(request):
+        seen.append(request.url.path)
+        return httpx.Response(
+            200,
+            stream=Chunks([wire]),
+            headers={"content-type": "application/json"},
+        )
+
+    app, upstream = await pair(config, store, handler)
+    large_payload = json.dumps(
+        {
+            "model": "songe/test",
+            "input": "x" * 120,
+        }
+    ).encode()
+    assert 64 < len(large_payload) <= 512
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client,
+    ):
+        ok_resp = await client.post("/v1/responses", content=large_payload)
+        assert ok_resp.status_code == 200
+        assert len(seen) == 1
+
+    await upstream.aclose()
+    assert store.exchanges() == []
