@@ -332,3 +332,65 @@ def test_upkeep_collects_parts_nothing_uses(store):
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM part_uses WHERE n<=0").fetchone()[0] == 0
     assert len(store.exchanges()) == 3
+
+
+def test_compact_respects_max_pages_and_skips_collect_without_orphans(store, monkeypatch):
+    for request, response in looping_session(3):
+        store.record("/v1/chat/completions", request, response)
+    from contextlib import contextmanager
+
+    calls = []
+    orig_connect = store.connect
+
+    @contextmanager
+    def counting_connect():
+        with orig_connect() as conn:
+            conn.set_trace_callback(calls.append)
+            yield conn
+
+    monkeypatch.setattr(store, "connect", counting_connect)
+    monkeypatch.setattr(recordings, "COMPACT_STEP_PAGES", 2)
+    monkeypatch.setattr(
+        recordings,
+        "sizes",
+        lambda _store: (1000, recordings.COMPACT_MIN_BYTES * 2, recordings.INCREMENTAL),
+    )
+    monkeypatch.setattr(store, "path", store.root / "experience.sqlite3", raising=False)
+
+    with orig_connect() as db:
+        db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        db.execute("CREATE TABLE IF NOT EXISTS _freelist_pad (id INTEGER PRIMARY KEY, pad BLOB)")
+        for _ in range(40):
+            db.execute("INSERT INTO _freelist_pad (pad) VALUES (?)", (b"x" * 4000,))
+        db.execute("DELETE FROM _freelist_pad")
+
+    assert recordings.compact(store, max_pages=4) == 0
+    vacuum_calls = [s for s in calls if s.startswith("PRAGMA incremental_vacuum")]
+    assert len(vacuum_calls) == 2
+    assert not any("BEGIN IMMEDIATE" in s for s in calls)
+
+
+def test_parts_bodies_bounds_cache_and_returns_requested_ids(store, monkeypatch):
+    monkeypatch.setattr(parts, "CACHE_MAX_ITEM_BYTES", 1024)
+    monkeypatch.setattr(parts, "CACHE_MAX_BYTES", 2500)
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        oversized_id, small_a, small_b, small_c = parts._put(
+            db,
+            [
+                '{"big":"' + ("x" * 2048) + '"}',
+                '{"a":"' + ("a" * 900) + '"}',
+                '{"b":"' + ("b" * 900) + '"}',
+                '{"c":"' + ("c" * 900) + '"}',
+            ],
+        )
+    cache = {}
+    with store.connect() as db:
+        got = parts.bodies(db, [oversized_id, small_a], cache)
+        assert set(got.keys()) == {oversized_id, small_a}
+        assert oversized_id not in cache
+        assert small_a in cache
+
+        got_bc = parts.bodies(db, [small_b, small_c], cache)
+        assert set(got_bc.keys()) == {small_b, small_c}
+        assert sum(len(v) for v in cache.values()) <= parts.CACHE_MAX_BYTES

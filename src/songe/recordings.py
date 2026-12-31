@@ -32,6 +32,9 @@ COMPACT_MIN_BYTES = 64 * 1024 * 1024
 # Pages given back per transaction (4 KiB pages: 16 MiB), so a recording
 # waiting for the write lock never waits long.
 COMPACT_STEP_PAGES = 4096
+# Max incremental_vacuum pages per compact() call so a single idle upkeep
+# does not hold the GIL or SQLite write lock across huge freelists.
+COMPACT_MAX_PAGES = 65536
 
 # A conversation with a request this recent may still be continued by its
 # agent (opencode keeps a session open all day). Its recordings are kept even
@@ -83,7 +86,7 @@ def dedupe(store, stop=None):
                     if refs is None:
                         continue  # nothing large or repeated in it
                     back = parts.unpack(db, skeleton, refs)
-                    if json.dumps(back) != json.dumps(value):
+                    if back != value and json.dumps(back) != json.dumps(value):
                         # Never replace a recording by something that reads
                         # back differently: it stays as it is (its unused
                         # parts are collected later).
@@ -379,7 +382,7 @@ def limit_bytes(config):
     return float(getattr(config, "recordings_limit_gb", 2.0)) * 1e9
 
 
-def compact(store, minimum=COMPACT_MIN_BYTES):
+def compact(store, minimum=COMPACT_MIN_BYTES, max_pages=COMPACT_MAX_PAGES):
     """Give free space inside the file back to the disk. A store made
     before Songe could do this in steps is rewritten once (VACUUM, while
     nothing else runs: the caller waits for an idle moment); after that
@@ -388,8 +391,10 @@ def compact(store, minimum=COMPACT_MIN_BYTES):
         # Parts nothing uses any more (normally collected where they were
         # freed); safe in one write transaction: a part and the row using it
         # are always written together.
-        db.execute("BEGIN IMMEDIATE")
-        parts.collect(db)
+        has_orphan = db.execute("SELECT 1 FROM part_uses WHERE n<=0 LIMIT 1").fetchone()
+        if has_orphan:
+            db.execute("BEGIN IMMEDIATE")
+            parts.collect(db)
     used, free, mode = sizes(store)
     if free < minimum:
         return 0
@@ -404,10 +409,17 @@ def compact(store, minimum=COMPACT_MIN_BYTES):
             db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             db.execute("VACUUM")
     else:
-        while True:
+        reclaimed = 0
+        while max_pages is None or reclaimed < max_pages:
+            step = (
+                COMPACT_STEP_PAGES
+                if max_pages is None
+                else min(COMPACT_STEP_PAGES, max_pages - reclaimed)
+            )
             with store.connect() as db:
-                db.execute(f"PRAGMA incremental_vacuum({COMPACT_STEP_PAGES})").fetchall()
+                db.execute(f"PRAGMA incremental_vacuum({step})").fetchall()
                 left = db.execute("PRAGMA freelist_count").fetchone()[0]
+            reclaimed += step
             if not left:
                 break
     with store.connect() as db:
