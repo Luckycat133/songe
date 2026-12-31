@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from songe import schedule
 from songe.schedule import Probes, Scheduler, reason
 from songe.sleep.calibrate import derive
 
@@ -740,3 +741,96 @@ async def test_a_wait_for_memory_stays_open_across_ticks(config, store, monkeypa
         await scheduler.tick()
     lines = [r.getMessage() for r in caplog.records if "memory_wait" in r.getMessage()]
     assert len(lines) == 2 and lines[1].startswith("memory_wait_over")
+
+
+def test_forget_vanished_skips_timeline_when_read_sessions_empty(tmp_path, monkeypatch):
+    import asyncio
+    import sqlite3
+    from types import SimpleNamespace
+
+    from songe.reading import timeline as reading_timeline
+
+    db_path = tmp_path / "learner.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE read_sessions (model_id TEXT, session TEXT)")
+        conn.execute("CREATE TABLE pruned_sessions (session TEXT)")
+
+    learner = SimpleNamespace(
+        model_id="m1",
+        connect=lambda: sqlite3.connect(db_path),
+    )
+    installation_store = SimpleNamespace(scoped=lambda _mid: learner)
+    entries = [{"id": "m1", "enabled": True, "config": {}}]
+
+    timeline_calls = []
+    monkeypatch.setattr(
+        reading_timeline,
+        "sessions",
+        lambda _db: timeline_calls.append(1) or [],
+    )
+    forget_calls = []
+    fake_reading = SimpleNamespace(
+        forget_vanished=lambda _l, alive=None: forget_calls.append(alive) or 0,
+        reread_copied=lambda _l: 0,
+        reread_unreadable=lambda _l: 0,
+        place_rules=lambda _l: 0,
+    )
+
+    scheduler = object.__new__(schedule.ModelScheduler)
+    scheduler.stopping = False
+    scheduler.installation_store = installation_store
+    asyncio.run(scheduler._run_startup_reading(entries, fake_reading))
+    assert timeline_calls == []
+    assert forget_calls == [None]
+
+
+def test_model_scheduler_start_non_blocking_and_close_cancels_task(tmp_path, monkeypatch):
+    import asyncio
+    import sqlite3
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from songe.config import Config
+    from songe.models import registry as model_registry
+
+    async def run():
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE model_registry (id TEXT PRIMARY KEY, enabled INTEGER, config TEXT)")
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO meta(key, value) VALUES (?, ?)", ("settings_schema", "7"))
+
+        @contextmanager
+        def connect():
+            yield conn
+
+        monkeypatch.setattr(model_registry, "migrate", lambda *_a, **_k: None)
+        monkeypatch.setattr(model_registry, "entries", lambda _store: [{"id": "m1", "enabled": True, "config": {}}])
+        config = Config(idle_default_seconds=60)
+        learner = SimpleNamespace(model_id="m1", get=lambda *_a, **_k: False)
+        installation_store = SimpleNamespace(
+            scoped=lambda _mid: learner,
+            get=lambda _k, default=None: default,
+            connect=connect,
+            root=tmp_path,
+            event=lambda *_a, **_k: None,
+            version=lambda: 0,
+        )
+        upstream = SimpleNamespace(park=lambda *a, **k: None)
+        scheduler = schedule.ModelScheduler(config, installation_store, upstream)
+
+        started = asyncio.Event()
+
+        async def fake_startup(_entries, _reading):
+            started.set()
+            await asyncio.sleep(60)
+
+        monkeypatch.setattr(scheduler, "_run_startup_reading", fake_startup)
+        monkeypatch.setattr(schedule.Scheduler, "start", lambda self: asyncio.sleep(0))
+        await scheduler.start()
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        assert scheduler._startup_reading_task is not None and not scheduler._startup_reading_task.done()
+        scheduler._startup_reading_task.cancel()
+        await asyncio.gather(scheduler._startup_reading_task, return_exceptions=True)
+        assert scheduler._startup_reading_task.done()
+
+    asyncio.run(run())

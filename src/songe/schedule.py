@@ -1770,6 +1770,10 @@ class Scheduler:
 
     async def close(self):
         self.stopping = True
+        task = getattr(self, "_startup_reading_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self.runner:
             self.runner.cancel()
             await asyncio.gather(self.runner, return_exceptions=True)
@@ -1801,19 +1805,30 @@ def heldout_short(config, store):
 class ModelScheduler(Scheduler):
     """One guarded worker and admission lock, with a separate learner per model."""
 
-    async def start(self):
-        await super().start()
-        from .models import registry
-        from .reading import store as reading
+    async def _run_startup_reading(self, entries, reading):
+        from .reading import timeline
 
-        # Once per start: what was read from sessions that no longer exist
-        # (merged into another, or found to be an agent's own call) goes.
-        for row in registry.entries(self.installation_store):
+        shared_alive = None
+        for row in entries:
+            if self.stopping:
+                return
             try:
                 learner = self.installation_store.scoped(row["id"])
-                self.recover_pressed(row["id"], learner)
-                self.clear_stale_waits(row["id"], learner)
-                vanished = await asyncio.to_thread(reading.forget_vanished, learner)
+                with learner.connect() as db:
+                    has_read = db.execute(
+                        "SELECT 1 FROM read_sessions WHERE model_id=? LIMIT 1",
+                        (learner.model_id,),
+                    ).fetchone() is not None
+                if has_read and shared_alive is None:
+                    def load_alive(learner_store=learner):
+                        with learner_store.connect() as db:
+                            alive = set(timeline.sessions(db))
+                            alive |= {r[0] for r in db.execute("SELECT session FROM pruned_sessions")}
+                            return alive
+                    shared_alive = await asyncio.to_thread(load_alive)
+                vanished = await asyncio.to_thread(
+                    reading.forget_vanished, learner, alive=shared_alive
+                )
                 if vanished:
                     logger.info("forgot_vanished_sessions %s of %s", vanished, row["id"])
                 copied = await asyncio.to_thread(reading.reread_copied, learner)
@@ -1825,8 +1840,29 @@ class ModelScheduler(Scheduler):
                 placed = await asyncio.to_thread(reading.place_rules, learner)
                 if placed:
                     logger.info("placed_rules %s of %s", placed, row["id"])
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.warning("forget_vanished_failed", exc_info=True)
+
+    async def start(self):
+        await super().start()
+        from .models import registry
+        from .reading import store as reading
+
+        entries = list(registry.entries(self.installation_store))
+        # Once per start: what was read from sessions that no longer exist
+        # (merged into another, or found to be an agent's own call) goes.
+        for row in entries:
+            try:
+                learner = self.installation_store.scoped(row["id"])
+                self.recover_pressed(row["id"], learner)
+                self.clear_stale_waits(row["id"], learner)
+            except Exception:
+                logger.warning("forget_vanished_failed", exc_info=True)
+        self._startup_reading_task = asyncio.create_task(
+            self._run_startup_reading(entries, reading)
+        )
 
     def __init__(self, config, store, upstream, platform=None):
         from .models import registry
@@ -1844,6 +1880,7 @@ class ModelScheduler(Scheduler):
         self.pressing = set()  # models whose Quick Dream press is getting ready
         self.release_tasks = {}
         self.deep_cancelled_at = float("-inf")  # monotonic time of the last Cancel
+        self._startup_reading_task = None
         super().__init__(config, store, upstream, platform)
 
     def deep_quiet(self):
