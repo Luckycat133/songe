@@ -95,3 +95,25 @@ def test_scoreboard_from_steps_drains_large_dirty_backlog_in_microbatches(tmp_pa
     assert obs == 135
     assert len(board) == 1
     assert board[0]["model_version"] == "test-model"
+
+
+def test_experience_refresh_honors_max_batches(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from songe import experience, recordings
+
+    store = Store(tmp_path)
+    calls = 0
+
+    def reconstruct():
+        nonlocal calls
+        calls += 1
+        return True, 64
+
+    monkeypatch.setattr(store, "reconstruct", reconstruct)
+    monkeypatch.setattr(store, "scoreboard_from_steps", lambda: None)
+    monkeypatch.setattr(recordings, "dedupe", lambda _store: None)
+
+    experience.refresh(SimpleNamespace(), store, max_batches=2)
+    assert calls == 2
+

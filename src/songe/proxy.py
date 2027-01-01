@@ -3,6 +3,7 @@ import functools
 import hashlib
 import json
 import logging
+import subprocess
 import sys
 import time
 import uuid
@@ -353,15 +354,23 @@ def create_app(config=None, store=None, client=None, scheduler=None):
     recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="songe-record")
     refresh_task = None
     refresh_revision = 0
+    refresh_failures = 0
+    refresh_backoff_until = 0.0
     pending_bytes = 0
 
     def queue_refresh():
-        nonlocal refresh_task, refresh_revision
+        nonlocal refresh_task, refresh_revision, refresh_failures, refresh_backoff_until
+        if store.get("paused", False):
+            return
+        now = time.monotonic()
+        if now < refresh_backoff_until:
+            return
         refresh_revision += 1
         if refresh_task and not refresh_task.done():
             return
 
         async def refresh():
+            nonlocal refresh_failures, refresh_backoff_until
             from .memory import guarded_run
 
             seen = None
@@ -380,11 +389,27 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                             "--model",
                             config.public_model,
                         ],
+                        stderr=subprocess.PIPE,
+                        text=True,
                     )
                     if result.returncode:
-                        logger.error("experience_refresh_failed")
+                        refresh_failures += 1
+                        delay = min(60.0 * (2 ** (refresh_failures - 1)), 900.0)
+                        refresh_backoff_until = time.monotonic() + delay
+                        stderr_tail = (result.stderr or "").strip()[-300:]
+                        logger.error(
+                            "experience_refresh_failed rc=%s backoff=%.0fs stderr=%s",
+                            result.returncode,
+                            delay,
+                            stderr_tail,
+                        )
                         return
+                    refresh_failures = 0
+                    refresh_backoff_until = 0.0
                 except Exception:
+                    refresh_failures += 1
+                    delay = min(60.0 * (2 ** (refresh_failures - 1)), 900.0)
+                    refresh_backoff_until = time.monotonic() + delay
                     logger.exception("experience_refresh_deferred")
                     return
 

@@ -623,3 +623,73 @@ async def test_learn_on_or_a_marker_in_a_tool_result_still_records(config, store
         {"role": "tool", "tool_call_id": "c1", "content": "README.md: start a chat with #nolearn"}]}
     recorded = await posted_twice(config, store, throwaway, {"X-Songe-Learn": "on"})
     assert len(recorded) == 2
+
+
+async def test_queue_refresh_paused_backoff_stderr_and_reset(config, store, monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+
+    from songe import memory, proxy
+    from songe.memory import MemoryPressure
+    from songe.platform import Memory
+
+    now = [1000.0]
+    fake_time = SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0])
+    monkeypatch.setattr(proxy, "time", fake_time)
+
+    calls = []
+    outcomes = [
+        SimpleNamespace(returncode=1, stderr="line1\nboom stderr"),
+        MemoryPressure(Memory(1000, 10)),
+        SimpleNamespace(returncode=0, stderr=""),
+    ]
+
+    def fake_guarded_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(memory, "guarded_run", fake_guarded_run)
+    caplog.set_level(logging.ERROR, logger="songe")
+
+    store.set("paused", True)
+    app1 = create_app(config, store)
+    async with app1.router.lifespan_context(app1):
+        await asyncio.sleep(0)
+    assert calls == []
+
+    store.set("paused", False)
+    app2 = create_app(config, store)
+    async with app2.router.lifespan_context(app2):
+        await asyncio.sleep(0.05)
+    assert len(calls) == 1
+    assert calls[0][1].get("stderr") == proxy.subprocess.PIPE
+    assert calls[0][1].get("text") is True
+    assert "experience_refresh_failed rc=1 backoff=60s stderr=line1" in caplog.text
+
+    # Still inside 60s backoff -> skipped.
+    now[0] += 30
+    async with app2.router.lifespan_context(app2):
+        await asyncio.sleep(0.05)
+    assert len(calls) == 1
+
+    # Past 60s backoff -> raises MemoryPressure -> 120s backoff.
+    now[0] += 40
+    async with app2.router.lifespan_context(app2):
+        await asyncio.sleep(0.05)
+    assert len(calls) == 2
+    assert "experience_refresh_deferred" in caplog.text
+
+    # Past 120s backoff -> succeeds -> resets backoff.
+    now[0] += 130
+    async with app2.router.lifespan_context(app2):
+        await asyncio.sleep(0.05)
+    assert len(calls) == 3
+
+    # Backoff was reset, so immediate next run is not delayed.
+    async with app2.router.lifespan_context(app2):
+        await asyncio.sleep(0.05)
+    assert len(calls) == 4
+

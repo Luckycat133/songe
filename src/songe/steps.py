@@ -311,6 +311,9 @@ def user_signal(message):
     return None
 
 
+MAX_HINDSIGHT_MESSAGES = 64
+
+
 def subtask_tail(messages):
     """What followed an action: tool results and later steps, up to and
     including the user's next message, whatever it says. The teacher reads
@@ -324,6 +327,8 @@ def subtask_tail(messages):
             "user_correction",
             "retry",
         }:
+            break
+        if len(tail) >= MAX_HINDSIGHT_MESSAGES:
             break
     return tail
 

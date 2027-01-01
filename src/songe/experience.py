@@ -6,10 +6,14 @@ from pathlib import Path
 from .config import Config
 from .log import Store
 
+MAX_RECONSTRUCT_BATCHES = 16
 
-def refresh(config, store):
-    while True:
+
+def refresh(config, store, max_batches=MAX_RECONSTRUCT_BATCHES):
+    batches = 0
+    while batches < max_batches:
         changed, rows = store.reconstruct()
+        batches += 1
         if rows < 32 or not changed:
             break
     store.scoreboard_from_steps()

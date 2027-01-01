@@ -3860,6 +3860,9 @@ class ModelScheduler(Scheduler):
             else:
                 await super().tick()
             return
+        if self.installation_store.get("paused", False):
+            self.reason = "learning is paused"
+            return
         gaps = gap_history(
             self.installation_store.traffic_times(
                 self.installation_config.idle_history_limit

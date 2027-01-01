@@ -148,3 +148,29 @@ def test_deduplicates_retries_and_preserves_tool_arguments():
     assert digest({"name": "read", "arguments": '{"b":1,"a":2}'}) == digest(
         {"name": "read", "arguments": {"a": 2, "b": 1}}
     )
+
+
+def test_subtask_tail_and_extract_cap_hindsight_at_max():
+    from songe.steps import MAX_HINDSIGHT_MESSAGES, subtask_tail
+
+    msgs = [{"role": "tool", "tool_call_id": f"c{i}", "content": f"out-{i}"} for i in range(200)]
+    tail = subtask_tail(msgs)
+    assert len(tail) == MAX_HINDSIGHT_MESSAGES
+
+    base = [{"role": "user", "content": "Start"}]
+    history = list(base)
+    rows = []
+    for i in range(160):
+        action = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": f"t{i}", "type": "function", "function": {"name": "run", "arguments": "{}"}}],
+        }
+        tool_msg = {"role": "tool", "tool_call_id": f"t{i}", "content": "ok"}
+        rows.append(row(i + 1, list(history), action))
+        history.extend([action, tool_msg])
+
+    steps = extract(rows)
+    assert steps
+    assert all(len(s.hindsight) <= MAX_HINDSIGHT_MESSAGES for s in steps)
+
