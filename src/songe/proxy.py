@@ -351,6 +351,11 @@ def create_app(config=None, store=None, client=None, scheduler=None):
     # default pool the request path uses (registry.observe, lesson pins).
     # One thread also keeps recordings in arrival order.
     recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="songe-record")
+    # Dashboard snapshots get their own bounded pool too: a slow /api/state
+    # read (decoding every learned step) once filled the default pool's
+    # threads and starved /v1/chat/completions. Two are enough because
+    # identical concurrent reads coalesce in learning_summary.summaries().
+    dashboard = ThreadPoolExecutor(max_workers=2, thread_name_prefix="songe-api")
     refresh_task = None
     refresh_revision = 0
     pending_bytes = 0
@@ -427,6 +432,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             recorder.shutdown(wait=False)
+            dashboard.shutdown(wait=False)
             if refresh_task:
                 await asyncio.gather(refresh_task, return_exceptions=True)
             if scheduler:
@@ -865,7 +871,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             Route("/next", next_page),
             # Browsers ask for it on every page load; no icon, no 404.
             Route("/favicon.ico", lambda request: Response(status_code=204)),
-            *api_routes(config, store, scheduler, release=release),
+            *api_routes(config, store, scheduler, release=release, executor=dashboard),
             *[
                 Route(path, forward, methods=methods)
                 for path, methods in (

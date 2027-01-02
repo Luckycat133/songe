@@ -21,6 +21,10 @@ What changed in each release of Songe, from the pull requests merged into
   was given (#354).
 
 ### Learning
+- A slow dashboard refresh no longer starves chat requests: concurrent
+  readers share one learning-summary computation, steps are decoded once for
+  every model instead of once per model, and dashboard snapshots run on
+  their own bounded threads instead of the shared request pool.
 - An idle Deep Dream pass stops preparing the next model's practice once a model has enough kept practice to train, so its training starts instead of waiting behind hours of preparation for the other models.
 - Measuring that ends cleanly but still leaves the model needing measuring no longer loops: an automatic run backs off like any empty run, and a pressed Deep Dream stops with a note saying it could not start training.
 - Long sessions compacted more than once stay linked as one conversation.

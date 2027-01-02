@@ -5,6 +5,7 @@ values from training metrics and never migrates the worker's database.
 """
 
 import asyncio
+import functools
 import hashlib
 import ipaddress
 import json
@@ -637,7 +638,10 @@ async def json_object(request):
     return value
 
 
-def api_routes(config, store, scheduler=None, *, release=None):
+def api_routes(config, store, scheduler=None, *, release=None, executor=None):
+    """`executor`: a bounded pool for dashboard snapshot reads, so a slow one
+    never takes threads from the shared default asyncio pool that inference
+    (/v1/chat/completions) needs. Without one, reads use the default pool."""
     from .upgrade import RUNNING_INSTALL, install_token
 
     release = release or {
@@ -669,9 +673,14 @@ def api_routes(config, store, scheduler=None, *, release=None):
             )
         # ?view=cycle: only what the learning page shows (status, cycle, models).
         lean = request.query_params.get("view") == "cycle"
+        call = functools.partial(
+            snapshot, config, store, scheduler, live=True, release=release, lean=lean
+        )
         try:
-            data = await asyncio.to_thread(
-                snapshot, config, store, scheduler, live=True, release=release, lean=lean
+            data = (
+                await asyncio.get_running_loop().run_in_executor(executor, call)
+                if executor is not None
+                else await asyncio.to_thread(call)
             )
         except sqlite3.Error as exc:
             return JSONResponse({"error": f"Local store unavailable: {exc}"}, 503)

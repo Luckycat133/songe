@@ -4,6 +4,7 @@ import copy
 import json
 import math
 import re
+import threading
 from collections import Counter
 from datetime import datetime
 from itertools import chain
@@ -159,32 +160,74 @@ def evidence_summary(items, load=None):
 
 
 _MEMO = {}
+_LOCK = threading.Lock()
+_INFLIGHT = {}  # cache key -> _Flight: the one computation waiters share
+
+
+class _Flight:
+    __slots__ = ("done", "result", "error")
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.result = None
+        self.error = None
 
 
 def summaries(store, models, nights, scoreboard):
     """Apply the store's learning window, including shared history for `all`.
 
     Decoding every step costs most of a dashboard refresh; the result only
-    changes when the database does, so it is reused until a write."""
+    changes when the database does, so it is reused until a write. Concurrent
+    callers of one database also share a single in-flight computation instead
+    of each decoding every step: parallel dashboard requests once filled the
+    shared request pool with duplicate decodes and starved inference."""
     if not models:
         return {}
     mark = change_mark(store.path)
     if mark is None:  # No database yet; nothing to reuse.
         return _summaries(store, models, nights, scoreboard)
-    key = (
-        str(store.path),
-        mark,
-        json.dumps([models, nights, scoreboard], sort_keys=True, default=str),
-    )
-    if key in _MEMO:
-        return copy.deepcopy(_MEMO[key])
-    result = _summaries(store, models, nights, scoreboard)
-    _MEMO.clear()
-    _MEMO[key] = copy.deepcopy(result)
+    args = json.dumps([models, nights, scoreboard], sort_keys=True, default=str)
+    key = (str(store.path), mark, args)
+    # Each thread watches the database from its own connection token, so
+    # marks differ across threads; coalescing keys on the path and arguments,
+    # which every caller of one dashboard request shares.
+    flight_key = (key[0], args)
+    with _LOCK:
+        if key in _MEMO:
+            return copy.deepcopy(_MEMO[key])
+        flight = _INFLIGHT.get(flight_key)
+        lead = flight is None
+        if lead:
+            flight = _INFLIGHT[flight_key] = _Flight()
+    if not lead:
+        flight.done.wait()
+        if flight.error is not None:
+            raise flight.error
+        return copy.deepcopy(flight.result)
+    try:
+        result = _summaries(store, models, nights, scoreboard)
+    except BaseException as error:
+        # Waiters must wake even on the worst failure, and the key must be
+        # free so a later caller can retry instead of waiting forever.
+        flight.error = error
+        with _LOCK:
+            _INFLIGHT.pop(flight_key, None)
+        flight.done.set()
+        raise
+    with _LOCK:
+        _MEMO.clear()
+        _MEMO[key] = copy.deepcopy(result)
+        flight.result = _MEMO[key]
+        _INFLIGHT.pop(flight_key, None)
+    flight.done.set()
     return result
 
 
 def _summaries(store, models, nights, scoreboard):
+    # One connection lists the steps and decodes them: opening one per row
+    # made a refresh pay that setup for every step. Decoded payloads are kept
+    # so a multi-model summary decodes each step once, not once per model.
+    primary = store.get("primary_model")
     with store.connect() as db:
         tables = {
             r[0]
@@ -210,83 +253,86 @@ def _summaries(store, models, nights, scoreboard):
             if {"steps", "exchanges"} <= tables
             else []
         )
-    primary = store.get("primary_model")
-    result, cache = {}, {}
+        result, cache, decoded = {}, {}, {}
 
-    def load(row):
-        with store.connect() as db:
-            try:
-                return parts.payload(db, row, cache)
-            except LookupError:
-                return None  # deleted since it was listed (an old recording)
+        def load(row):
+            identity = id(row)  # each row dict lives for the whole model loop
+            if identity not in decoded:
+                if len(decoded) > parts.CACHE_LIMIT:
+                    decoded.clear()  # a long scan never holds every step decoded
+                try:
+                    decoded[identity] = parts.payload(db, row, cache)
+                except LookupError:
+                    decoded[identity] = None  # deleted since it was listed
+            return decoded[identity]
 
-    for model in models:
-        level = model.get("learning_level", "off")
-        cutoff = model.get("learning_cutoff")
-        eligible = (
-            items
-            if level == "all"
-            else [
-                item
-                for item in items
-                if level == "new"
-                and cutoff is not None
-                and item["recorded_at"] > cutoff
+        for model in models:
+            level = model.get("learning_level", "off")
+            cutoff = model.get("learning_cutoff")
+            eligible = (
+                items
+                if level == "all"
+                else [
+                    item
+                    for item in items
+                    if level == "new"
+                    and cutoff is not None
+                    and item["recorded_at"] > cutoff
+                ]
+            )
+            summary = evidence_summary(eligible, load)
+            model_id = model["id"]
+            scoped_nights = [
+                n for n in nights if (n.get("model_id") or primary) == model_id
             ]
-        )
-        summary = evidence_summary(eligible, load)
-        model_id = model["id"]
-        scoped_nights = [
-            n for n in nights if (n.get("model_id") or primary) == model_id
-        ]
-        latest = next(
-            (
-                n
-                for n in reversed(scoped_nights)
-                if n["status"] in {"accepted", "rejected"}
-            ),
-            None,
-        )
-        summary["last"] = None
-        if latest:
-            record = latest.get("record") or {}
-            bindings = {model_id}
-            bindings.update(v.get("identifier") for v in model.get("versions", []))
-            bindings.update(v.get("id") for v in model.get("versions", []))
-            observations = [r for r in scoreboard if r["model_version"] in bindings]
-            version_times = {
-                v.get(key): v.get("created", 0)
-                for v in model.get("versions", [])
-                for key in ("id", "identifier")
-            }
-            observations.sort(
-                key=lambda r: (
-                    r.get("day", ""),
-                    version_times.get(r["model_version"], 0),
+            latest = next(
+                (
+                    n
+                    for n in reversed(scoped_nights)
+                    if n["status"] in {"accepted", "rejected"}
+                ),
+                None,
+            )
+            summary["last"] = None
+            if latest:
+                record = latest.get("record") or {}
+                bindings = {model_id}
+                bindings.update(v.get("identifier") for v in model.get("versions", []))
+                bindings.update(v.get("id") for v in model.get("versions", []))
+                observations = [r for r in scoreboard if r["model_version"] in bindings]
+                version_times = {
+                    v.get(key): v.get("created", 0)
+                    for v in model.get("versions", [])
+                    for key in ("id", "identifier")
+                }
+                observations.sort(
+                    key=lambda r: (
+                        r.get("day", ""),
+                        version_times.get(r["model_version"], 0),
+                    )
                 )
-            )
-            rates = [
-                r["repeat_error_rate"]
-                for r in observations
-                if measured(r.get("repeat_error_rate"))
-            ]
-            change = (
-                (rates[-1] / rates[-2] - 1)
-                if len(rates) >= 2 and rates[-2] > 0
-                else None
-            )
-            summary["last"] = {
-                "created": model.get("last_update") or latest["created"],
-                "repeat_errors_change": change,
-                "drift": record.get("general_drift")
-                if measured(record.get("general_drift"))
-                else None,
-                "status": "swapped"
-                if latest["status"] == "accepted"
-                else "kept previous",
-            }
-        result[model_id] = summary
-    return result
+                rates = [
+                    r["repeat_error_rate"]
+                    for r in observations
+                    if measured(r.get("repeat_error_rate"))
+                ]
+                change = (
+                    (rates[-1] / rates[-2] - 1)
+                    if len(rates) >= 2 and rates[-2] > 0
+                    else None
+                )
+                summary["last"] = {
+                    "created": model.get("last_update") or latest["created"],
+                    "repeat_errors_change": change,
+                    "drift": record.get("general_drift")
+                    if measured(record.get("general_drift"))
+                    else None,
+                    "status": "swapped"
+                    if latest["status"] == "accepted"
+                    else "kept previous",
+                }
+            result[model_id] = summary
+        return result
 
 
 def summary_lines(model, *, compact=False):

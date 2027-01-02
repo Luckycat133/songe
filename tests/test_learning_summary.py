@@ -1,6 +1,9 @@
 import copy
 import json
 import sqlite3
+import sys
+import threading
+import time
 
 import httpx
 
@@ -290,3 +293,116 @@ def test_summary_follows_a_write_in_the_same_file_time_tick(store):
     for file, stat in zip(files, times, strict=True):
         os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     assert summaries(store, [model()], [], [])["first"]["conversations"] > 0
+
+
+def _wait_until_waiting(threads):
+    """Block until every thread sits inside a wait() (or a deadline passes)."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        frames = sys._current_frames()
+        if all(
+            (frame := frames.get(thread.ident)) is not None
+            and frame.f_code.co_name == "wait"
+            for thread in threads
+        ):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_concurrent_callers_share_one_computation_and_get_copies(store, monkeypatch):
+    """A dashboard's parallel requests coalesce into one decode; each caller
+    gets its own copy, and the cache they filled stays pristine."""
+    import songe.learning_summary as module
+
+    experience(store)
+    real = module._summaries
+    calls = []
+    release = threading.Event()
+
+    def slow(*args):
+        calls.append(1)
+        release.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(module, "_summaries", slow)
+    models = [model(), model("second")]
+    results, raised = [None] * 3, []
+
+    def attempt(index):
+        try:
+            results[index] = module.summaries(store, models, [], [])
+        except Exception as exc:  # pragma: no cover - only on a broken fix
+            raised.append(exc)
+
+    leader = threading.Thread(target=attempt, args=(0,))
+    leader.start()
+    deadline = time.monotonic() + 10
+    while not module._INFLIGHT and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert module._INFLIGHT, "the leader never registered its computation"
+    waiters = [threading.Thread(target=attempt, args=(i,)) for i in (1, 2)]
+    for waiter in waiters:
+        waiter.start()
+    assert _wait_until_waiting(waiters), "waiters never reached the flight"
+    release.set()
+    leader.join(10)
+    for waiter in waiters:
+        waiter.join(10)
+
+    assert not raised
+    assert len(calls) == 1, "each caller decoded the same steps again"
+    assert all(result == results[0] for result in results)
+    results[0]["first"]["conversations"] = 999
+    results[1]["first"]["sources"] = []
+    assert results[2]["first"]["conversations"] != 999
+    assert results[2]["first"]["sources"], "callers share one mutable result"
+    monkeypatch.setattr(module, "_summaries", real)
+    fresh = module.summaries(store, models, [], [])
+    assert fresh["first"]["conversations"] == 2, "a caller's writes leaked into the cache"
+    assert not module._INFLIGHT
+
+
+def test_failed_computation_wakes_waiters_and_allows_retry(store, monkeypatch):
+    import songe.learning_summary as module
+
+    experience(store)
+    real = module._summaries
+    calls = []
+    release = threading.Event()
+
+    def failing(*args):
+        calls.append(1)
+        release.wait(10)
+        raise RuntimeError("summary failed")
+
+    monkeypatch.setattr(module, "_summaries", failing)
+    raised = []
+
+    def attempt():
+        try:
+            module.summaries(store, [model()], [], [])
+        except RuntimeError as exc:
+            raised.append(exc)
+
+    leader = threading.Thread(target=attempt)
+    leader.start()
+    deadline = time.monotonic() + 10
+    while not module._INFLIGHT and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert module._INFLIGHT, "the leader never registered its computation"
+    waiters = [threading.Thread(target=attempt) for _ in range(3)]
+    for waiter in waiters:
+        waiter.start()
+    assert _wait_until_waiting(waiters), "waiters never reached the flight"
+    release.set()
+    leader.join(10)
+    for waiter in waiters:
+        waiter.join(10)
+
+    assert len(calls) == 1
+    assert len(raised) == 4, "a waiter would hang on a broken fix"
+    assert not module._INFLIGHT, "the failed key was never released"
+    monkeypatch.setattr(module, "_summaries", real)
+    assert module.summaries(store, [model()], [], [])["first"]["conversations"] == 2
+    assert not module._INFLIGHT

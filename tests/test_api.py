@@ -1,5 +1,8 @@
+import asyncio
 import json
 import sqlite3
+import threading
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -412,3 +415,36 @@ def test_undo_before_any_deep_dream_says_there_is_nothing_yet(store):
         return_target(store, {})
     with pytest.raises(ValueError, match="^Version not retained$"):
         return_target(store, {"night": 3})
+
+
+async def test_state_reads_keep_the_default_pool_free(config, store, monkeypatch):
+    """A slow dashboard snapshot runs on the API's own bounded pool, so it
+    never takes a default-executor thread that inference needs."""
+    from songe import api
+
+    real = api.snapshot
+    started = threading.Event()
+    names = []
+
+    def slow(*args, **kwargs):
+        names.append(threading.current_thread().name)
+        started.set()
+        time.sleep(0.5)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "snapshot", slow)
+    app = create_app(config, store)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as client:
+        state = asyncio.create_task(client.get("/api/state"))
+        assert await asyncio.to_thread(started.wait, 5)
+        # The snapshot still holds its thread; the default pool must still
+        # serve work right away (as /v1/chat/completions needs it to).
+        probe = asyncio.create_task(
+            asyncio.to_thread(lambda: threading.current_thread().name)
+        )
+        assert not (await asyncio.wait_for(probe, 2)).startswith("songe-api")
+        response = await asyncio.wait_for(state, 10)
+    assert response.status_code == 200
+    assert names[0].startswith("songe-api")
