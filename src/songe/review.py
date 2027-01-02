@@ -76,7 +76,7 @@ def pending(store, limit):
     found = {}
     with store.connect() as db, parts.snapshot(db):
         # The last hindsight message stays in the stored payload (parts.py).
-        cache = {}
+        cache = parts.PartCache()
         rows = [
             (row["id"], parts.payload(db, row, cache))
             for row in db.execute(

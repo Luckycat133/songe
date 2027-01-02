@@ -276,7 +276,7 @@ def _linked(db):
         if source is not None:
             found.setdefault(root, set()).add(int(source))
     first = {root: min(ids) for root, ids in found.items()}
-    requests, cache = {}, {}
+    requests, cache = {}, parts.PartCache()
 
     def request(i):
         if i not in requests:
@@ -381,7 +381,7 @@ def _linked(db):
 def load(db, exchange_ids):
     """The rows build() takes, for these exchanges."""
     marks = ",".join("?" * len(exchange_ids))
-    cache = {}
+    cache = parts.PartCache()
     with parts.snapshot(db):
         return [
             (

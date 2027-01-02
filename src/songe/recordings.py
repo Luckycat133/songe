@@ -32,9 +32,6 @@ COMPACT_MIN_BYTES = 64 * 1024 * 1024
 # Pages given back per transaction (4 KiB pages: 16 MiB), so a recording
 # waiting for the write lock never waits long.
 COMPACT_STEP_PAGES = 4096
-# Max incremental_vacuum pages per compact() call so a single idle upkeep
-# does not hold the GIL or SQLite write lock across huge freelists.
-COMPACT_MAX_PAGES = 65536
 
 # A conversation with a request this recent may still be continued by its
 # agent (opencode keeps a session open all day). Its recordings are kept even
@@ -86,7 +83,7 @@ def dedupe(store, stop=None):
                     if refs is None:
                         continue  # nothing large or repeated in it
                     back = parts.unpack(db, skeleton, refs)
-                    if back != value and json.dumps(back) != json.dumps(value):
+                    if back is not value and json.dumps(back) != json.dumps(value):
                         # Never replace a recording by something that reads
                         # back differently: it stays as it is (its unused
                         # parts are collected later).
@@ -382,7 +379,7 @@ def limit_bytes(config):
     return float(getattr(config, "recordings_limit_gb", 2.0)) * 1e9
 
 
-def compact(store, minimum=COMPACT_MIN_BYTES, max_pages=COMPACT_MAX_PAGES):
+def compact(store, minimum=COMPACT_MIN_BYTES):
     """Give free space inside the file back to the disk. A store made
     before Songe could do this in steps is rewritten once (VACUUM, while
     nothing else runs: the caller waits for an idle moment); after that
@@ -409,22 +406,11 @@ def compact(store, minimum=COMPACT_MIN_BYTES, max_pages=COMPACT_MAX_PAGES):
             db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             db.execute("VACUUM")
     else:
-        reclaimed = 0
-        while max_pages is None or reclaimed < max_pages:
-            step = (
-                COMPACT_STEP_PAGES
-                if max_pages is None
-                else min(COMPACT_STEP_PAGES, max_pages - reclaimed)
-            )
+        while True:
             with store.connect() as db:
-                before_free = db.execute("PRAGMA freelist_count").fetchone()[0]
-                if not before_free:
-                    break
-                db.execute(f"PRAGMA incremental_vacuum({step})").fetchall()
+                db.execute(f"PRAGMA incremental_vacuum({COMPACT_STEP_PAGES})").fetchall()
                 left = db.execute("PRAGMA freelist_count").fetchone()[0]
-            freed = max(0, before_free - left)
-            reclaimed += freed
-            if not left or freed == 0:
+            if not left:
                 break
     with store.connect() as db:
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()

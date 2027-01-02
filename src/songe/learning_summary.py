@@ -211,7 +211,7 @@ def _summaries(store, models, nights, scoreboard):
             else []
         )
     primary = store.get("primary_model")
-    result, cache = {}, {}
+    result, cache = {}, parts.PartCache()
 
     def load(row):
         with store.connect() as db:

@@ -155,33 +155,37 @@ def _body_size(value):
     return sys.getsizeof(value)
 
 
+class PartCache(dict):
+    """The bodies one load keeps decoded-ready: {part id: JSON text}, with
+    the running byte count of what it holds, so a long scan never
+    re-measures a full cache to know its size."""
+
+    _bytes: int = 0
+
+    def __setitem__(self, key, value):
+        if key in self:
+            self._bytes -= _body_size(self[key])
+        self._bytes += _body_size(value)
+        super().__setitem__(key, value)
+
+    def clear(self):
+        self._bytes = 0
+        super().clear()
+
+
 def bodies(db, ids, cache=None):
     """{id: JSON text} for these part ids (cache: shared across one load)."""
-    cache = {} if cache is None else cache
-    if len(cache) > CACHE_LIMIT:
-        cache.clear()  # a long scan never holds every recording in memory
-        total_bytes = 0
-    else:
-        total_bytes = getattr(cache, "_bytes", None)
+    if cache is None:
+        cache = PartCache()
+    elif not isinstance(cache, PartCache):
+        # A plain dict cannot keep a byte count; adopt what it holds.
+        cache = PartCache(cache)
+        cache._bytes = sum(_body_size(v) for v in cache.values())
+    if len(cache) > CACHE_LIMIT or cache._bytes > CACHE_MAX_BYTES:
+        cache.clear()  # a long scan never holds the whole store in memory
     id_list = list(ids)
-    missing_ids = {i for i in id_list if i not in cache}
-    if not missing_ids:
-        result = {i: cache[i] for i in id_list if i in cache}
-        if total_bytes is not None and total_bytes > CACHE_MAX_BYTES:
-            cache.clear()
-            try:
-                cache._bytes = 0
-            except (AttributeError, TypeError):
-                pass
-        return result
-    if total_bytes is None:
-        total_bytes = sum(_body_size(v) for v in cache.values())
-    if total_bytes > CACHE_MAX_BYTES:
-        cache.clear()
-        total_bytes = 0
-        missing_ids = set(id_list)
     result = {i: cache[i] for i in id_list if i in cache}
-    for chunk in _chunks(missing_ids):
+    for chunk in _chunks(i for i in id_list if i not in cache):
         rows = db.execute(
             f"SELECT id, body FROM parts WHERE id IN ({','.join('?' * len(chunk))})",
             chunk,
@@ -190,16 +194,10 @@ def bodies(db, ids, cache=None):
             result[part_id] = body
             size = _body_size(body)
             if size > CACHE_MAX_ITEM_BYTES:
-                continue
-            if len(cache) >= CACHE_LIMIT or total_bytes + size > CACHE_MAX_BYTES:
+                continue  # one huge part never fills the cache
+            if len(cache) >= CACHE_LIMIT or cache._bytes + size > CACHE_MAX_BYTES:
                 cache.clear()
-                total_bytes = 0
             cache[part_id] = body
-            total_bytes += size
-    try:
-        cache._bytes = total_bytes
-    except (AttributeError, TypeError):
-        pass
     return result
 
 

@@ -62,7 +62,7 @@ def flow(store, events=60, steps=12, *, every_model=False):
 
     store.load_reviews()
     with store.connect() as db, parts.snapshot(db):
-        cache = {}
+        cache = parts.PartCache()
         rows = [
             parts.payload(db, row, cache)
             for row in db.execute(

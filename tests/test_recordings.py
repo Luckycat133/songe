@@ -334,7 +334,7 @@ def test_upkeep_collects_parts_nothing_uses(store):
     assert len(store.exchanges()) == 3
 
 
-def test_compact_respects_max_pages_and_skips_collect_without_orphans(store, monkeypatch):
+def test_compact_skips_collect_without_orphans_and_drains_freelist(store, monkeypatch):
     for request, response in looping_session(3):
         store.record("/v1/chat/completions", request, response)
     from contextlib import contextmanager
@@ -355,7 +355,6 @@ def test_compact_respects_max_pages_and_skips_collect_without_orphans(store, mon
         "sizes",
         lambda _store: (1000, recordings.COMPACT_MIN_BYTES * 2, recordings.INCREMENTAL),
     )
-    monkeypatch.setattr(store, "path", store.root / "experience.sqlite3", raising=False)
 
     with orig_connect() as db:
         db.execute("PRAGMA auto_vacuum=INCREMENTAL")
@@ -364,12 +363,12 @@ def test_compact_respects_max_pages_and_skips_collect_without_orphans(store, mon
             db.execute("INSERT INTO _freelist_pad (pad) VALUES (?)", (b"x" * 4000,))
         db.execute("DELETE FROM _freelist_pad")
 
-    assert recordings.compact(store, max_pages=4) == 0
+    assert recordings.compact(store) == 0
     vacuum_calls = [s for s in calls if s.startswith("PRAGMA incremental_vacuum")]
-    assert 2 <= len(vacuum_calls) <= 4
+    assert len(vacuum_calls) >= 2
     with orig_connect() as db:
         remaining_free = db.execute("PRAGMA freelist_count").fetchone()[0]
-    assert remaining_free > 0
+    assert remaining_free == 0  # every free page goes back, not a capped step
     assert not any("BEGIN IMMEDIATE" in s for s in calls)
 
 
@@ -387,7 +386,7 @@ def test_parts_bodies_bounds_cache_and_returns_requested_ids(store, monkeypatch)
                 '{"c":"' + ("c" * 900) + '"}',
             ],
         )
-    cache = {}
+    cache = parts.PartCache()
     with store.connect() as db:
         got = parts.bodies(db, [oversized_id, small_a], cache)
         assert set(got.keys()) == {oversized_id, small_a}
@@ -397,3 +396,39 @@ def test_parts_bodies_bounds_cache_and_returns_requested_ids(store, monkeypatch)
         got_bc = parts.bodies(db, [small_b, small_c], cache)
         assert set(got_bc.keys()) == {small_b, small_c}
         assert sum(len(v) for v in cache.values()) <= parts.CACHE_MAX_BYTES
+        assert cache._bytes == sum(len(v) for v in cache.values())
+
+
+def test_part_cache_keeps_its_byte_count_across_calls(store, monkeypatch):
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        first, second = parts._put(
+            db, ['{"k":"' + "a" * 100 + '"}', '{"k":"' + "b" * 100 + '"}']
+        )
+    cache = parts.PartCache()
+    calls = []
+    real_size = parts._body_size
+
+    def counting(value):
+        calls.append(value)
+        return real_size(value)
+
+    monkeypatch.setattr(parts, "_body_size", counting)
+    with store.connect() as db:
+        first_got = parts.bodies(db, [first, second], cache)
+        assert cache._bytes == sum(len(v) for v in cache.values()) > 0
+        calls.clear()
+
+        # The next call answers from the cache without re-measuring it.
+        assert parts.bodies(db, [first, second], cache) == first_got
+        assert not calls
+        assert cache._bytes == sum(len(v) for v in cache.values()) > 0
+
+        # One new body updates the kept count, and clear() resets it.
+        third = parts._put(db, ['{"k":"' + "c" * 100 + '"}'])[0]
+        calls.clear()
+        both = parts.bodies(db, [first, second, third], cache)
+        assert set(both) == {first, second, third}
+        assert cache._bytes == sum(len(v) for v in cache.values())
+        cache.clear()
+        assert cache._bytes == 0 and not cache
