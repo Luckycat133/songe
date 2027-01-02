@@ -398,7 +398,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                         refresh_backoff_until = time.monotonic() + delay
                         stderr_tail = (result.stderr or "").strip()[-300:]
                         logger.error(
-                            "experience_refresh_failed rc=%s backoff=%.0fs stderr=%s",
+                            "experience_refresh_failed returncode=%s backoff=%.0fs stderr=%s",
                             result.returncode,
                             delay,
                             stderr_tail,

@@ -1,6 +1,8 @@
 import asyncio
 import json
 import re
+import threading
+import types
 
 import httpx
 import pytest
@@ -667,7 +669,7 @@ async def test_queue_refresh_paused_backoff_stderr_and_reset(config, store, monk
     assert len(calls) == 1
     assert calls[0][1].get("stderr") == proxy.subprocess.PIPE
     assert calls[0][1].get("text") is True
-    assert "experience_refresh_failed rc=1 backoff=60s stderr=line1" in caplog.text
+    assert "experience_refresh_failed returncode=1 backoff=60s stderr=line1" in caplog.text
 
     # Still inside 60s backoff -> skipped.
     now[0] += 30
@@ -693,3 +695,31 @@ async def test_queue_refresh_paused_backoff_stderr_and_reset(config, store, monk
         await asyncio.sleep(0.05)
     assert len(calls) == 4
 
+
+async def test_experience_refresh_failed_logs_returncode(config, store, monkeypatch, caplog):
+    from songe import memory as memory_mod
+
+    done = threading.Event()
+
+    def fake_guarded_run(*a, **kw):
+        done.set()
+        return types.SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(memory_mod, "guarded_run", fake_guarded_run)
+    payload = {"model": "songe/test", "messages": [{"role": "user", "content": "hi"}]}
+
+    async def handler(request):
+        return httpx.Response(200, stream=Chunks([json.dumps(ANSWER).encode()]),
+                              headers={"content-type": "application/json"})
+
+    app, upstream = await pair(config, store, handler)
+    with caplog.at_level("ERROR", logger="songe"):
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client,
+        ):
+            response = await client.post("/v1/chat/completions", json=payload)
+            assert response.json() == ANSWER
+            assert await asyncio.to_thread(done.wait, 5.0)
+    await upstream.aclose()
+    assert any("experience_refresh_failed" in r.message and "returncode=1" in r.message for r in caplog.records)
