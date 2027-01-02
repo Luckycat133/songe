@@ -102,6 +102,31 @@ dream 1: 5 updates, loss 0.0930. Still a tool call: unseen 27/27, unrelated 8/8,
 `report.json` holds the same numbers per lesson and per Dream, the settings
 used, and every answer before, with the note and after.
 
+## Static checks on tool calls
+
+The `rg` lesson and the 8 unrelated requests also carry a `validator` checked
+by `scripts/dream_validators.py`. The existing table columns, regex counts, and
+`report.json` keys stay as they are; the new lines sit beside them and add
+`structured_trained` and `dimensions` to each Dream entry in `report.json`.
+
+A reply passes a validator only when `valid` is true, it contains a parsed
+`shell` tool call without input/output redirection or unsupported pipelines,
+and each matching command matches that request's command, flag, count, and
+target rules. Prose answers, truncated replies, malformed commands, missing
+flag values, invalid flag arguments, and wrong flags fail even if the regex
+sees `rg`.
+
+For the 8 unrelated requests, `dimensions.elsewhere` counts how many tasks that
+passed before fail after (`base_correct_became_wrong`) separately from how many
+actions changed wording or formatting (`elsewhere.action_changed`).
+
+The validators never run the model's commands. They check parsed structure
+only, so they can catch wrong flags such as `rg -r` or `wc -c`, and they reject
+forms like `cd /work/ledger && pwd` even when `/work/ledger` is already the
+working directory. They also do not verify whether an `rg -t` file type exists
+in the installed ripgrep configuration. A static failure should therefore be
+read separately from a confirmed functional regression.
+
 ## What it does not measure
 
 - Reading a conversation and writing practice scenes. The lessons and scenes

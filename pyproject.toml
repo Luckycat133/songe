@@ -39,7 +39,7 @@ dependencies = [
     # Identify and supervise local model servers, including CPU-only serving.
     "psutil>=5.9,<8",
     # compat.py uses the differentiable primitives added in MLX 0.32.4.
-    "mlx>=0.32.4,<0.33; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx>=0.32.4,<0.34; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx-lm>=0.32,<0.33; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "lmstudio>=1.5,<2",
     # Opt-in cloud learning keeps its API key in the OS keychain (songe.cloud).
@@ -48,7 +48,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mlx = [
-    "mlx>=0.32.4,<0.33; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx>=0.32.4,<0.34; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx-lm>=0.32,<0.33; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 # GgufConfig(dequantize=True) needs current transformers; the pinned official

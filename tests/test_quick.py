@@ -1152,3 +1152,107 @@ def test_long_text_is_normalized_without_cache():
     assert quick._tokens_cached.cache_info().misses == token_misses
     assert quick._words_frozen.cache_info().misses == word_misses
 
+
+def test_similarity_index_matches_linear_scan_exactly():
+    corpus = [
+        "",
+        "the a an to of",
+        "Always answer in Chinese and stay concise.",
+        "Always answer in Chinese with concise bullet points.",
+        "Always answer in Chinese.",
+        "Run pytest before pushing commits.",
+        "Use uv run pytest before pushing commits.",
+        "使用中文回复并保持简洁。",
+        "使用中文回复。",
+        "Verify exit codes before proceeding to the next step.",
+        "Check command exit codes before proceeding.",
+        "alpha beta gamma delta epsilon",
+        "alpha beta gamma zeta",
+        "alpha beta gamma delta",
+    ]
+    queries = corpus + [
+        "Always answer in Chinese and stay concise and direct.",
+        "Check exit codes before proceeding to the next step.",
+        "使用中文回复并保持简洁明了。",
+        "alpha beta gamma",
+        "unrelated completely novel words here",
+        "word " * 400,
+    ]
+    index = quick.SimilarityIndex()
+    for i, text in enumerate(corpus):
+        index.add(text, (i, text))
+    for q in queries:
+        expected = next(((i, t) for i, t in enumerate(corpus) if quick.similar(q, t)), None)
+        assert index.first_match(q) == expected
+        assert index.any_match(q) is (expected is not None)
+
+
+def test_similarity_index_respects_threshold_monkeypatch(monkeypatch):
+    monkeypatch.setattr(quick, "SIMILAR", 0.75)
+    index = quick.SimilarityIndex()
+    index.add("alpha beta gamma delta", "first")
+    index.add("alpha beta gamma", "second")
+    assert index.first_match("alpha beta gamma") == "first"
+    assert index.first_match("alpha beta") is None
+    assert index.any_match("alpha beta") is False
+
+
+def test_harness_xml_wrappers_and_compact_prompts_never_enter_quick_dream(config, store):
+    """Bridged agent harness notifications (<task-notification>, <SYSTEM_MESSAGE>,
+    etc.) and truncated compaction prompts ("CRITICAL: Respond with TEXT ONLY. Do NOT
+    call any tools.") must not enter Quick Dream or Deep Dream practice."""
+    from songe.reading import rules, timeline
+
+    assert rules.user_text("<task-notification>\n<task-id>abc</task-id>\nDone\n</task-notification>") == ""
+    assert rules.is_harness_wrapper("<task-notification>\n<task-id>abc</task-id>\n</task-notification>") is True
+    assert rules.is_harness_wrapper("<SYSTEM_MESSAGE>\nTask finished\n</SYSTEM_MESSAGE>") is True
+    assert rules.user_text("<system-reminder>hook</system-reminder>\nAlways use pytest.") == "Always use pytest."
+    assert rules.is_harness_wrapper("<system-reminder>hook</system-reminder>\nAlways use pytest.") is False
+    # The compaction prefix alone is the user's own instruction ("Do NOT call any
+    # tools."), i.e. real feedback: the task marker is what makes it a compaction
+    # prompt, and a truncated one still has both parts at its start.
+    assert rules.summary_context("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.") is False
+    assert rules.summary_context(
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n"
+        "Your task is to create a detailed summary of the conversation so far."
+    ) is True
+    assert rules.summary_context(
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n"
+        "Your task is to create a detailed summary of the conversation so far"
+    ) is True
+
+    # Timeline turns standalone <task-notification> into a harness_only checkpoint, not a user turn.
+    items = timeline.build([
+        (1, {"messages": [
+            {"role": "user", "content": "<task-notification>\n<task-id>a1</task-id>\n</task-notification>"},
+        ]}, {"choices": [{"message": {"role": "assistant", "content": "Noted."}}]}, 200),
+    ])
+    assert not any(it["kind"] == "user" for it in items)
+    assert any(it["kind"] == "checkpoint" and it.get("harness_only") for it in items)
+
+    # Already-stored signals from harness wrappers or compaction directives are rejected.
+    bad_signals = [
+        {
+            "id": "bad1", "session": "s1", "type": "approval", "source": "user",
+            "lesson": "Treat background completion notices as informational.",
+            "generality": "always", "revision": 1, "turn_kind": "lasting",
+            "text": "<task-notification>\n<task-id>a1</task-id>\n</task-notification>",
+        },
+        {
+            "id": "bad2", "session": "s2", "type": "correction", "source": "user",
+            "from": "rules", "lesson": "Do NOT call any tools.",
+            "generality": "always", "revision": 2, "turn_kind": "lasting",
+            "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far.",
+        },
+    ]
+    for s in bad_signals:
+        assert quick.suitable(s) is False
+        assert quick.evidenced(s) is False
+        with store.connect() as db:
+            db.execute("INSERT INTO signals VALUES (?,?,?,?,?,NULL)",
+                       (s["id"], store.model_id, s["session"], s["revision"], json.dumps(s)))
+
+    add_signal(store, "good1", "Always answer in Chinese.", revision=3)
+    quick.quick_dream(store, config)
+    assert [lesson["text"] for lesson in quick.active(store)] == ["Always answer in Chinese."]
+

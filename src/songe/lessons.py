@@ -320,10 +320,14 @@ def flush_rewrites(store):
     ids = current["rewrite"]
     if not ids or underway(store):
         return 0
+    from . import parts
+
+    gone = 0
     with store.connect() as db:
-        gone = db.execute(
-            f"DELETE FROM practice WHERE model_id=? AND signal_id IN ({','.join('?' * len(ids))})",
-            (store.model_id, *ids),
-        ).rowcount
+        for chunk in parts._chunks(ids):
+            gone += db.execute(
+                f"DELETE FROM practice WHERE model_id=? AND signal_id IN ({','.join('?' * len(chunk))})",
+                (store.model_id, *chunk),
+            ).rowcount
     store.set(KEY, current | {"rewrite": []})
     return gone

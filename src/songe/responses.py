@@ -358,6 +358,7 @@ class StreamTranslator:
         self.finish = None
         self.used = None
         self.done = False
+        self.corrupt = False
 
     def emit(self, kind, **fields):
         self.sequence += 1
@@ -393,6 +394,7 @@ class StreamTranslator:
         try:
             return self.chunk(json.loads(data))
         except ValueError:
+            self.corrupt = True
             return b""
 
     def _drain(self, *, final=False):
@@ -417,6 +419,18 @@ class StreamTranslator:
         self.output.append(item)
         index = len(self.output) - 1
         return index, self.emit("response.output_item.added", output_index=index, item=item)
+
+    def _ensure_call_added(self, position):
+        index = self.calls[position]
+        item = self.output[index]
+        if item.get("added"):
+            return b""
+        shown = call_item({"id": item["call_id"], "function": {"name": item["name"]}},
+                          self.names)
+        item["id"], item["kind"] = shown["id"], shown["type"]
+        item["added"] = True
+        shown.update(status="in_progress", **({"arguments": ""} if "arguments" in shown else {"input": ""}))
+        return self.emit("response.output_item.added", output_index=index, item=shown)
 
     def chunk(self, data):
         out = []
@@ -458,23 +472,22 @@ class StreamTranslator:
                 out.append(self.close_thought())
                 position = call.get("index", 0)
                 function = call.get("function") or {}
-                if position not in self.calls:
+                first = position not in self.calls
+                if first:
                     # The chat names, kept to build the final item; the event
                     # shows the call as the agent named it.
                     item = {"type": "call", "call_id": call.get("id") or new_call_id(),
-                            "name": function.get("name") or "", "arguments": ""}
-                    shown = call_item({"id": item["call_id"], "function": {"name": item["name"]}},
-                                      self.names)
-                    item["id"], item["kind"] = shown["id"], shown["type"]
-                    shown.update(status="in_progress", **({"arguments": ""} if "arguments" in shown else {"input": ""}))
+                            "name": function.get("name") or "", "arguments": "",
+                            "added": False, "id": None, "kind": None}
                     self.output.append(item)
                     self.calls[position] = len(self.output) - 1
-                    out.append(self.emit("response.output_item.added",
-                                         output_index=self.calls[position], item=shown))
                 item = self.output[self.calls[position]]
-                if function.get("name") and not item["name"]:
-                    item["name"] = function["name"]
+                if call.get("id") and not first and not item["added"]:
+                    item["call_id"] = call["id"]
+                if function.get("name") and not first and not item["added"]:
+                    item["name"] += function["name"]
                 if function.get("arguments"):
+                    out.append(self._ensure_call_added(position))
                     item["arguments"] += function["arguments"]
                     if item["kind"] == "function_call":
                         out.append(self.emit("response.function_call_arguments.delta", item_id=item["id"],
@@ -518,6 +531,9 @@ class StreamTranslator:
                 )
                 final.append(done)
             else:
+                out.append(self._ensure_call_added(
+                    next(pos for pos, idx in self.calls.items() if idx == index)
+                ))
                 done = call_item(
                     {"id": item["call_id"], "function": {"name": item["name"], "arguments": item["arguments"]}},
                     self.names,
@@ -527,10 +543,16 @@ class StreamTranslator:
                                          output_index=index, arguments=item["arguments"]))
                 out.append(self.emit("response.output_item.done", output_index=index, item=done))
                 final.append(done)
-        if not (self.done or self.finish):
+        if self.corrupt or not (self.done or self.finish):
             failed = response(self.model, final, status="failed", ident=self.ident)
-            failed["error"] = {"code": "server_error",
-                               "message": error or "the model server's stream ended early"}
+            failed["error"] = {
+                "code": "server_error",
+                "message": error or (
+                    "the model server sent a malformed stream event"
+                    if self.corrupt
+                    else "the model server's stream ended early"
+                ),
+            }
             out.append(self.emit("response.failed", response=failed))
         else:
             # As the Responses API does: a reply cut off at max_output_tokens

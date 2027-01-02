@@ -1123,7 +1123,12 @@ function render() {
   const rest = all.filter(id => !shown.includes(id))
     .sort((a, b) => (inventory[a]?.support === 'unsupported') - (inventory[b]?.support === 'unsupported'));
   if (!all.includes(selected)) {
-    const fromHash = decodeURIComponent(location.hash.slice(1));
+    let fromHash = '';
+    try {
+      fromHash = decodeURIComponent(location.hash.slice(1));
+    } catch {
+      fromHash = '';
+    }
     selected = all.includes(fromHash) ? fromHash : null;
   }
   const active = selected || pickDefault(shown, models);
@@ -1258,17 +1263,27 @@ function modal(...children) {
   dialog.showModal();
   return dialog;
 }
+function safeHttpUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw, location.origin);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
 // The full disclaimer. accept: resolves true only when the viewer accepts.
 async function cloudDisclaimer(accept, details = null) {
   const C = W.cloud;
   try { details = details || await cloudDetails(); } catch (e) { say(fill(W.control_failed, {error: e.message}), true); return false; }
   const d = details.disclaimer;
+  const termsHref = safeHttpUrl(d.terms_url);
   return new Promise(resolve => {
     let answer = false;
     const dialog = modal(
       el('h2', {class: 'cloud-title'}, d.title),
       el('ul', {class: 'cloud-disclaimer'}, d.lines.map(line => el('li', {}, line))),
-      d.terms_url ? el('p', {}, el('a', {href: d.terms_url, target: '_blank', rel: 'noopener noreferrer'}, C.terms)) : null,
+      termsHref ? el('p', {}, el('a', {href: termsHref, target: '_blank', rel: 'noopener noreferrer'}, C.terms)) : null,
       el('div', {class: 'cloud-actions'},
         accept ? el('button', {type: 'button', class: 'text-action', onclick: () => dialog.close()}, C.cancel) : null,
         el('button', {type: 'button', class: 'done', onclick: () => { answer = accept; dialog.close(); }}, accept ? C.accept : C.close)));

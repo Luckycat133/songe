@@ -1130,7 +1130,7 @@ class Store:
         encoded) is passed over for good, so the ones after it go on.
         """
         from .reading.timeline import kind_of
-        from .steps import Step, digest, extract, prefix_keys, unsummarised
+        from .steps import Step, all_prefix_keys, digest, extract, unsummarised
 
         changed = 0
         with self.connect() as db:
@@ -1140,23 +1140,33 @@ class Store:
                 # turns echoed back differently link up (live: LM Studio's
                 # "\n\n" before a tool call, echoed by pi as null; 22 turns
                 # stuck unresolved). Unresolved rows are retried below.
+                mig_cache = {}
                 for step_id, root in db.execute("SELECT DISTINCT step_id, root FROM prefixes").fetchall():
                     saved = db.execute("SELECT * FROM steps WHERE id=?", (step_id,)).fetchone()
                     if not saved:
                         continue
-                    step = parts.payload(db, saved)
+                    step = parts.payload(db, saved, mig_cache)
                     if step.get("context") is None or step.get("action") is None:
                         continue
                     db.execute("INSERT OR IGNORE INTO prefixes VALUES (?,?,?)",
                                (digest(step["context"] + [step["action"]]), step_id, root))
+                mig_cache.clear()
                 db.execute("INSERT OR REPLACE INTO state VALUES ('prefix_keys_v2', 'true')")
-            rows = db.execute(
-                "SELECT e.* FROM exchanges e LEFT JOIN reconstructed r ON r.exchange_id=e.id WHERE r.exchange_id IS NULL OR r.resolved=0 ORDER BY r.exchange_id IS NOT NULL,e.created,e.id LIMIT ?",
-                (batch,),
-            ).fetchall()
-            cache = {}
+            ids = [
+                r[0]
+                for r in db.execute(
+                    "SELECT e.id FROM exchanges e LEFT JOIN reconstructed r ON r.exchange_id=e.id WHERE r.exchange_id IS NULL OR r.resolved=0 ORDER BY r.exchange_id IS NOT NULL,e.created,e.id LIMIT ?",
+                    (batch,),
+                ).fetchall()
+            ]
+            rows = [
+                r
+                for eid in ids
+                if (r := db.execute("SELECT * FROM exchanges WHERE id=?", (eid,)).fetchone()) is not None
+            ]
             for raw in rows:
                 turned = False
+                cache = {}
                 db.execute("SAVEPOINT recording")
                 try:
                     row = dict(raw) | {
@@ -1170,34 +1180,141 @@ class Store:
                     )
                     prefixes, parents = {}, {}
                     bare = unsummarised(messages) or []
-                    for key in [k for n in range(1, len(messages) + 1) for k in prefix_keys(messages[:n])] + [
-                        k for n in range(1, len(bare) + 1) for k in prefix_keys(bare[:n])
-                    ]:
-                        link = db.execute(
-                            "SELECT step_id,root FROM prefixes WHERE hash=?", (key,)
+                    msg_prefix_keys = all_prefix_keys(messages)
+                    bare_prefix_keys = all_prefix_keys(bare)
+                    candidate_keys = [
+                        k for sub in msg_prefix_keys for k in sub
+                    ] + [
+                        k for sub in bare_prefix_keys for k in sub
+                    ]
+                    matched_links = {}
+                    for chunk in parts._chunks(dict.fromkeys(candidate_keys)):
+                        if not chunk:
+                            continue
+                        placeholders = ",".join("?" * len(chunk))
+                        for h, sid_val, root_val in db.execute(
+                            f"SELECT hash, step_id, root FROM prefixes WHERE hash IN ({placeholders})",
+                            chunk,
+                        ).fetchall():
+                            matched_links[h] = (sid_val, root_val)
+                    distinct_sids = list(
+                        dict.fromkeys(sid_val for sid_val, _ in matched_links.values())
+                    )
+                    known_sids = set()
+                    ancestor_meta = {}
+                    has_retired_reason = any(
+                        r[1] == "retired_reason"
+                        for r in db.execute("PRAGMA table_info(steps)").fetchall()
+                    )
+                    for chunk in parts._chunks(distinct_sids):
+                        if not chunk:
+                            continue
+                        placeholders = ",".join("?" * len(chunk))
+                        ret_expr = (
+                            "COALESCE(json_extract(payload, '$.retired_reason'), retired_reason)"
+                            if has_retired_reason
+                            else "json_extract(payload, '$.retired_reason')"
+                        )
+                        try:
+                            meta_rows = db.execute(
+                                f"SELECT id, COALESCE(json_array_length(payload, '$.hindsight'), 0), "
+                                f"{ret_expr}, "
+                                f"COALESCE(json_array_length(refs, '$.hindsight'), 0) "
+                                f"FROM steps WHERE id IN ({placeholders})",
+                                chunk,
+                            ).fetchall()
+                        except sqlite3.OperationalError:
+                            meta_rows = []
+                            fallback_cols = (
+                                "id, payload, refs, retired_reason"
+                                if has_retired_reason
+                                else "id, payload, refs"
+                            )
+                            for srow in db.execute(
+                                f"SELECT {fallback_cols} FROM steps WHERE id IN ({placeholders})",
+                                chunk,
+                            ).fetchall():
+                                try:
+                                    skel = json.loads(srow["payload"]) if srow["payload"] else {}
+                                except (TypeError, ValueError):
+                                    skel = {}
+                                try:
+                                    refs_d = json.loads(srow["refs"]) if srow["refs"] else {}
+                                except (TypeError, ValueError):
+                                    refs_d = {}
+                                hs_s = skel.get("hindsight") if isinstance(skel, dict) else None
+                                hs_r = refs_d.get("hindsight") if isinstance(refs_d, dict) else None
+                                ret_val = (
+                                    skel.get("retired_reason")
+                                    if isinstance(skel, dict)
+                                    else None
+                                )
+                                if ret_val is None and has_retired_reason:
+                                    ret_val = srow["retired_reason"]
+                                meta_rows.append((
+                                    srow["id"],
+                                    len(hs_s) if isinstance(hs_s, list) else 0,
+                                    ret_val,
+                                    len(hs_r) if isinstance(hs_r, list) else 0,
+                                ))
+                        for sid_row, skel_len, ret_reason, ref_len in meta_rows:
+                            known_sids.add(sid_row)
+                            ancestor_meta[sid_row] = {
+                                "hindsight_len": (skel_len or 0) + (ref_len or 0),
+                                "retired_reason": ret_reason,
+                            }
+                    for key in candidate_keys:
+                        link = matched_links.get(key)
+                        if link and link[0] in known_sids:
+                            prefixes[key] = link
+                            parents.setdefault(link[0], None)
+
+                    def _load_parent(parent_id, _known_sids=known_sids, _cache=cache):
+                        if parent_id not in _known_sids:
+                            return None
+                        srow = db.execute(
+                            "SELECT * FROM steps WHERE id=?", (parent_id,)
                         ).fetchone()
-                        if link:
-                            saved = db.execute(
-                                "SELECT * FROM steps WHERE id=?", (link[0],)
-                            ).fetchone()
-                            if saved:
-                                prefixes[key] = (link[0], link[1])
-                                parents[link[0]] = Step.load(parts.payload(db, saved, cache))
+                        if srow is None:
+                            return None
+                        return Step.load(parts.payload(db, srow, _cache))
+
                     # Waited long enough for a parent that was never
                     # recorded: read as a conversation of its own (#263).
                     waited = time.time() - (raw["recorded_at"] or raw["created"])
-                    items = extract([row], public_model, prefixes=prefixes, steps=parents,
-                                    unlinked=waited > UNLINKED_AFTER)
-                    resolved = bool(items) or not any(
-                        m.get("role") == "assistant" for m in messages
-                    ) or kind_of(row["request"]) == "client"  # never a step
+                    items, dirty_ids = extract(
+                        [row],
+                        public_model,
+                        prefixes=prefixes,
+                        steps=parents,
+                        unlinked=waited > UNLINKED_AFTER,
+                        ancestor_meta=ancestor_meta,
+                        load_parent=_load_parent,
+                        return_dirty=True,
+                        message_prefix_keys=msg_prefix_keys,
+                        bare_prefix_keys=bare_prefix_keys,
+                    )
+                    resolved = (
+                        bool(items)
+                        or bool(known_sids)
+                        or not any(m.get("role") == "assistant" for m in messages)
+                        or kind_of(row["request"]) == "client"  # never a step
+                    )
                     if resolved:
-                        for item in items:
-                            self._put_step(db, item.dict())
-                        db.executemany(
-                            "INSERT OR REPLACE INTO prefixes VALUES (?,?,?)",
-                            [(key, *link) for key, link in prefixes.items()],
-                        )
+                        step_by_id = {s.id: s for s in items}
+                        for sid_dirty in dirty_ids:
+                            if sid_dirty in step_by_id:
+                                self._put_step(db, step_by_id[sid_dirty].dict())
+                        new_or_changed_prefixes = [
+                            (key, *link)
+                            for key, link in prefixes.items()
+                            if matched_links.get(key) != link
+                        ]
+                        if new_or_changed_prefixes:
+                            db.executemany(
+                                "INSERT OR REPLACE INTO prefixes VALUES (?,?,?)",
+                                new_or_changed_prefixes,
+                            )
                         turned = True
                     db.execute(
                         "INSERT OR REPLACE INTO reconstructed VALUES (?,?)",
@@ -1214,6 +1331,8 @@ class Store:
                         "INSERT OR REPLACE INTO reconstructed VALUES (?,1)", (raw["id"],)
                     )
                     turned = False
+                finally:
+                    cache.clear()
                 db.execute("RELEASE recording")
                 changed += turned
             if changed:
@@ -1589,59 +1708,77 @@ class Store:
             "user_correction",
         }
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS observations (
                 step_id TEXT PRIMARY KEY, day TEXT, binding TEXT, task TEXT,
                 error_key TEXT, call_valid INTEGER, drift REAL)""")
-            # Stream payloads: even a one-time upgrade never builds an entire
-            # exchange log in the serving process. This method runs in a child.
-            cache = {}
-            for saved in db.execute(
-                "SELECT steps.* FROM steps JOIN metric_dirty ON step_id=steps.id WHERE retired_at IS NULL"
-            ):
-                step = parts.payload(db, saved, cache)
-                source = db.execute(
-                    "SELECT created,binding,response FROM exchanges WHERE id=?",
-                    (step["source_id"],),
-                ).fetchone()
-                if source is None:
-                    continue
-                failed = step.get("signal") in errors or any(
-                    tool_outcome(m) in errors
-                    for m in step["hindsight"]
-                    if m.get("role") == "tool"
-                )
-                action = step["action"]
-                key = (
-                    digest(
-                        [c.get("function", c) for c in tool_calls(action)]
-                        or action
+        # Drain dirty steps in bounded micro-batches so a large backlog never
+        # starves concurrent serving writes with "database is locked".
+        while True:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                dirty_ids = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT step_id FROM metric_dirty LIMIT 100"
+                    ).fetchall()
+                ]
+                if not dirty_ids:
+                    break
+                cache = {}
+                placeholders = ",".join("?" * len(dirty_ids))
+                for saved in db.execute(
+                    f"SELECT * FROM steps WHERE id IN ({placeholders}) AND retired_at IS NULL",
+                    dirty_ids,
+                ):
+                    step = parts.payload(db, saved, cache)
+                    source = db.execute(
+                        "SELECT created,binding,response FROM exchanges WHERE id=?",
+                        (step["source_id"],),
+                    ).fetchone()
+                    if source is None:
+                        continue
+                    failed = step.get("signal") in errors or any(
+                        tool_outcome(m) in errors
+                        for m in step["hindsight"]
+                        if m.get("role") == "tool"
                     )
-                    if failed
-                    else None
-                )
-                response = json.loads(source["response"]) or {}
-                drift = (response.get("metrics") or {}).get("general_drift")
-                day = (
-                    datetime.fromtimestamp(source["created"], timezone.utc)
-                    .date()
-                    .isoformat()
-                )
+                    action = step["action"]
+                    key = (
+                        digest(
+                            [c.get("function", c) for c in tool_calls(action)]
+                            or action
+                        )
+                        if failed
+                        else None
+                    )
+                    response = json.loads(source["response"]) or {}
+                    drift = (response.get("metrics") or {}).get("general_drift")
+                    day = (
+                        datetime.fromtimestamp(source["created"], timezone.utc)
+                        .date()
+                        .isoformat()
+                    )
+                    db.execute(
+                        "INSERT OR REPLACE INTO observations VALUES (?,?,?,?,?,?,?)",
+                        (
+                            step["id"],
+                            day,
+                            source["binding"],
+                            step.get("task") or step["conversation"],
+                            key,
+                            int(valid_action(action, step["tools"]))
+                            if action.get("tool_calls")
+                            else None,
+                            drift if isinstance(drift, (float, int)) else None,
+                        ),
+                    )
                 db.execute(
-                    "INSERT OR REPLACE INTO observations VALUES (?,?,?,?,?,?,?)",
-                    (
-                        step["id"],
-                        day,
-                        source["binding"],
-                        step.get("task") or step["conversation"],
-                        key,
-                        int(valid_action(action, step["tools"]))
-                        if action.get("tool_calls")
-                        else None,
-                        drift if isinstance(drift, (float, int)) else None,
-                    ),
+                    f"DELETE FROM metric_dirty WHERE step_id IN ({placeholders})",
+                    dirty_ids,
                 )
-            db.execute("DELETE FROM metric_dirty")
+            time.sleep(0.01)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM scoreboard")
             db.execute("""INSERT INTO scoreboard SELECT day,binding,
                 CASE WHEN COUNT(error_key)>0 THEN 1.0-COUNT(DISTINCT error_key)*1.0/COUNT(error_key) ELSE 0.0 END,

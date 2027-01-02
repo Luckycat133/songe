@@ -16,25 +16,22 @@ def dreams(store, config=None):
 
 
 def sample_pool(store, config=None):
+    if dreams(store, config):
+        # Under dreams the examples trained on are kept practice scenes (not
+        # the full raw hindsight steps table). Fall back to raw steps only when
+        # no kept practice exists yet.
+        from ..practice.pool import practice_steps
+
+        practiced = practice_steps(store) + practice_steps(store, split="held_out")
+        if practiced:
+            return practiced
     # Include scored experience too: an interrupted selection may have consumed
     # its score revision without ever training it. Never lose that sizing need.
     steps = {s["id"]: s for s in store.active_steps() if s.get("hindsight")}
     for step in store.pool():
         if revision_id(step) >= revision_id(steps.get(step["id"], {})):
             steps[step["id"]] = step
-    if not dreams(store, config):
-        return list(steps.values())
-    # Under dreams the examples trained on are practice scenes, and they can
-    # be longer than every real conversation: a scene adds turns, and its
-    # teacher reads the lesson's note too. Measuring only the conversations
-    # left every scene above the measured size, deferred in every slice.
-    from ..practice.pool import practice_steps
-
-    return (
-        list(steps.values())
-        + practice_steps(store)
-        + practice_steps(store, split="held_out")
-    )
+    return list(steps.values())
 
 
 def policy_key(config):
@@ -72,14 +69,15 @@ def revisions_key(revisions):
 def sample_revisions(store, config=None):
     """sample_pool's {id: revision} without decoding steps, where the store
     can count them in SQL (an offline/legacy store decodes)."""
-    if not hasattr(store, "sample_revisions"):
-        return {s["id"]: revision_id(s) for s in sample_pool(store, config)}
-    found = store.sample_revisions()
     if dreams(store, config):
         from ..practice.pool import practice_revisions
 
-        found |= practice_revisions(store)
-    return found
+        practiced = practice_revisions(store)
+        if practiced:
+            return practiced
+    if not hasattr(store, "sample_revisions"):
+        return {s["id"]: revision_id(s) for s in sample_pool(store, config)}
+    return store.sample_revisions()
 
 
 def pending_keys(store, config=None):
@@ -224,9 +222,19 @@ def _needs_growth(config, store):
     if progress:
         if progress.get("policy") != policy_key(config):
             return True
+        pending = pending_keys(store, config)
+        known_samples = {(s["id"], s["revision"]) for s in saved.get("samples", [])}
+        if (
+            progress.get("complete")
+            and coverage(config, rows, config.max_sequence)
+            and not teacher_wanted(saved)
+            and pending <= known_samples
+            and max(pending_teachers(config, saved, store), default=0)
+            <= teacher_measured(saved)
+        ):
+            return False
         if progress.get("pool") != revisions_key(sample_revisions(store, config)):
             return True
-        pending = pending_keys(store, config)
         # Scoring is not evidence that an intact sample fitted a measured
         # slice. Legacy stores can have no pending revisions and an empty
         # pool after scoring everything under an interrupted first probe.

@@ -52,22 +52,29 @@ def clusters(signals, have=None):
     other lessons group by word overlap, as Quick Dream's candidates do. The
     signal practised for a cluster is the one that already has the most
     scenes (so a newer look-alike does not start over), else the newest."""
-    from ..quick import normal, similar
+    from ..quick import SimilarityIndex, normal
     from ..reading.rules import stated_sentence
 
     have = have or {}
     groups = []
+    by_rule_norm = {}
+    non_rule_idx = SimilarityIndex()
     for s in sorted(signals, key=lambda s: s.get("revision") or 0, reverse=True):
         rule = stated_sentence(s) if s.get("from") == "rules" and s.get("source") == "user" else None
         text = rule or s["lesson"].strip()
         if rule:
-            home = next((g for g in groups if g["rule"] and normal(g["text"]) == normal(rule)), None)
+            home = by_rule_norm.get(normal(rule))
         else:
-            home = next((g for g in groups if not g["rule"] and similar(text, g["text"])), None)
+            home = non_rule_idx.first_match(text)
         if home:
             home["members"].append(s)
         else:
-            groups.append({"text": text, "rule": bool(rule), "members": [s]})
+            group = {"text": text, "rule": bool(rule), "members": [s]}
+            groups.append(group)
+            if rule:
+                by_rule_norm.setdefault(normal(text), group)
+            else:
+                non_rule_idx.add(text, group)
     out = []
     for g in groups:
         first = max(g["members"], key=lambda s: (have.get(s["id"], 0), s.get("revision") or 0))

@@ -33,8 +33,10 @@ from .reading.rules import (  # noqa: F401
     DEICTIC,
     RULE_START,
     SENTENCES,
+    is_harness_wrapper,
     rule_sentence,
     stated_sentence,
+    summary_context,
 )
 from .redact import redact_secrets
 from .steps import digest
@@ -110,11 +112,15 @@ def _words_frozen(text):
     return frozenset(stem(w) for w in _tokens_cached(text) if w not in COMMON)
 
 
-def words(text):
+def _words_set(text):
     text = str(text)
     if len(text) > _MAX_CACHED_CHARS:
         return _words_uncached(text)
-    return set(_words_frozen(text))
+    return _words_frozen(text)
+
+
+def words(text):
+    return set(_words_set(text))
 
 
 def normal(text):
@@ -129,12 +135,93 @@ def normal(text):
 
 
 def similar(a, b):
-    a, b = str(a), str(b)
-    if len(a) > _MAX_CACHED_CHARS or len(b) > _MAX_CACHED_CHARS:
-        x, y = _words_uncached(a), _words_uncached(b)
-    else:
-        x, y = _words_frozen(a), _words_frozen(b)
+    x, y = _words_set(a), _words_set(b)
     return bool(x and y) and len(x & y) / len(x | y) >= SIMILAR
+
+
+class SimilarityIndex:
+    """Exact Jaccard >= SIMILAR inverted index with prefix & length filtering,
+    preserving first-inserted match order."""
+
+    def __init__(self):
+        self._items = []
+        self._sets = []
+        self._lens = []
+        self._inv = {}
+
+    def add(self, text, item):
+        ws = _words_set(text)
+        idx = len(self._items)
+        self._items.append(item)
+        self._sets.append(ws)
+        self._lens.append(len(ws))
+        inv = self._inv
+        for w in ws:
+            posting = inv.get(w)
+            if posting is None:
+                inv[w] = [idx]
+            else:
+                posting.append(idx)
+
+    def _candidates(self, ws, threshold):
+        nx = len(ws)
+        inv = self._inv
+        # Any match must have |x ∩ y| >= ceil(threshold * nx), so it must share
+        # at least one word among the rarest (len(postings) - need + 1) words.
+        need = max(1, int(-(-threshold * nx // 1))) if threshold > 0 else 1
+        if need > 1 and (need - 1) / nx >= threshold:
+            need -= 1
+        postings = [p for w in ws if (p := inv.get(w))]
+        if len(postings) < need:
+            return None, need
+        prefix_len = len(postings) - need + 1
+        if len(postings) > prefix_len:
+            postings.sort(key=len)
+            postings = postings[:prefix_len]
+        cand = set()
+        for p in postings:
+            cand.update(p)
+        return cand, need
+
+    def first_match(self, text):
+        ws = _words_set(text)
+        nx = len(ws)
+        if not nx:
+            return None
+        threshold = SIMILAR
+        cand, need = self._candidates(ws, threshold)
+        if not cand:
+            return None
+        sets = self._sets
+        lens = self._lens
+        for idx in sorted(cand):
+            ny = lens[idx]
+            if ny < need:
+                continue
+            k = len(ws & sets[idx])
+            if k and k / (nx + ny - k) >= threshold:
+                return self._items[idx]
+        return None
+
+    def any_match(self, text):
+        ws = _words_set(text)
+        nx = len(ws)
+        if not nx:
+            return False
+        threshold = SIMILAR
+        cand, need = self._candidates(ws, threshold)
+        if not cand:
+            return False
+        sets = self._sets
+        lens = self._lens
+        for idx in cand:
+            ny = lens[idx]
+            if ny < need:
+                continue
+            k = len(ws & sets[idx])
+            if k and k / (nx + ny - k) >= threshold:
+                return True
+        return False
 
 
 def state(store):
@@ -158,6 +245,9 @@ def suitable(signal):
     to avoid empty commit errors." in every later request."""
     lesson = (signal.get("lesson") or "").strip()
     if not lesson or signal.get("source") != "user":
+        return False
+    raw_text = signal.get("text")
+    if raw_text and (is_harness_wrapper(raw_text) or summary_context(raw_text)):
         return False
     if signal.get("preference"):
         # A preference of the user's own, in their words: it holds whatever
@@ -204,6 +294,9 @@ def evidenced(signal):
     itself (a tool's output, a failed step), or one read before turns were
     judged, has no judged turn to weigh and counts as it is."""
     if not (signal.get("lesson") or "").strip():
+        return False
+    raw_text = signal.get("text")
+    if signal.get("source") == "user" and raw_text and (is_harness_wrapper(raw_text) or summary_context(raw_text)):
         return False
     if signal.get("preference"):
         return stated_sentence(signal) is not None
@@ -323,13 +416,29 @@ def admitted(store, min_sessions=None, without=(), fits=suitable):
     same = store.get(reading.SAME) or {}
     by_id = {s["id"]: s for s in signals}
     clusters = []
+    removed_idx = SimilarityIndex()
+    for r in removed:
+        removed_idx.add(r, True)
+    by_first = {}
+    by_sig = {}
+    by_rule_norm = {}
+    non_rule_idx = SimilarityIndex()
     # Newest first: a cluster is named by its most recent wording.
     for s in sorted(signals, key=lambda s: s.get("revision") or 0, reverse=True):
         text, rule = wording(s)
-        if any(similar(text, r) for r in removed):
+        if removed and removed_idx.any_match(text):
             continue
         first = same.get(s["id"], s["id"])
-        home = next((c for c in clusters if c["first"] == first or first in c["signals"]), None)
+        hit_first = by_first.get(first)
+        hit_sig = by_sig.get(first)
+        if hit_first is not None and hit_sig is not None:
+            home_idx, home = hit_first if hit_first[0] < hit_sig[0] else hit_sig
+        elif hit_first is not None:
+            home_idx, home = hit_first
+        elif hit_sig is not None:
+            home_idx, home = hit_sig
+        else:
+            home_idx, home = None, None
         if home:
             pass
         elif rule:
@@ -339,14 +448,27 @@ def admitted(store, min_sessions=None, without=(), fits=suitable):
             # "make test MODULE=parser") is the same rule: one place, not one
             # per value (Jack's test, 11-24; Qwen3.8-27B on main put the test
             # command in 3 to 5 of 10 places, one per module).
-            home = next((c for c in clusters if c.get("rule") and normal(unset(c["text"])) == normal(unset(text))), None)
+            hit = by_rule_norm.get(normal(unset(text)))
+            if hit is not None:
+                home_idx, home = hit
         else:
-            home = next((c for c in clusters if not c.get("rule") and similar(text, c["text"])), None)
+            hit = non_rule_idx.first_match(text)
+            if hit is not None:
+                home_idx, home = hit
         if home:
             home["signals"].append(s["id"])
+            by_sig.setdefault(s["id"], (home_idx, home))
         else:
-            clusters.append({"text": text, "signals": [s["id"]], "newest": s.get("revision") or 0,
-                             "rule": rule, "first": first})
+            idx = len(clusters)
+            cluster = {"text": text, "signals": [s["id"]], "newest": s.get("revision") or 0,
+                       "rule": rule, "first": first}
+            clusters.append(cluster)
+            by_first.setdefault(first, (idx, cluster))
+            by_sig.setdefault(s["id"], (idx, cluster))
+            if rule:
+                by_rule_norm.setdefault(normal(unset(text)), (idx, cluster))
+            else:
+                non_rule_idx.add(text, (idx, cluster))
     for c in clusters:
         if c.get("rule") and len({normal(wording(by_id[i])[0]) for i in c["signals"]}) > 1:
             # Said with several values: the value is not part of the rule.
@@ -355,7 +477,7 @@ def admitted(store, min_sessions=None, without=(), fits=suitable):
         if wordings > 1 and any(i in same for i in c["signals"]):
             c.update(text=text, rule=own, joined=True)
     # A lesson the user removed does not return under another of its wordings.
-    clusters = [c for c in clusters if not (c.get("joined") and any(similar(c["text"], r) for r in removed))]
+    clusters = [c for c in clusters if not (c.get("joined") and removed and removed_idx.any_match(c["text"]))]
     # A standing preference read as "always" enters the prompt
     # once it has come up in two conversations; a rule the user stated, at once.
     sessions = {s["id"]: s.get("session") for s in signals}
@@ -688,7 +810,7 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
     # The user's own rules first, then the most recurrent, before the cut;
     # published ones win a tie.
     pool.sort(key=lambda lesson: (not lesson.get("rule"), -lesson["count"]))
-    lessons, used, taken = [], 0, set()
+    lessons, used, taken, added_texts = [], 0, set(), []
     for c in pool[: config.prompt_lessons]:
         text = c["text"]
         if used + len(text) > PROMPT_CHARS and lessons:
@@ -699,6 +821,8 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
                                               or set(lesson["signals"]) & set(c["signals"]))), None)
         if old:
             taken.add(old["id"])
+        else:
+            added_texts.append(text)
         lessons.append(
             {
                 "id": old["id"] if old else digest([text])[:16],
@@ -711,10 +835,10 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
             | ({"joined": True} if c.get("joined") else {})
             | ({"edited": True} if c.get("edited") else {})
         )
-    added = sum(1 for lesson in lessons if lesson["added_at"] == now)
+    added = len(added_texts)
     before = {lesson["id"]: lesson["text"] for lesson in current["lessons"]}
     changes = {
-        "added": [lesson["text"] for lesson in lessons if lesson["added_at"] == now],
+        "added": added_texts,
         "reworded": [
             {"before": before[lesson["id"]], "after": lesson["text"]}
             for lesson in lessons
@@ -903,9 +1027,17 @@ def moment(store, lesson):
                      key=lambda s: s.get("revision") or 0, reverse=True)
     for s in signals:
         exchange = None
-        if s.get("exchanges"):
-            exchange = s["exchanges"][min(s["exchanges"], key=int)]
-        elif s.get("item") is not None:
+        exchanges = s.get("exchanges")
+        if isinstance(exchanges, dict):
+            parsed = []
+            for k, v in exchanges.items():
+                try:
+                    parsed.append((int(k), v))
+                except (ValueError, TypeError):
+                    continue
+            if parsed:
+                exchange = min(parsed, key=lambda pair: pair[0])[1]
+        if exchange is None and s.get("item") is not None:
             with store.connect() as db:
                 ids = timeline.sessions(db).get(s.get("session"))
             if ids:
