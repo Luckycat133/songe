@@ -1219,7 +1219,8 @@ class Store:
                             meta_rows = db.execute(
                                 f"SELECT id, COALESCE(json_array_length(payload, '$.hindsight'), 0), "
                                 f"{ret_expr}, "
-                                f"COALESCE(json_array_length(refs, '$.hindsight'), 0) "
+                                f"COALESCE(json_array_length(refs, '$.hindsight'), 0), "
+                                f"COALESCE(json_extract(payload, '$.hindsight[#-1].role'), '')='user' "
                                 f"FROM steps WHERE id IN ({placeholders})",
                                 chunk,
                             ).fetchall()
@@ -1251,17 +1252,29 @@ class Store:
                                 )
                                 if ret_val is None and has_retired_reason:
                                     ret_val = srow["retired_reason"]
+                                # The last message of a list stays in the
+                                # skeleton, so its role reads without the
+                                # parts: whether the stored hindsight ends
+                                # with the user's reply.
+                                ends_user = (
+                                    isinstance(hs_s, list)
+                                    and bool(hs_s)
+                                    and isinstance(hs_s[-1], dict)
+                                    and hs_s[-1].get("role") == "user"
+                                )
                                 meta_rows.append((
                                     srow["id"],
                                     len(hs_s) if isinstance(hs_s, list) else 0,
                                     ret_val,
                                     len(hs_r) if isinstance(hs_r, list) else 0,
+                                    ends_user,
                                 ))
-                        for sid_row, skel_len, ret_reason, ref_len in meta_rows:
+                        for sid_row, skel_len, ret_reason, ref_len, ends_user in meta_rows:
                             known_sids.add(sid_row)
                             ancestor_meta[sid_row] = {
                                 "hindsight_len": (skel_len or 0) + (ref_len or 0),
                                 "retired_reason": ret_reason,
+                                "hindsight_ends_user": bool(ends_user),
                             }
                     for key in candidate_keys:
                         link = matched_links.get(key)

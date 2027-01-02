@@ -202,6 +202,14 @@ def extract(
             return ancestor_meta[parent_id].get("hindsight_len", 0)
         return 0
 
+    def _hindsight_ends_user(parent_id):
+        loaded = steps.get(parent_id)
+        if loaded is not None:
+            return _ends_in_user(loaded.hindsight)
+        if ancestor_meta and parent_id in ancestor_meta:
+            return ancestor_meta[parent_id].get("hindsight_ends_user", False)
+        return False
+
     single_row = len(exchanges) == 1
     for row in exchanges:
         req, resp = row["request"], row["response"]
@@ -269,6 +277,8 @@ def extract(
         # Read through the sub-task, including intervening assistant actions.
         # A fresh user instruction ends it; explicit corrections/retries and
         # approvals are consequences of the current task, not a new task.
+        # The window stays bounded, but it always closes with the reply that
+        # ends the task, even when that reply is past the cap.
         if ancestors:
             n_msgs = len(messages)
             end_idx = [n_msgs - 1] * n_msgs
@@ -283,17 +293,37 @@ def extract(
                 if boundary_idx is not None:
                     end_idx[idx] = boundary_idx
             for parent_id, length in ancestors:
-                if length >= n_msgs:
-                    after_len = 0
-                else:
-                    after_len = end_idx[length] - length + 1
-                if after_len > _hindsight_len(parent_id):
-                    after = messages[length : end_idx[length] + 1]
+                ends_user, span = False, 0
+                if length < n_msgs:
+                    end = end_idx[length]
+                    span = end - length + 1
+                    ends_user = messages[end].get("role") == "user"
+                after_len = min(span, MAX_HINDSIGHT_MESSAGES)
+                if after_len > _hindsight_len(parent_id) or (
+                    ends_user and not _hindsight_ends_user(parent_id)
+                ):
+                    if ends_user and span > MAX_HINDSIGHT_MESSAGES:
+                        # The reply that ends the task is past the cap: keep
+                        # the bounded head and close the window with it.
+                        after = (
+                            messages[length : length + MAX_HINDSIGHT_MESSAGES - 1]
+                            + [messages[end]]
+                        )
+                    else:
+                        after = messages[length : length + after_len]
                     if steps.get(parent_id) is None and load_parent is not None:
                         steps[parent_id] = load_parent(parent_id)
-                    if steps.get(parent_id) is not None:
-                        steps[parent_id].hindsight = after
-                        steps[parent_id].observed_id = row["id"]
+                    stored = steps.get(parent_id)
+                    # The reply itself is the evidence (review.pending and the
+                    # correction/approval signals all read it): a tail that
+                    # ends with it replaces a stored one that does not, even
+                    # when the window is not any longer.
+                    if stored is not None and (
+                        after_len > len(stored.hindsight)
+                        or (ends_user and not _ends_in_user(stored.hindsight))
+                    ):
+                        stored.hindsight = after
+                        stored.observed_id = row["id"]
                         dirty_ids.add(parent_id)
         sid = digest(
             {
@@ -390,6 +420,12 @@ def message_key(message):
     return digest(" ".join(content.split()))
 
 
+def _ends_in_user(hindsight):
+    """Whether a hindsight ends with the user's reply; `$.hindsight[#-1].role`
+    in SQL reads the same thing (the last message stays in the skeleton)."""
+    return bool(hindsight) and hindsight[-1].get("role") == "user"
+
+
 def reply_key(step):
     """One reply event: the reply plus the message it answered. Steps ending at
     the same event share it; the same words in another conversation do not."""
@@ -425,7 +461,7 @@ def subtask_tail(messages):
     including the user's next message, whatever it says. The teacher reads
     that reply itself; no phrase list decides whether it is evidence."""
     tail = []
-    for message in messages:
+    for index, message in enumerate(messages):
         tail.append(message)
         # A correction or retry keeps the same task going (so a later fix
         # still counts); any other reply ends it, but is itself included.
@@ -433,9 +469,21 @@ def subtask_tail(messages):
             "user_correction",
             "retry",
         }:
-            break
+            return tail
         if len(tail) >= MAX_HINDSIGHT_MESSAGES:
-            break
+            # The window filled before the task ended: keep scanning for the
+            # reply that ends it, and close the bounded window with that
+            # reply (or the conversation's last message, when that is the
+            # user's), so the cap never drops the user's answer.
+            for later in messages[index + 1 :]:
+                if later.get("role") == "user" and user_signal(later) not in {
+                    "user_correction",
+                    "retry",
+                }:
+                    return tail[:-1] + [later]
+            if messages and messages[-1].get("role") == "user":
+                return tail[:-1] + [messages[-1]]
+            return tail
     return tail
 
 

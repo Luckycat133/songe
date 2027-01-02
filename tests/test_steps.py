@@ -174,3 +174,44 @@ def test_subtask_tail_and_extract_cap_hindsight_at_max():
     assert steps
     assert all(len(s.hindsight) <= MAX_HINDSIGHT_MESSAGES for s in steps)
 
+
+def test_capped_hindsight_keeps_the_users_reply_and_recovers_it():
+    """The cap never drops the user's reply: the window stays bounded but is
+    closed with the reply that ends the task, and a row that brings that
+    reply replaces an older, user-less tail even without growing it."""
+    from songe.steps import MAX_HINDSIGHT_MESSAGES, subtask_tail
+
+    call = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "t", "type": "function", "function": {"name": "run", "arguments": "{}"}}],
+    }
+    results = [
+        {"role": "tool", "tool_call_id": "t", "content": f"out-{i}"}
+        for i in range(MAX_HINDSIGHT_MESSAGES + 5)
+    ]
+    correction = {"role": "user", "content": "No, that's wrong, undo it"}
+    base = [{"role": "user", "content": "Start"}]
+    done = {"role": "assistant", "content": "Done"}
+
+    # More tool results than the cap, then the user's corrective reply: the
+    # bounded tail still closes with that reply.
+    tail = subtask_tail(results + [correction])
+    assert len(tail) == MAX_HINDSIGHT_MESSAGES
+    assert tail[-1] is correction
+    assert tail[: MAX_HINDSIGHT_MESSAGES - 1] == results[: MAX_HINDSIGHT_MESSAGES - 1]
+
+    steps = extract(
+        [
+            row(1, base, call),
+            # Recorded before the reply: a bounded, user-less tail.
+            row(2, base + [call] + results, done),
+            # The reply arrives well past the cap and replaces it.
+            row(3, base + [call] + results + [correction], done),
+        ]
+    )
+    parent = next(s for s in steps if s.source_id == 1)
+    assert len(parent.hindsight) == MAX_HINDSIGHT_MESSAGES
+    assert parent.hindsight[-1] == correction
+    assert parent.hindsight[: MAX_HINDSIGHT_MESSAGES - 1] == results[: MAX_HINDSIGHT_MESSAGES - 1]
+
