@@ -7,7 +7,12 @@ import types
 import httpx
 import pytest
 
-from songe.proxy import create_app, decode_response
+from songe.proxy import (
+    LOOP_GUARD_NOTE,
+    _apply_tool_loop_guard,
+    create_app,
+    decode_response,
+)
 from tests.test_store import version
 
 
@@ -654,3 +659,158 @@ async def test_experience_refresh_failed_logs_returncode(config, store, monkeypa
             assert await asyncio.to_thread(done.wait, 5.0)
     await upstream.aclose()
     assert any("experience_refresh_failed" in r.message and "returncode=1" in r.message for r in caplog.records)
+
+
+UNSET = object()
+
+
+def tool_rounds(arguments, name="shell", last_content=UNSET):
+    """A chat whose last user turn holds one assistant tool-call round per
+    arguments entry, each answered by a tool result."""
+    messages = [{"role": "user", "content": "check the repo"}]
+    for i, args in enumerate(arguments):
+        call_id = f"call_{i}"
+        messages.append({"role": "assistant", "content": "",
+                         "tool_calls": [{"id": call_id, "type": "function",
+                                         "function": {"name": name, "arguments": args}}]})
+        content = last_content if (last_content is not UNSET and i == len(arguments) - 1) else "ok"
+        messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
+    return {"model": "songe/test", "messages": messages,
+            "tools": [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}]}
+
+
+@pytest.mark.parametrize("repeats", [1, 2])
+def test_normal_tool_turns_pass_through_untouched(repeats):
+    payload = tool_rounds(['{"cmd":"ls"}'] * repeats)
+    before = json.loads(json.dumps(payload))
+    assert _apply_tool_loop_guard(payload) is None
+    assert payload == before
+
+
+@pytest.mark.parametrize("content", ["ok", [{"type": "text", "text": "ok"}], None])
+def test_three_identical_calls_break_the_loop(content):
+    payload = tool_rounds(['{"cmd":"ls"}'] * 3, last_content=content)
+    before = json.loads(json.dumps(payload))
+    guarded = _apply_tool_loop_guard(payload)
+    assert guarded is not None
+    assert guarded["tool_choice"] == "none"
+    assert guarded["tools"] == payload["tools"]  # kept: the prefix cache stays warm
+    assert guarded["messages"][:-1] == before["messages"][:-1]
+    last = guarded["messages"][-1]
+    if content is None:
+        assert last["content"] == LOOP_GUARD_NOTE.lstrip("\n")
+    elif isinstance(content, list):
+        assert last["content"] == [*content, {"type": "text", "text": LOOP_GUARD_NOTE}]
+    else:
+        assert last["content"] == f"{content}{LOOP_GUARD_NOTE}"
+    assert "disabled" not in str(last["content"])  # no cross-turn hallucination
+    assert payload == before  # the caller's payload is never edited in place
+
+
+def test_scattered_repeats_break_the_loop_too(caplog):
+    # A, other, A, other, A: not consecutive, but 3 of the last 5 rounds.
+    payload = tool_rounds(['{"cmd":"ls"}', '{"cmd":"pwd"}'] * 2 + ['{"cmd":"ls"}'])
+    with caplog.at_level("WARNING", logger="songe"):
+        guarded = _apply_tool_loop_guard(payload)
+    assert guarded is not None and guarded["tool_choice"] == "none"
+    assert any("tool_loop_circuit_breaker" in r.message and "reason=windowed_3_in_6" in r.message
+               for r in caplog.records)
+
+
+def test_consecutive_repeats_name_the_reason(caplog):
+    payload = tool_rounds(['{"cmd":"ls"}'] * 4)
+    with caplog.at_level("WARNING", logger="songe"):
+        assert _apply_tool_loop_guard(payload) is not None
+    assert any("tool_loop_circuit_breaker" in r.message and "reason=consecutive_3" in r.message
+               for r in caplog.records)
+
+
+def test_a_cosmetic_description_change_does_not_evade_the_guard():
+    payload = tool_rounds(
+        ['{"command":"git status","description":"Check ds-bot config files"}',
+         '{"command":"git status","description":"Check ds-bot configurations"}',
+         '{"command":"git status","description":"Check ds-bot setup"}'])
+    assert _apply_tool_loop_guard(payload) is not None
+
+
+def test_description_only_calls_never_collapse():
+    payload = tool_rounds(['{"description":"first"}', '{"description":"second"}', '{"description":"third"}'])
+    assert _apply_tool_loop_guard(payload) is None
+
+
+def test_a_new_user_message_resets_the_window():
+    payload = tool_rounds(['{"cmd":"ls"}'] * 3)
+    payload["messages"].insert(3, {"role": "user", "content": "try that again"})
+    assert _apply_tool_loop_guard(payload) is None
+
+
+def test_the_guard_skips_turns_it_cannot_apply_to():
+    payload = tool_rounds(['{"cmd":"ls"}'] * 3)
+    payload["tool_choice"] = "none"  # the client already stopped the tools
+    assert _apply_tool_loop_guard(payload) is None
+    payload["tool_choice"] = "auto"
+    payload["tools"] = []
+    assert _apply_tool_loop_guard(payload) is None
+    payload["tools"] = [{"type": "function", "function": {"name": "shell"}}]
+    payload["messages"].append({"role": "assistant", "content": "no tool ran"})
+    assert _apply_tool_loop_guard(payload) is None  # the last turn is not a tool's
+
+
+async def test_relay_forwards_the_guarded_body_and_records_the_original(config, store, caplog):
+    seen = []
+
+    async def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, stream=Chunks([json.dumps(ANSWER).encode()]),
+                              headers={"content-type": "application/json"})
+
+    app, upstream = await pair(config, store, handler)
+    payload = tool_rounds(['{"cmd":"ls"}'] * 3)
+    with caplog.at_level("WARNING", logger="songe"):
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client,
+        ):
+            response = await client.post("/v1/chat/completions", json=payload)
+            assert response.json() == ANSWER
+    await upstream.aclose()
+    forwarded = seen[0]
+    assert forwarded["tool_choice"] == "none"
+    assert forwarded["tools"] == payload["tools"]
+    assert forwarded["messages"][-1]["content"].endswith(LOOP_GUARD_NOTE)
+    assert "disabled" not in forwarded["messages"][-1]["content"]
+    assert any("tool_loop_circuit_breaker" in r.message and "tool=shell" in r.message
+               for r in caplog.records)
+    # What Songe learns is the conversation the agent really had.
+    assert store.exchanges()[0]["request"] == payload
+
+
+async def test_unmapped_passthrough_models_are_guarded_too(config, store, caplog):
+    # A model no version claims is passed straight through — and still gets
+    # the circuit breaker when the agent is stuck in a tool loop.
+    seen = []
+
+    async def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, stream=Chunks([json.dumps(ANSWER).encode()]),
+                              headers={"content-type": "application/json"})
+
+    app, upstream = await pair(config, store, handler)
+    payload = tool_rounds(['{"cmd":"ls"}'] * 3)
+    payload["model"] = "unrelated"  # unmapped: the name goes out as asked
+    with caplog.at_level("WARNING", logger="songe"):
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client,
+        ):
+            response = await client.post("/v1/chat/completions", json=payload)
+            assert response.json() == ANSWER
+    await upstream.aclose()
+    forwarded = seen[0]
+    assert forwarded["model"] == "unrelated"
+    assert forwarded["tool_choice"] == "none"
+    assert forwarded["messages"][-1]["content"].endswith(LOOP_GUARD_NOTE)
+    assert any("tool_loop_circuit_breaker" in r.message and "tool=shell" in r.message
+               for r in caplog.records)
+    # The recorded request is the agent's own, untouched by the guard.
+    assert store.exchanges()[0]["request"] == payload

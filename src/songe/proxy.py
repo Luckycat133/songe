@@ -140,6 +140,113 @@ def with_lessons(messages, text):
     return messages
 
 
+# Live Splash + Qwen4 sessions kept firing one exact tool call again and
+# again — 450+ times in a turn, and three times changing only a word of a
+# cosmetic "description". After the third repeat the model is told once to
+# answer with what it has. The tools list stays in the request (so the KV
+# prefix cache stays warm); the note says what happened without saying
+# tools are off, which in long contexts the model believed on later turns.
+LOOP_GUARD_NOTE = (
+    "\n\n[Loop Guard] You already invoked this exact tool call 3 times with "
+    "no new progress. Do not repeat the same call; answer the user directly "
+    "using the information you already have."
+)
+COSMETIC_ARG_KEYS = {"description", "title", "label"}
+
+
+def _canonical_tool_call_sig(call):
+    """(name, canonical arguments): two calls that run the same thing share a
+    signature, even when a cosmetic metadata field differs. A dict holding
+    only cosmetic keys keeps them, so unrelated calls never collapse."""
+    if not isinstance(call, dict):
+        return "", ""
+    function = call.get("function")
+    if not isinstance(function, dict):
+        return "", ""
+    arguments = function.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            pass
+    if isinstance(arguments, dict) and any(
+        key not in COSMETIC_ARG_KEYS for key in arguments
+    ):
+        arguments = {k: v for k, v in arguments.items() if k not in COSMETIC_ARG_KEYS}
+    return function.get("name") or "", json.dumps(
+        arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+
+
+def _apply_tool_loop_guard(payload):
+    """None for a normal turn (the forwarded body stays untouched, byte for
+    byte); a shallow copy with tool_choice "none" when the model is stuck
+    repeating one exact tool call inside the user's turn."""
+    messages = payload.get("messages")
+    if (
+        not payload.get("tools")
+        or payload.get("tool_choice") == "none"
+        or not isinstance(messages, list)
+        or not messages
+        or not isinstance(messages[-1], dict)
+        or messages[-1].get("role") != "tool"
+    ):
+        return None
+    turns = []  # Most recent first; the user's turn bounds the window.
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "user":
+            break
+        if (
+            message.get("role") == "assistant"
+            and isinstance(message.get("tool_calls"), list)
+            and message["tool_calls"]
+        ):
+            turns.append(message)
+            if len(turns) == 6:
+                break
+    if not turns:
+        return None
+    signatures = [
+        tuple(sorted(_canonical_tool_call_sig(c) for c in turn["tool_calls"]))
+        for turn in turns
+    ]
+    repeated, streak = signatures[0], 0
+    for signature in signatures:
+        if signature != repeated:
+            break
+        streak += 1
+    if streak >= 3:
+        repeats, reason = streak, "consecutive_3"
+    else:
+        repeats = signatures.count(repeated)
+        if repeats < 3:
+            return None
+        reason = "windowed_3_in_6"
+    guarded = dict(payload)
+    guarded["tool_choice"] = "none"
+    messages = list(messages)
+    last = dict(messages[-1])
+    content = last.get("content")
+    if content is None:
+        last["content"] = LOOP_GUARD_NOTE.lstrip("\n")
+    elif isinstance(content, list):
+        last["content"] = [*content, {"type": "text", "text": LOOP_GUARD_NOTE}]
+    else:
+        last["content"] = f"{content}{LOOP_GUARD_NOTE}"
+    messages[-1] = last
+    guarded["messages"] = messages
+    logger.warning(
+        "tool_loop_circuit_breaker tool=%s repeats=%d reason=%s model=%s",
+        next((name for name, _ in signatures[0]), ""),
+        repeats,
+        reason,
+        payload.get("model"),
+    )
+    return guarded
+
+
 class ModelRename:
     """Give the agent back the model name it asked for.
 
@@ -593,6 +700,17 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                 changed = True
                 if isinstance(requested, str) and mapped["model"] != requested:
                     rename = (mapped["model"], requested)
+            if request.url.path == "/v1/chat/completions" and isinstance(original, dict):
+                # Loop guard: runs for every chat-completions request, mapped
+                # or passed straight through. The recorded request stays the
+                # agent's own (original); only the forwarded body says "no
+                # more tools".
+                guarded = _apply_tool_loop_guard(mapped if changed else original)
+                if guarded is not None:
+                    body = json.dumps(
+                        guarded, ensure_ascii=False, separators=(",", ":")
+                    ).encode()
+                    changed = True
         except (ValueError, TypeError):
             pass
         except Exception as exc:
