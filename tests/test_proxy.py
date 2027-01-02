@@ -1,6 +1,8 @@
 import asyncio
 import json
 import re
+import threading
+import types
 
 import httpx
 import pytest
@@ -626,13 +628,11 @@ async def test_learn_on_or_a_marker_in_a_tool_result_still_records(config, store
 
 
 async def test_experience_queue_full_log_is_rate_limited(config, store, caplog, monkeypatch):
-    import threading
-
     import songe.proxy as proxy_mod
 
     monkeypatch.setattr(proxy_mod, "CAPTURE_LIMIT", 100)
     clock = [1000.0]
-    monkeypatch.setattr(proxy_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(proxy_mod, "_now", lambda: clock[0])
 
     release = threading.Event()
     entered = threading.Event()
@@ -680,12 +680,10 @@ async def test_experience_queue_full_log_is_rate_limited(config, store, caplog, 
 
 
 async def test_experience_queue_full_logs_on_cold_boot(config, store, caplog, monkeypatch):
-    import threading
-
     import songe.proxy as proxy_mod
 
     monkeypatch.setattr(proxy_mod, "CAPTURE_LIMIT", 100)
-    monkeypatch.setattr(proxy_mod.time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(proxy_mod, "_now", lambda: 10.0)
 
     release = threading.Event()
     entered = threading.Event()
@@ -725,3 +723,32 @@ async def test_experience_queue_full_logs_on_cold_boot(config, store, caplog, mo
     full_logs = [rec for rec in caplog.records if "experience_queue_full" in rec.message]
     assert len(full_logs) == 1
     assert "suppressed_since_last_log=0" in full_logs[0].message
+
+
+async def test_experience_refresh_failed_logs_returncode(config, store, monkeypatch, caplog):
+    from songe import memory as memory_mod
+
+    done = threading.Event()
+
+    def fake_guarded_run(*a, **kw):
+        done.set()
+        return types.SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(memory_mod, "guarded_run", fake_guarded_run)
+    payload = {"model": "songe/test", "messages": [{"role": "user", "content": "hi"}]}
+
+    async def handler(request):
+        return httpx.Response(200, stream=Chunks([json.dumps(ANSWER).encode()]),
+                              headers={"content-type": "application/json"})
+
+    app, upstream = await pair(config, store, handler)
+    with caplog.at_level("ERROR", logger="songe"):
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client,
+        ):
+            response = await client.post("/v1/chat/completions", json=payload)
+            assert response.json() == ANSWER
+            assert await asyncio.to_thread(done.wait, 5.0)
+    await upstream.aclose()
+    assert any("experience_refresh_failed" in r.message and "returncode=1" in r.message for r in caplog.records)

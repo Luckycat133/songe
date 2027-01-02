@@ -37,6 +37,7 @@ HOP = {
     b"upgrade",
 }
 CAPTURE_LIMIT = 16 * 1024 * 1024
+_now = time.monotonic  # patchable clock: tests patch this, not the shared time module
 
 
 def headers(raw, changed=False):
@@ -384,7 +385,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                         ],
                     )
                     if result.returncode:
-                        logger.error("experience_refresh_failed")
+                        logger.error("experience_refresh_failed returncode=%s", result.returncode)
                         return
                 except Exception:
                     logger.exception("experience_refresh_deferred")
@@ -415,7 +416,7 @@ def create_app(config=None, store=None, client=None, scheduler=None):
             tasks.add(task)
             task.add_done_callback(tasks.discard)
         else:
-            now = time.monotonic()
+            now = _now()
             if now - last_queue_full_log >= 60.0:
                 logger.error(
                     "experience_queue_full suppressed_since_last_log=%d",
