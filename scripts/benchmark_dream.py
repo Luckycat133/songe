@@ -44,7 +44,7 @@ from pathlib import Path
 
 from songe.backends import choose
 from songe.config import Config
-from songe.log import Store
+from songe.log import Store, close_connections
 from songe.platform import current
 from songe.practice import pool as practice_pool
 from songe.practice.prompts import teacher_note
@@ -88,6 +88,9 @@ def fresh(output):
                 f"--output {root}: not empty and not an earlier run of this benchmark "
                 "(no report.json of its own). Nothing was deleted; give another folder."
             )
+        # An earlier run in this process leaves its store open, and Windows
+        # cannot delete an open database file.
+        close_connections()
         shutil.rmtree(root)
     root.mkdir(parents=True)
     return root
