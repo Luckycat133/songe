@@ -54,6 +54,45 @@ def prefix_keys(messages):
     return keys if old == keys[0] else keys + [old]
 
 
+def all_prefix_keys(messages):
+    """Compute prefix_keys(messages[:n]) for all n = 1..len(messages) in O(N)."""
+    if not messages:
+        return []
+    if all(isinstance(v, dict) and v.get("type") == "text" for v in messages):
+        return [prefix_keys(messages[:n]) for n in range(1, len(messages) + 1)]
+    h_norm = hashlib.sha256(b"[")
+    h_leg = hashlib.sha256(b"[")
+    out = []
+    for idx, msg in enumerate(messages):
+        sep = b"" if idx == 0 else b","
+        s_norm = json.dumps(
+            canonical(msg, False),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+        h_norm.update(sep)
+        h_norm.update(s_norm)
+        c_norm = h_norm.copy()
+        c_norm.update(b"]")
+        k_norm = c_norm.hexdigest()
+
+        s_leg = json.dumps(
+            canonical(msg, True),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+        h_leg.update(sep)
+        h_leg.update(s_leg)
+        c_leg = h_leg.copy()
+        c_leg.update(b"]")
+        k_leg = c_leg.hexdigest()
+
+        out.append([k_norm] if k_leg == k_norm else [k_norm, k_leg])
+    return out
+
+
 def split_for(conversation):
     """New conversations wait; Store.assign_splits picks tests once there is
     enough data, so tests resemble what will be trained."""
@@ -118,7 +157,19 @@ def unsummarised(messages):
 UNLINKED = "history not recorded"
 
 
-def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked=False):
+def extract(
+    exchanges,
+    public_model=None,
+    *,
+    prefixes=None,
+    steps=None,
+    unlinked=False,
+    ancestor_meta=None,
+    load_parent=None,
+    return_dirty=False,
+    message_prefix_keys=None,
+    bare_prefix_keys=None,
+):
     """Reconstruct roots chronologically; all branches inherit the original split.
 
     On prefix compaction/mutation there is no evidence of continuity; such turns
@@ -133,6 +184,25 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
 
     prefixes = {} if prefixes is None else prefixes
     steps = {} if steps is None else steps
+    dirty_ids = set()
+
+    def _is_unlinked(parent_id):
+        loaded = steps.get(parent_id)
+        if loaded is not None:
+            return getattr(loaded, "retired_reason", None) == UNLINKED
+        if ancestor_meta and parent_id in ancestor_meta:
+            return ancestor_meta[parent_id].get("retired_reason") == UNLINKED
+        return False
+
+    def _hindsight_len(parent_id):
+        loaded = steps.get(parent_id)
+        if loaded is not None:
+            return len(loaded.hindsight)
+        if ancestor_meta and parent_id in ancestor_meta:
+            return ancestor_meta[parent_id].get("hindsight_len", 0)
+        return 0
+
+    single_row = len(exchanges) == 1
     for row in exchanges:
         req, resp = row["request"], row["response"]
         if (
@@ -161,8 +231,13 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
             raise ValueError("Logged request tools must be an array or null")
         tools = [] if tools is None else tools
         root, ancestors, linked = None, [], []
+        msg_keys = (
+            message_prefix_keys
+            if (single_row and message_prefix_keys is not None)
+            else all_prefix_keys(messages)
+        )
         for length in range(len(messages), 0, -1):
-            key = next((k for k in prefix_keys(messages[:length]) if k in prefixes), None)
+            key = next((k for k in msg_keys[length - 1] if k in prefixes), None)
             if key:
                 parent_id, root = prefixes[key]
                 ancestors.append((parent_id, length))
@@ -171,16 +246,18 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
         if bare:
             # A continuation after a compaction: the kept turns, without the
             # summary, link it to the session it continues.
+            b_keys = (
+                bare_prefix_keys
+                if (single_row and bare_prefix_keys is not None)
+                else all_prefix_keys(bare)
+            )
             for length in range(len(bare), 0, -1):
-                key = next((k for k in prefix_keys(bare[:length]) if k in prefixes), None)
+                key = next((k for k in b_keys[length - 1] if k in prefixes), None)
                 if key:
                     root = prefixes[key][1]
                     linked.append(prefixes[key][0])
                     break
-        retire = any(
-            getattr(steps.get(parent_id), "retired_reason", None) == UNLINKED
-            for parent_id in linked
-        )
+        retire = any(_is_unlinked(parent_id) for parent_id in linked)
         if root is None:
             if bare is None and any(m.get("role") == "assistant" for m in messages):
                 if not unlinked:
@@ -192,11 +269,32 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
         # Read through the sub-task, including intervening assistant actions.
         # A fresh user instruction ends it; explicit corrections/retries and
         # approvals are consequences of the current task, not a new task.
-        for parent_id, length in ancestors:
-            after = subtask_tail(messages[length:])
-            if len(after) > len(steps[parent_id].hindsight):
-                steps[parent_id].hindsight = after
-                steps[parent_id].observed_id = row["id"]
+        if ancestors:
+            n_msgs = len(messages)
+            end_idx = [n_msgs - 1] * n_msgs
+            boundary_idx = None
+            for idx in range(n_msgs - 1, -1, -1):
+                msg = messages[idx]
+                if msg.get("role") == "user" and user_signal(msg) not in {
+                    "user_correction",
+                    "retry",
+                }:
+                    boundary_idx = idx
+                if boundary_idx is not None:
+                    end_idx[idx] = boundary_idx
+            for parent_id, length in ancestors:
+                if length >= n_msgs:
+                    after_len = 0
+                else:
+                    after_len = end_idx[length] - length + 1
+                if after_len > _hindsight_len(parent_id):
+                    after = messages[length : end_idx[length] + 1]
+                    if steps.get(parent_id) is None and load_parent is not None:
+                        steps[parent_id] = load_parent(parent_id)
+                    if steps.get(parent_id) is not None:
+                        steps[parent_id].hindsight = after
+                        steps[parent_id].observed_id = row["id"]
+                        dirty_ids.add(parent_id)
         sid = digest(
             {
                 "root": root,
@@ -205,7 +303,7 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
                 "tools": tools,
             }
         )
-        if sid not in steps:
+        if sid not in steps or steps[sid] is None:
             steps[sid] = Step(
                 sid,
                 root,
@@ -219,18 +317,26 @@ def extract(exchanges, public_model=None, *, prefixes=None, steps=None, unlinked
             if retire:
                 steps[sid].retired_at = time.time()
                 steps[sid].retired_reason = UNLINKED
+            dirty_ids.add(sid)
         prefixes[digest(messages + [action])] = (sid, root)
     for step in steps.values():
-        for index, message in enumerate(step.context):
+        if step is None:
+            continue
+        for index in range(len(step.context) - 1, -1, -1):
+            message = step.context[index]
             if message.get("role") == "user" and user_signal(message) is None:
                 step.task = digest(step.context[: index + 1])
+                break
         # One session is cut at each new instruction. That part, not the whole
         # session, is what is counted, cleaned and set aside for tests: people
         # work in one session all day, and it would never yield a third one.
         step.conversation = step.task or step.conversation
         step.env_fingerprint = digest(step.tools)
         step.signal, step.strength, step.evidence, step.answer_hint = signal_for(step)
-    return list(steps.values())
+    result = [s for s in steps.values() if s is not None]
+    if return_dirty:
+        return result, dirty_ids
+    return result
 
 
 # Ordinal evidence confidence, rather than a threshold for accepting training.
