@@ -216,6 +216,10 @@ HARNESS_TAGS = (
     r"task-notification|system-reminder|local-command-caveat|"
     r"command-message|SYSTEM_MESSAGE|CONTEXT_SUMMARY|user-notification"
 )
+DSH_ACP_ENVELOPE = re.compile(
+    r"<acp\b[^>]*\b(?:tokens|type|time)=[^>]*>[^<]*</acp\s*>",
+    re.I,
+)
 HARNESS_WRAPPER_BLOCK = re.compile(
     rf"<({HARNESS_TAGS})\b[^>]*>.*?</\1\s*>",
     re.I | re.S,
@@ -234,12 +238,18 @@ def is_harness_wrapper(text):
     raw = str(text or "").strip()
     if not raw:
         return False
-    return bool(HARNESS_WRAPPER_BLOCK.search(raw) or UNCLOSED_HARNESS_AT_START.match(raw)) and not user_text(raw)
+    has_wrapper = bool(
+        HARNESS_WRAPPER_BLOCK.search(raw)
+        or UNCLOSED_HARNESS_AT_START.match(raw)
+        or DSH_ACP_ENVELOPE.search(raw)
+    )
+    return has_wrapper and not user_text(raw)
 
 
 def user_text(text):
     """Remove harness wrappers/reminders while retaining the user's surrounding text."""
     body = str(text or "")
+    body = DSH_ACP_ENVELOPE.sub("", body)
     body = HARNESS_WRAPPER_BLOCK.sub("", body)
     # Strip repeated leading unclosed harness openers (e.g. truncated <task-notification> lines).
     while True:

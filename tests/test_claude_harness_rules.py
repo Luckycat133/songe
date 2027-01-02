@@ -95,3 +95,17 @@ def test_reminders_inside_a_user_message_preserve_both_surrounding_parts():
     items = timeline.build([exchange(1, "Inspect the project."), exchange(2, body)])
     assert items[2] == {"kind": "user", "content": expected}
     assert rules.stated_rules(items) == [(2, "Always run tests before committing changes.")]
+
+
+def test_dsh_acp_envelopes_are_stripped_and_legitimate_prose_preserved():
+    wrapped = '<acp tokens="17" type="text" time="2027-01-02 16:10:39">m05436</acp> Fix the port bug'
+    assert rules.user_text(wrapped) == "Fix the port bug"
+    assert rules.is_harness_wrapper(wrapped) is False
+
+    reminder_only = '<acp tokens="75" type="text" time="2027-01-02 17:02:21">m00002</acp> <system-reminder>Time sampled...</system-reminder>'
+    assert rules.user_text(reminder_only) == ""
+    assert rules.is_harness_wrapper(reminder_only) is True
+
+    prose = "Explain <acp> protocol"
+    assert rules.user_text(prose) == prose
+    assert rules.is_harness_wrapper(prose) is False
