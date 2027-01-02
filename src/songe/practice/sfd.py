@@ -152,9 +152,9 @@ TOOL_CALL = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S)
 def drafted(text, tools):
     """A local model's raw continuation as readable(): its visible text, then
     each tool call it wrote in its template's markup as name(arguments)."""
-    from ..sleep.evaluate import xml_call
+    from ..sleep.evaluate import strip_thinking, xml_call
 
-    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    text = strip_thinking(text)
     say = re.split(r"<tool_call>|<function=", text, maxsplit=1)[0]
     calls = []
     for segment in TOOL_CALL.findall(text) or ([text[text.index("<function="):]] if "<function=" in text else []):

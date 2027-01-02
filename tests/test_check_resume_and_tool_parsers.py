@@ -412,6 +412,11 @@ def test_strip_thinking_guards_prose_quoting_and_tag_only_answers():
     tpl_empty_think = "\n\n</think>\n\nDone."
     assert evaluate.strip_thinking(tpl_empty_think).strip() == "Done."
 
+    prefilled_prose_mention = (
+        "reasoning...\n</think>\nMentioning <think> in prose"
+    )
+    assert evaluate.strip_thinking(prefilled_prose_mention).strip() == "Mentioning <think> in prose"
+
 
 def test_has_tool_call_ors_parser_delimiters_with_legacy_regex():
     tools = [

@@ -205,6 +205,10 @@ def test_a_continuation_s_tool_call_markup_is_read_back_as_a_call():
     assert sfd.drafted(xml, tools) == "Committing.\nshell({\"command\": \"git commit -m 'fix: x'\"})"
     hermes = '<think>hm</think>Ok.<tool_call>{"name": "shell", "arguments": {"command": "ls"}}</tool_call>'
     assert sfd.drafted(hermes, tools) == 'Ok.\nshell({"command": "ls"})'
+    prefilled_text = "reasoning...\n</think>\nFinal answer"
+    assert sfd.drafted(prefilled_text, tools) == "Final answer"
+    prefilled_call = 'reasoning...\n</think>\n<tool_call>{"name":"read","arguments":{"path":"a.py"}}</tool_call>'
+    assert sfd.drafted(prefilled_call, tools) == 'read({"path": "a.py"})'
     cut = "Ok.\n<tool_call>\n<function=shell>\n<parameter=command>\ngit comm"
     assert "<" not in sfd.drafted(cut, tools) and "git comm" in sfd.drafted(cut, tools)
 

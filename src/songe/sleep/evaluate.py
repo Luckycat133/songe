@@ -51,9 +51,7 @@ def strip_thinking(text):
     """Remove closed <think>...</think> blocks, or leading text before an
     unmatched </think> emitted when a chat template opened <think>."""
     text = text or ""
-    if "<think>" in text:
-        return re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    if "</think>" in text:
+    if "</think>" in text and ("<think>" not in text or text.index("</think>") < text.index("<think>")):
         before, after = text.split("</think>", 1)
         # Only treat an unmatched </think> as a prompt-opened thinking block
         # when it sits on a real boundary (start of reply, line break, or
@@ -65,7 +63,9 @@ def strip_thinking(text):
             or after.lstrip(" \t").startswith(("\n", "<", "["))
         )
         if boundary and after.strip():
-            return after
+            text = after
+    if "<think>" in text:
+        return re.sub(r"<think>.*?</think>", "", text, flags=re.S)
     return text
 
 
