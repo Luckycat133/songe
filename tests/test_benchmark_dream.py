@@ -163,6 +163,22 @@ def test_only_an_empty_folder_or_an_earlier_run_is_cleared(tmp_path):
         assert bench.fresh(earlier) == earlier and list(earlier.iterdir()) == []
 
 
+def test_replacing_an_earlier_run_closes_its_open_store(tmp_path):
+    # Windows cannot delete a database file that is still open (#489).
+    from songe import log
+
+    earlier = tmp_path / "out"
+    store = log.Store(earlier / "data")
+    store.set("seen", 1)
+    (earlier / "report.json").write_text(json.dumps({"suite": {}, "dreams": []}))
+
+    def opened():
+        return [k for k in log._CONNECTIONS.__dict__.get("cache", {}) if k.startswith(str(earlier))]
+
+    assert opened()
+    assert bench.fresh(earlier) == earlier and not opened()
+
+
 def test_the_benchmark_runs_from_practice_to_report(tmp_path):
     pytest.importorskip("torch")
     from tests.crossplatform_helpers import tiny_model

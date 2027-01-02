@@ -37,14 +37,16 @@ outside --output.
 import argparse
 import dataclasses
 import json
+import math
 import re
 import shutil
 import time
 from pathlib import Path
 
+from scripts import dream_validators
 from songe.backends import choose
 from songe.config import Config
-from songe.log import Store
+from songe.log import Store, close_connections
 from songe.platform import current
 from songe.practice import pool as practice_pool
 from songe.practice.prompts import teacher_note
@@ -88,6 +90,9 @@ def fresh(output):
                 f"--output {root}: not empty and not an earlier run of this benchmark "
                 "(no report.json of its own). Nothing was deleted; give another folder."
             )
+        # An earlier run in this process leaves its store open, and Windows
+        # cannot delete an open database file.
+        close_connections()
         shutil.rmtree(root)
     root.mkdir(parents=True)
     return root
@@ -138,6 +143,50 @@ def applied(suite, reply):
     )
 
 
+def wilson_interval(k, n, z=1.959963984540054):
+    if n <= 0:
+        return [None, None]
+    p = k / n
+    denom = 1.0 + z * z / n
+    center = (p + z * z / (2.0 * n)) / denom
+    spread = z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n) / denom
+    return [round(max(0.0, center - spread), 4), round(min(1.0, center + spread), 4)]
+
+
+def mcnemar_exact(b_only, c_only):
+    n = b_only + c_only
+    if n == 0:
+        return 1.0
+    k = min(b_only, c_only)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2 ** n)
+    return round(min(1.0, 2.0 * tail), 6)
+
+
+def paired_summary(before_map, after_map):
+    ids = sorted(set(before_map) & set(after_map))
+    n = len(ids)
+    b_pass = sum(bool(before_map[i]["passed"]) for i in ids)
+    a_pass = sum(bool(after_map[i]["passed"]) for i in ids)
+    regressed = sum(bool(before_map[i]["passed"]) and not bool(after_map[i]["passed"]) for i in ids)
+    gained = sum(not bool(before_map[i]["passed"]) and bool(after_map[i]["passed"]) for i in ids)
+    invalid_before = sum(before_map[i]["tool_call_status"] not in ("valid", "not_required") for i in ids)
+    invalid_after = sum(after_map[i]["tool_call_status"] not in ("valid", "not_required") for i in ids)
+    return {
+        "before": {"count": b_pass, "of": n, "wilson_95": wilson_interval(b_pass, n)},
+        "after": {"count": a_pass, "of": n, "wilson_95": wilson_interval(a_pass, n)},
+        "paired_delta": a_pass - b_pass,
+        "paired_rate_delta": round((a_pass - b_pass) / n, 4) if n else None,
+        "base_correct_became_wrong": regressed,
+        "base_wrong_became_correct": gained,
+        "mcnemar_exact_p": mcnemar_exact(regressed, gained),
+        "missing_or_invalid_tool_calls": {"before": invalid_before, "after": invalid_after, "of": n},
+    }
+
+
+def evaluate_reply(case, reply):
+    return dream_validators.evaluate_case(case, reply)
+
+
 def seed_practice(store, suite):
     """The training scenes as kept practice, in the shape practice.store
     leaves them: one row per scene, the lesson as its signal."""
@@ -172,14 +221,14 @@ def moments(suite):
                 "practice": True, "signal_id": lesson["id"],
                 "context": messages(suite, scene), "tools": suite["tools"],
                 "hindsight": [{"role": "user", "content": note}],
-                "lesson": lesson["lesson"], "action": {},
+                "lesson": lesson["lesson"], "action": {}, "case": scene,
             }))
     for kind in ("elsewhere", "contrast"):
         for n, scene in enumerate(suite[kind], 1):
             out.append((kind, None, {
                 "id": f"{kind}#{n}", "conversation": f"{kind}#{n}",
                 "context": messages(suite, scene), "tools": suite["tools"],
-                "hindsight": [], "action": {},
+                "hindsight": [], "action": {}, "case": scene,
             }))
     return out
 
@@ -202,6 +251,28 @@ def answers(backend, steps, tokens, *, with_note=False, log=lambda *_: None):
 def count(values):
     values = [bool(v) for v in values]
     return {"count": sum(values), "of": len(values)}
+
+
+def score_dimensions(steps, before, after, *, noted=None):
+    dimensions = {}
+    for split in ("test", "elsewhere", "contrast"):
+        split_steps = [s for k, _, s in steps if k == split and "validator" in (s.get("case") or {})]
+        if not split_steps:
+            continue
+        b_eval = {s["id"]: evaluate_reply(s["case"], before[s["id"]]) for s in split_steps}
+        a_eval = {s["id"]: evaluate_reply(s["case"], after[s["id"]]) for s in split_steps}
+        entry = paired_summary(b_eval, a_eval)
+        if noted:
+            n_ids = [s["id"] for s in split_steps if s["id"] in noted]
+            if n_ids:
+                by_id = {s["id"]: s["case"] for s in split_steps}
+                n_pass = sum(bool(evaluate_reply(by_id[i], noted[i])["passed"]) for i in n_ids)
+                entry["with_note_before"] = {
+                    "count": n_pass, "of": len(n_ids), "wilson_95": wilson_interval(n_pass, len(n_ids)),
+                }
+        entry["cases"] = {s["id"]: {"before": b_eval[s["id"]], "after": a_eval[s["id"]]} for s in split_steps}
+        dimensions[split] = entry
+    return dimensions
 
 
 def score(suite, steps, before, noted, after):
@@ -227,7 +298,7 @@ def score(suite, steps, before, noted, after):
 
     elsewhere = [s["id"] for kind, _, s in steps if kind == "elsewhere"]
     contrast = [s["id"] for kind, _, s in steps if kind == "contrast"]
-    return {
+    result = {
         "lessons": lessons,
         "trained": {k: total(k, True) for k in ("before", "with_note", "after")},
         "held_out": {k: total(k, False) for k in ("before", "with_note", "after")},
@@ -239,6 +310,20 @@ def score(suite, steps, before, noted, after):
             "action_changed": count(differs(before[i], after[i]) for i in contrast),
         },
     }
+    dimensions = score_dimensions(steps, before, after, noted=noted)
+    if dimensions:
+        result["dimensions"] = dimensions
+        if "test" in dimensions:
+            result["structured_trained"] = {
+                "before": dimensions["test"]["before"],
+                "after": dimensions["test"]["after"],
+                **(
+                    {"with_note": dimensions["test"]["with_note_before"]}
+                    if dimensions["test"].get("with_note_before")
+                    else {}
+                ),
+            }
+    return result
 
 
 def judge(backend, steps, before, after):
@@ -298,6 +383,20 @@ def table(report):
             f"other stacks {of(kept['contrast'])}. Unrelated actions changed {of(d['elsewhere']['action_changed'])}. "
             f"A lesson applied in another stack {c['before']['count']} -> {of(c['after'])}."
         )
+        if d.get("structured_trained"):
+            st = d["structured_trained"]
+            swn = of(st["with_note"]) if st.get("with_note") else "n/a"
+            lines.append(
+                f"         structured unseen: before {of(st['before'])}, with note {swn}, after {of(st['after'])}"
+            )
+        if d.get("dimensions"):
+            for split, dim in d["dimensions"].items():
+                lines.append(
+                    f"         validated {split}: {of(dim['before'])} -> {of(dim['after'])} "
+                    f"(+{dim['base_wrong_became_correct']}/-{dim['base_correct_became_wrong']}, "
+                    f"invalid {dim['missing_or_invalid_tool_calls']['before']}->"
+                    f"{dim['missing_or_invalid_tool_calls']['after']})"
+                )
         if d.get("judge"):
             j, a = d["judge"], d["judge"]["answers"]
             lines.append(
@@ -360,8 +459,26 @@ def run(args, log=print):
                  "seconds": result["seconds"], **score(suite, steps, before, noted, after)}
         if args.judge:
             entry["judge"] = judge(backend, steps, before, after)
-        entry["answers"] = {i: {"before": shown(before[i]), "after": shown(after[i]),
-                                **({"with_note": shown(noted[i])} if i in noted else {})} for i in before}
+        entry["answers"] = {
+            i: {
+                "before": shown(before[i]),
+                "after": shown(after[i]),
+                "before_calls": before[i]["tool_calls"],
+                "after_calls": after[i]["tool_calls"],
+                "before_valid": before[i]["valid"],
+                "after_valid": after[i]["valid"],
+                **(
+                    {
+                        "with_note": shown(noted[i]),
+                        "with_note_calls": noted[i]["tool_calls"],
+                        "with_note_valid": noted[i]["valid"],
+                    }
+                    if i in noted
+                    else {}
+                ),
+            }
+            for i in before
+        }
         report["dreams"].append(entry)
         (root / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     report["seconds"] = time.monotonic() - started

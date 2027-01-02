@@ -132,7 +132,13 @@ def gate_entries(record):
     # shows), then any other tried that has values (live: a night resumed
     # after a cancel kept values for one strength only).
     order = [str(scale)] if scale is not None else sorted(
-        evaluations, key=lambda k: -(evaluations[k].get("heldout_change") or float("-inf")))
+        evaluations,
+        key=lambda k: -(
+            evaluations[k].get("heldout_change")
+            if evaluations[k].get("heldout_change") is not None
+            else float("-inf")
+        ),
+    )
     order += [k for k in evaluations if k not in order]
     for chosen in order:
         for prefix in (f"fused-evaluation-{chosen}-", f"scale-{chosen}-"):
