@@ -74,8 +74,9 @@ async def test_read_sessions_yield_check_restores_scheduler_and_supervisor_state
     orig_config = scheduler.config
     orig_store = scheduler.store
     orig_version = scheduler.current_version
-    orig_revision = "rev-42"
-    scheduler._experience_revision = orig_revision
+    # Prime the cache with the real answer, so the probe's stale entry is
+    # keyed to the revision enough() would otherwise still consider current.
+    await scheduler.enough()
     supervisor = SimpleNamespace(config=SimpleNamespace(name="orig-supervisor-cfg"))
     scheduler.upstream.supervisor = supervisor
     orig_supervisor_config = supervisor.config
@@ -83,6 +84,8 @@ async def test_read_sessions_yield_check_restores_scheduler_and_supervisor_state
     other_config = SimpleNamespace(name="other-cfg")
     other_store = SimpleNamespace(name="other-store")
     other_supervisor_config = SimpleNamespace(name="other-supervisor-cfg")
+    # The other model's answer, cached by the probe's own enough() call.
+    stale_enough = object()
 
     probed = []
 
@@ -93,6 +96,7 @@ async def test_read_sessions_yield_check_restores_scheduler_and_supervisor_state
         scheduler.active_model = "other-model"
         scheduler.current_version = "v-other"
         scheduler._experience_revision = None
+        scheduler._enough_cached = stale_enough
         supervisor.config = other_supervisor_config
         return None
 
@@ -117,5 +121,7 @@ async def test_read_sessions_yield_check_restores_scheduler_and_supervisor_state
     assert scheduler.config is orig_config
     assert scheduler.store is orig_store
     assert scheduler.current_version == orig_version
-    assert scheduler._experience_revision == orig_revision
     assert supervisor.config is orig_supervisor_config
+    # The probe's cached answer must not survive under any restored key.
+    assert scheduler._experience_revision is None
+    assert await scheduler.enough() is not stale_enough

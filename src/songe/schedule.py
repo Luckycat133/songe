@@ -3597,7 +3597,6 @@ class ModelScheduler(Scheduler):
                     # actually start (enough kept practice, calibration
                     # growth, or measuring), never a premature yield.
                     _missing = object()
-                    prev_revision = getattr(self, "_experience_revision", _missing)
                     supervisor = getattr(self.upstream, "supervisor", None)
                     has_supervisor_config = hasattr(supervisor, "config")
                     prev_supervisor_config = (
@@ -3625,11 +3624,10 @@ class ModelScheduler(Scheduler):
                             self.store,
                             self.current_version,
                         ) = previous
-                        if prev_revision is _missing:
-                            if hasattr(self, "_experience_revision"):
-                                delattr(self, "_experience_revision")
-                        else:
-                            self._experience_revision = prev_revision
+                        # The probe's enough() cached the other model's
+                        # answer; dropping the key forces a fresh enough()
+                        # instead of pairing the restored key with it.
+                        self._experience_revision = None
                         if has_supervisor_config:
                             if prev_supervisor_config is _missing:
                                 if hasattr(supervisor, "config"):
