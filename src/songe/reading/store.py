@@ -54,7 +54,7 @@ def signal_line(signal, limit=110):
     }
 
 
-def forget_vanished(store, *, alive=None):
+def forget_vanished(store):
     """Signals and read marks of sessions that no longer exist (merged into
     another, e.g. an agent's compaction call now joined to the conversation it
     summarised) are dropped; the merged session is read again as a whole.
@@ -67,10 +67,9 @@ def forget_vanished(store, *, alive=None):
         ]
         if not sessions:
             return 0
-        if alive is None:
-            alive = set(timeline.sessions(db))
-            # Deleted for the size limit after being learned from: not vanished.
-            alive |= {r[0] for r in db.execute("SELECT session FROM pruned_sessions")}
+        alive = set(timeline.sessions(db))
+        # Deleted for the size limit after being learned from: not vanished.
+        alive |= {r[0] for r in db.execute("SELECT session FROM pruned_sessions")}
         gone = [s for s in sessions if s not in alive]
         for session in gone:
             db.execute("DELETE FROM signals WHERE model_id=? AND session=?", (store.model_id, session))

@@ -743,45 +743,28 @@ async def test_a_wait_for_memory_stays_open_across_ticks(config, store, monkeypa
     assert len(lines) == 2 and lines[1].startswith("memory_wait_over")
 
 
-def test_forget_vanished_skips_timeline_when_read_sessions_empty(tmp_path, monkeypatch):
-    import asyncio
-    import sqlite3
-    from types import SimpleNamespace
-
-    from songe.reading import timeline as reading_timeline
-
-    db_path = tmp_path / "learner.sqlite"
-    with sqlite3.connect(db_path) as conn:
-        conn.execute("CREATE TABLE read_sessions (model_id TEXT, session TEXT)")
-        conn.execute("CREATE TABLE pruned_sessions (session TEXT)")
-
-    learner = SimpleNamespace(
-        model_id="m1",
-        connect=lambda: sqlite3.connect(db_path),
-    )
-    installation_store = SimpleNamespace(scoped=lambda _mid: learner)
-    entries = [{"id": "m1", "enabled": True, "config": {}}]
+def test_forget_vanished_skips_timeline_when_read_sessions_empty(store, monkeypatch):
+    from songe.reading import store as reading
+    from songe.reading import timeline
 
     timeline_calls = []
     monkeypatch.setattr(
-        reading_timeline,
-        "sessions",
-        lambda _db: timeline_calls.append(1) or [],
+        timeline, "sessions", lambda db: timeline_calls.append(db) or []
     )
-    forget_calls = []
-    fake_reading = SimpleNamespace(
-        forget_vanished=lambda _l, alive=None: forget_calls.append(alive) or 0,
-        reread_copied=lambda _l: 0,
-        reread_unreadable=lambda _l: 0,
-        place_rules=lambda _l: 0,
-    )
-
-    scheduler = object.__new__(schedule.ModelScheduler)
-    scheduler.stopping = False
-    scheduler.installation_store = installation_store
-    asyncio.run(scheduler._run_startup_reading(entries, fake_reading))
+    # The real thing, on a store that has read nothing yet: the timeline is
+    # not scanned at all.
+    assert reading.forget_vanished(store) == 0
     assert timeline_calls == []
-    assert forget_calls == [None]
+
+    # With a read mark to check, the timeline is scanned as before.
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO read_sessions (session, model_id, revision, read_at) "
+            "VALUES ('gone', ?, 0, 0)",
+            (store.model_id,),
+        )
+    assert reading.forget_vanished(store) == 1
+    assert len(timeline_calls) == 1
 
 
 def test_model_scheduler_start_non_blocking_and_close_cancels_task(tmp_path, monkeypatch):
@@ -815,7 +798,7 @@ def test_model_scheduler_start_non_blocking_and_close_cancels_task(tmp_path, mon
             event=lambda *_a, **_k: None,
             version=lambda: 0,
         )
-        upstream = SimpleNamespace(park=lambda *a, **k: None)
+        upstream = SimpleNamespace(park=lambda *a, **k: None, close=lambda: asyncio.sleep(0))
         scheduler = schedule.ModelScheduler(config, installation_store, upstream)
 
         started = asyncio.Event()
@@ -829,8 +812,8 @@ def test_model_scheduler_start_non_blocking_and_close_cancels_task(tmp_path, mon
         await scheduler.start()
         await asyncio.wait_for(started.wait(), timeout=1.0)
         assert scheduler._startup_reading_task is not None and not scheduler._startup_reading_task.done()
-        scheduler._startup_reading_task.cancel()
-        await asyncio.gather(scheduler._startup_reading_task, return_exceptions=True)
+        await scheduler.close()
+        assert scheduler.stopping
         assert scheduler._startup_reading_task.done()
 
     asyncio.run(run())

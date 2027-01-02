@@ -1806,29 +1806,12 @@ class ModelScheduler(Scheduler):
     """One guarded worker and admission lock, with a separate learner per model."""
 
     async def _run_startup_reading(self, entries, reading):
-        from .reading import timeline
-
-        shared_alive = None
         for row in entries:
             if self.stopping:
                 return
             try:
                 learner = self.installation_store.scoped(row["id"])
-                with learner.connect() as db:
-                    has_read = db.execute(
-                        "SELECT 1 FROM read_sessions WHERE model_id=? LIMIT 1",
-                        (learner.model_id,),
-                    ).fetchone() is not None
-                if has_read and shared_alive is None:
-                    def load_alive(learner_store=learner):
-                        with learner_store.connect() as db:
-                            alive = set(timeline.sessions(db))
-                            alive |= {r[0] for r in db.execute("SELECT session FROM pruned_sessions")}
-                            return alive
-                    shared_alive = await asyncio.to_thread(load_alive)
-                vanished = await asyncio.to_thread(
-                    reading.forget_vanished, learner, alive=shared_alive
-                )
+                vanished = await asyncio.to_thread(reading.forget_vanished, learner)
                 if vanished:
                     logger.info("forgot_vanished_sessions %s of %s", vanished, row["id"])
                 copied = await asyncio.to_thread(reading.reread_copied, learner)
